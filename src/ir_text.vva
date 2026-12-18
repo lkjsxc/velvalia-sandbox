@@ -1,0 +1,1456 @@
+//! Text IR is a flat instruction listing for inspection and adversarial checks.
+use crate::diagnostic::{Diagnostic, Edit, Span};
+use crate::ir::*;
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+
+fn error(line: usize, message: &str) -> Diagnostic {
+    Diagnostic::new(
+        Span {
+            file: 0,
+            start: 0,
+            end: 0,
+            line,
+            column: 1,
+        },
+        "E_IR_TEXT",
+        message,
+    )
+}
+
+fn hex(chars: &[char], at: &mut usize, line: usize) -> Result<u32> {
+    let mut value = 0;
+    for _ in 0..4 {
+        let digit = chars
+            .get(*at)
+            .and_then(|c: &char| -> Option<u32> { c.to_digit(16) })
+            .ok_or_else(|| error(line, "expected four hexadecimal digits after \\u"))?;
+        value = value * 16 + digit;
+        *at += 1;
+    }
+    Ok(value)
+}
+
+fn words(text: &str, line: usize) -> Result<Vec<String>> {
+    let mut chars: Vec<char> = Vec::new();
+    for c in text.chars() {
+        chars.push(c);
+    }
+    let mut result = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at].is_whitespace() {
+            at += 1;
+            continue;
+        }
+        if chars[at] == '#' {
+            break;
+        }
+        let mut word = String::new();
+        if chars[at] == '"' {
+            at += 1;
+            let mut closed = false;
+            while at < chars.len() {
+                let c = chars[at];
+                at += 1;
+                if c == '"' {
+                    closed = true;
+                    break;
+                }
+                if c != '\\' {
+                    if c.is_control() {
+                        return Err(error(line, "control character in quoted string"));
+                    }
+                    word.push(c);
+                    continue;
+                }
+                let escaped = *chars
+                    .get(at)
+                    .ok_or_else(|| error(line, "unfinished string escape"))?;
+                at += 1;
+                match escaped {
+                    '"' | '\\' | '/' => word.push(escaped),
+                    'n' => word.push('\n'),
+                    'r' => word.push('\r'),
+                    't' => word.push('\t'),
+                    'b' => word.push('\u{0008}'),
+                    'f' => word.push('\u{000c}'),
+                    'u' => {
+                        let mut value = hex(&chars, &mut at, line)?;
+                        if value >= 0xd800 && value <= 0xdbff {
+                            if chars.get(at) != Some(&'\\') || chars.get(at + 1) != Some(&'u') {
+                                return Err(error(line, "high surrogate needs a low surrogate"));
+                            }
+                            at += 2;
+                            let low = hex(&chars, &mut at, line)?;
+                            if low < 0xdc00 || low > 0xdfff {
+                                return Err(error(line, "invalid low surrogate"));
+                            }
+                            value = 0x10000 + (value - 0xd800) * 1024 + low - 0xdc00;
+                        }
+                        word.push(
+                            char::from_u32(value)
+                                .ok_or_else(|| error(line, "invalid Unicode scalar"))?,
+                        );
+                    }
+                    _ => return Err(error(line, "unknown string escape")),
+                }
+            }
+            if !closed {
+                return Err(error(line, "unterminated quoted string"));
+            }
+            if at < chars.len() && !chars[at].is_whitespace() && chars[at] != '#' {
+                return Err(error(line, "quoted word needs a separator"));
+            }
+        } else {
+            while at < chars.len() && !chars[at].is_whitespace() && chars[at] != '#' {
+                if chars[at] == '"' {
+                    return Err(error(line, "quote inside an unquoted word"));
+                }
+                word.push(chars[at]);
+                at += 1;
+            }
+        }
+        result.push(word);
+    }
+    Ok(result)
+}
+
+fn word<'a>(words: &'a [String], at: usize, line: usize) -> Result<&'a str> {
+    match words.get(at) {
+        Some(value) => Ok(value.as_str()),
+        None => Err(error(line, "missing operand")),
+    }
+}
+
+fn number(words: &[String], at: usize, line: usize) -> Result<usize> {
+    word(words, at, line)?
+        .parse::<usize>()
+        .map_err(|_| error(line, "invalid index or extent"))
+}
+
+fn exact(words: &[String], size: usize, line: usize) -> Result<()> {
+    if words.len() != size {
+        return Err(error(line, "wrong number of operands"));
+    }
+    Ok(())
+}
+
+fn flag(words: &[String], at: usize, yes: &str, no: &str, line: usize) -> Result<bool> {
+    let value = word(words, at, line)?;
+    if value == yes {
+        Ok(true)
+    } else if value == no {
+        Ok(false)
+    } else {
+        Err(error(line, &format!("invalid flag {}; expected `{yes}` or `{no}` (docs/ir.md)", quoted(value))))
+    }
+}
+
+// Error-path spelling help does not change which IR the parser accepts.
+// Recover the fourth token's UTF-8 byte extent after normal lexing succeeded;
+// search neither quoted names nor comments for the spelling being corrected.
+fn affine_enum_edit(text: &str, row: &str, line: usize, at_token: usize) -> Option<Edit> {
+    let mut line_start = 0usize;
+    let mut current = 1usize;
+    for (at, byte) in text.as_bytes().iter().enumerate() {
+        if current == line { break; }
+        if *byte == b'\n' { current += 1usize; line_start = at + 1usize; }
+    }
+    if current != line { return None; }
+    let mut chars: Vec<char> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for ch in row.chars() {
+        offsets.push(offset);
+        chars.push(ch);
+        offset += ch.len_utf8();
+    }
+    offsets.push(offset);
+    let mut at = 0usize;
+    let mut token = 0usize;
+    while at < chars.len() {
+        if chars[at].is_whitespace() { at += 1usize; continue; }
+        if chars[at] == '#' { return None; }
+        let start = at;
+        if chars[at] == '"' {
+            at += 1usize;
+            while at < chars.len() {
+                let ch = chars[at];
+                at += 1usize;
+                if ch == '"' { break; }
+                if ch == '\\' && at < chars.len() { at += 1usize; }
+            }
+        } else {
+            while at < chars.len() && !chars[at].is_whitespace() && chars[at] != '#' {
+                at += 1usize;
+            }
+        }
+        if token == at_token {
+            return Some(Edit {
+                start: line_start + offsets[start],
+                end: line_start + offsets[at],
+                replacement: "move".to_string(),
+            });
+        }
+        token += 1usize;
+    }
+    None
+}
+
+fn enum_flag(text: &str, row: &str, words: &[String], line: usize, at: usize) -> Result<bool> {
+    match flag(words, at, "copy", "move", line) {
+        Ok(copy) => Ok(copy),
+        Err(mut problem) => {
+            let value = word(words, at, line)?;
+            problem.message = format!("invalid enum flag {}; expected `copy` or `move` (docs/ir.md, Types)", quoted(value));
+            if value == "affine" {
+                problem.message.push_str("; help: use `move` for a non-Copy affine enum");
+                if let Some(edit) = affine_enum_edit(text, row, line, at) { problem.edits.push(edit); }
+            }
+            Err(problem)
+        }
+    }
+}
+
+fn fields(words: &[String], start: usize, line: usize) -> Result<Vec<Field>> {
+    if (words.len() - start) % 2 != 0 {
+        return Err(error(line, "field needs a name and type index"));
+    }
+    let mut result = Vec::new();
+    let mut at = start;
+    while at < words.len() {
+        result.push(Field {
+            name: words[at].clone(),
+            ty: number(words, at + 1, line)?,
+        });
+        at += 2;
+    }
+    Ok(result)
+}
+
+fn operation_set(words: &[String]) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for word in words { names.insert(word.clone()); }
+    let mut result = Vec::new();
+    for name in names { result.push(name); }
+    result
+}
+fn spec_clause(words: &[String], file: usize, line: usize) -> Result<SpecClause> {
+    let location = word(words, 1, line)?.strip_prefix('@')
+        .ok_or_else(|| error(line, "contract needs @[file/]source-line[:column]"))?;
+    let (file, location) = match location.split_once('/') {
+        Some((source, location)) => (source.parse::<usize>().map_err(|_| error(line, "invalid contract file"))?, location),
+        None => (file, location),
+    };
+    let (source_line, column) = match location.split_once(':') {
+        Some((source_line, column)) => (source_line, column.parse::<usize>().map_err(|_| error(line, "invalid contract column"))?),
+        None => (location, 1usize),
+    };
+    let source_line = source_line.parse::<usize>().map_err(|_| error(line, "invalid contract line"))?;
+    let mut nodes = Vec::new();
+    for value in &words[2usize..] {
+        let node = if value == "result" { SpecOp::Result }
+        else if value == "result_len" { SpecOp::ResultLen }
+        else if value == "result_owned_len" { SpecOp::ResultOwnedLen }
+        else if value == "bool:true" { SpecOp::Bool(true) }
+        else if value == "bool:false" { SpecOp::Bool(false) }
+        else if let Some(value) = value.as_str().strip_prefix("int:") {
+            SpecOp::Int(value.parse::<i64>().map_err(|_| error(line, "invalid specification integer"))?)
+        } else if let Some(value) = value.as_str().strip_prefix("usize:") {
+            if value.is_empty() || !value.as_bytes().iter().all(|byte| byte.is_ascii_digit()) {
+                return Err(error(line, "invalid specification usize literal"));
+            }
+            SpecOp::Usize(value.parse::<u64>().map_err(|_| error(line, "invalid specification usize literal"))?)
+        } else if let Some(value) = value.as_str().strip_prefix("param_owned_len:") {
+            SpecOp::ParamOwnedLen(value.parse::<usize>().map_err(|_| error(line, "invalid specification owned-length parameter"))?)
+        } else if let Some(value) = value.as_str().strip_prefix("param_len:") {
+            SpecOp::ParamLen(value.parse::<usize>().map_err(|_| error(line, "invalid specification length parameter"))?)
+        } else if let Some(value) = value.as_str().strip_prefix("param:") {
+            SpecOp::Param(value.parse::<usize>().map_err(|_| error(line, "invalid specification parameter"))?)
+        } else if let Some(value) = value.as_str().strip_prefix("not:") {
+            SpecOp::Not(value.parse::<usize>().map_err(|_| error(line, "invalid specification operand"))?)
+        } else if let Some(value) = value.as_str().strip_prefix("binary:") {
+            let (name, operands) = value.split_once(':').ok_or_else(|| error(line, "invalid specification binary node"))?;
+            let (left, right) = operands.split_once(':').ok_or_else(|| error(line, "invalid specification binary operands"))?;
+            SpecOp::Binary {
+                op: BinaryOp::parse(name).ok_or_else(|| error(line, "unknown specification operator"))?,
+                left: left.parse::<usize>().map_err(|_| error(line, "invalid specification left operand"))?,
+                right: right.parse::<usize>().map_err(|_| error(line, "invalid specification right operand"))?,
+            }
+        } else { return Err(error(line, "unknown specification node")); };
+        nodes.push(node);
+    }
+    Ok(SpecClause { nodes, file, line: source_line, column })
+}
+
+fn parameters_and_authority(words: &[String], start: usize, line: usize) -> Result<(Vec<usize>, Vec<String>)> {
+    let mut at = start;
+    while at < words.len() && words[at] != "authority" { at += 1usize; }
+    let params = indices(&words[..at], start, line)?;
+    let authority = if at < words.len() { operation_set(&words[at + 1usize..]) } else { Vec::new() };
+    Ok((params, authority))
+}
+fn indices(words: &[String], start: usize, line: usize) -> Result<Vec<usize>> {
+    let mut result = Vec::new();
+    for at in start..words.len() {
+        result.push(number(words, at, line)?);
+    }
+    Ok(result)
+}
+
+fn place(words: &[String], start: usize, line: usize) -> Result<Place> {
+    let mut result = Place::local(number(words, start, line)?);
+    let mut at = start + 1;
+    while at < words.len() {
+        let projection = match words[at].as_str() {
+            "deref" => {
+                at += 1;
+                Projection::Deref
+            }
+            "field" => {
+                let index = number(words, at + 1, line)?;
+                at += 2;
+                Projection::Field(index)
+            }
+            "index" => {
+                let index = number(words, at + 1, line)?;
+                at += 2;
+                Projection::Index(index)
+            }
+            "variant" => {
+                let tag = number(words, at + 1, line)?;
+                let index = number(words, at + 2, line)?;
+                at += 3;
+                Projection::VariantField(tag, index)
+            }
+            _ => return Err(error(line, "unknown place projection")),
+        };
+        result.projections.push(projection);
+    }
+    Ok(result)
+}
+
+fn instruction(words: &[String], line: usize) -> Result<Instruction> {
+    let location = word(words, 0, line)?
+        .strip_prefix('@')
+        .ok_or_else(|| error(line, "instruction needs @[file/]source-line[:column]"))?;
+    let (file, location) = match location.split_once('/') {
+        Some((file, location)) => (
+            Some(file.parse::<usize>().map_err(|_| error(line, "invalid source file"))?),
+            location,
+        ),
+        None => (None, location),
+    };
+    let (source_line, column) = location.split_once(':').unwrap_or((location, "1"));
+    let source_line = source_line
+        .parse::<usize>()
+        .map_err(|_| error(line, "invalid source line"))?;
+    let column = column
+        .parse::<usize>()
+        .map_err(|_| error(line, "invalid source column"))?;
+    let op = match word(words, 1, line)? {
+        "text" | "image-ref" => {
+            let image = words[1] == "image-ref";
+            let size = if image { 5usize } else { 4usize };
+            exact(words, size, line)?;
+            let encoded = word(words, size - 1usize, line)?.as_bytes();
+            if encoded.len() % 2 != 0 {
+                return Err(error(
+                    line,
+                    "text bytes require pairs of hexadecimal digits",
+                ));
+            }
+            let mut bytes = Vec::new();
+            let mut at = 0;
+            while at < encoded.len() {
+                let mut value: u8 = 0;
+                for _ in 0..2 {
+                    let digit = encoded[at];
+                    let nibble = if digit >= b'0' && digit <= b'9' {
+                        digit - b'0'
+                    } else if digit >= b'a' && digit <= b'f' {
+                        digit - b'a' + 10
+                    } else if digit >= b'A' && digit <= b'F' {
+                        digit - b'A' + 10
+                    } else {
+                        return Err(error(line, "invalid text byte encoding"));
+                    };
+                    value = value * 16 + nibble;
+                    at += 1;
+                }
+                bytes.push(value);
+            }
+            let dst = number(words, 2, line)?;
+            if image {
+                Op::ImageRef { dst, name: word(words, 3, line)?.to_string(), bytes }
+            } else {
+                Op::Text { dst, bytes }
+            }
+        }
+        "int" => {
+            exact(words, 4, line)?;
+            Op::Int {
+                dst: number(words, 2, line)?,
+                value: word(words, 3, line)?
+                    .parse::<i64>()
+                    .map_err(|_| error(line, "invalid signed integer"))?,
+            }
+        }
+        "float" => {
+            exact(words, 4, line)?;
+            Op::Float {
+                dst: number(words, 2, line)?,
+                bits: word(words, 3, line)?
+                    .parse::<u64>()
+                    .map_err(|_| error(line, "invalid float bit pattern"))?,
+            }
+        }
+        "unit" => {
+            exact(words, 3, line)?;
+            Op::Unit {
+                dst: number(words, 2, line)?,
+            }
+        }
+        "read" => Op::Read {
+            dst: number(words, 2, line)?,
+            moving: flag(words, 3, "move", "copy", line)?,
+            place: place(words, 4, line)?,
+        },
+        "array" => Op::Array {
+            dst: number(words, 2, line)?,
+            elements: indices(words, 3, line)?,
+        },
+        "slice-borrow" => Op::SliceBorrow {
+            dst: number(words, 2, line)?,
+            mutable: flag(words, 3, "mut", "shared", line)?,
+            place: place(words, 4, line)?,
+        },
+        "view-range" => Op::ViewRange {
+            dst: number(words, 2, line)?,
+            mutable: flag(words, 3, "mut", "shared", line)?,
+            inclusive: flag(words, 4, "inclusive", "exclusive", line)?,
+            start: number(words, 5, line)?,
+            end: number(words, 6, line)?,
+            place: place(words, 7, line)?,
+        },
+        "borrow" => Op::Borrow {
+            dst: number(words, 2, line)?,
+            mutable: flag(words, 3, "mut", "shared", line)?,
+            place: place(words, 4, line)?,
+        },
+        "assign" => Op::Assign {
+            src: number(words, 2, line)?,
+            place: place(words, 3, line)?,
+        },
+        "drop" => Op::Drop {
+            place: place(words, 2, line)?,
+        },
+        "drop-if" => Op::DropIf {
+            place: place(words, 2, line)?,
+        },
+        "unary" => {
+            exact(words, 5, line)?;
+            Op::Unary {
+                dst: number(words, 2, line)?,
+                op: UnaryOp::parse(word(words, 3, line)?)
+                    .ok_or_else(|| error(line, "unknown unary operation"))?,
+                src: number(words, 4, line)?,
+            }
+        }
+        "binary" => {
+            exact(words, 6, line)?;
+            Op::Binary {
+                dst: number(words, 2, line)?,
+                op: BinaryOp::parse(word(words, 3, line)?)
+                    .ok_or_else(|| error(line, "unknown binary operation"))?,
+                left: number(words, 4, line)?,
+                right: number(words, 5, line)?,
+            }
+        }
+        "bind" => {
+            exact(words, 5, line)?;
+            Op::Bind { dst: number(words, 2, line)?, function: number(words, 3, line)?, environment: number(words, 4, line)? }
+        }
+        "invoke" => Op::Invoke { dst: number(words, 2, line)?, callee: number(words, 3, line)?, args: indices(words, 4, line)? },
+        "dyn-bind" => {
+            exact(words, 5, line)?;
+            Op::DynBind { dst: number(words, 2, line)?, witness: number(words, 3, line)?, source: number(words, 4, line)? }
+        }
+        "dyn-call" => Op::DynCall { dst: number(words, 2, line)?, callee: number(words, 3, line)?, slot: number(words, 4, line)?, args: indices(words, 5, line)? },
+        "call" => Op::Call {
+            dst: number(words, 2, line)?,
+            function: number(words, 3, line)?,
+            args: indices(words, 4, line)?,
+        },
+        "struct" => Op::Struct {
+            dst: number(words, 2, line)?,
+            fields: indices(words, 3, line)?,
+        },
+        "variant" => Op::Variant {
+            dst: number(words, 2, line)?,
+            variant: number(words, 3, line)?,
+            fields: indices(words, 4, line)?,
+        },
+        "tag" => {
+            exact(words, 4, line)?;
+            Op::Discriminant {
+                dst: number(words, 2, line)?,
+                src: number(words, 3, line)?,
+            }
+        }
+        "tag-test" => {
+            exact(words, 5, line)?;
+            Op::TagTest {
+                dst: number(words, 2, line)?,
+                place: Place::local(number(words, 3, line)?),
+                variant: number(words, 4, line)?,
+            }
+        }
+        "tag-test-place" => Op::TagTest {
+            dst: number(words, 2, line)?,
+            variant: number(words, 3, line)?,
+            place: place(words, 4, line)?,
+        },
+        "intrinsic" => Op::Intrinsic {
+            dst: number(words, 2, line)?,
+            name: IntrinsicOp::parse(word(words, 3, line)?)
+                .ok_or_else(|| error(line, "unknown intrinsic operation"))?,
+            args: indices(words, 4, line)?,
+        },
+        "if" => {
+            exact(words, 3, line)?;
+            Op::If {
+                condition: number(words, 2, line)?,
+            }
+        }
+        "break-to" | "continue-to" => {
+            exact(words, 3, line)?;
+            let depth = number(words, 2, line)?;
+            if words[1] == "break-to" {
+                Op::BreakTo { depth }
+            } else {
+                Op::ContinueTo { depth }
+            }
+        }
+        "return" => {
+            exact(words, 3, line)?;
+            Op::Return {
+                src: number(words, 2, line)?,
+            }
+        }
+        "trap" => {
+            exact(words, 3, line)?;
+            Op::Trap {
+                message: word(words, 2, line)?.to_string(),
+            }
+        }
+        name => {
+            exact(words, 2, line)?;
+            match name {
+                "else" => Op::Else,
+                "end" => Op::End,
+                "loop" => Op::Loop,
+                "break" => Op::Break,
+                "continue" => Op::Continue,
+                _ => return Err(error(line, "unknown instruction")),
+            }
+        }
+    };
+    Ok(Instruction {
+        op,
+        file,
+        line: source_line,
+        column,
+    })
+}
+
+fn return_leaf(words: &[String], line: usize) -> Result<ReturnLeaf> {
+    let pivot = words
+        .iter()
+        .position(|word| matches!(word.as_str(), "exact" | "bound" | "static" | "disjoint"))
+        .ok_or_else(|| {
+            error(line, "return leaf needs exact, bound, disjoint, or static origin")
+        })?;
+    let result = place(&words[..pivot], 1, line)?;
+    if result.local != 0 {
+        return Err(error(line, "result place uses root zero"));
+    }
+    let origin = if words[pivot] == "static" {
+        exact(words, pivot + 1, line)?;
+        LeafOrigin::Static
+    } else {
+        let mut inputs = Vec::new();
+        for words in words[pivot + 1..].split(|word| word == "or") {
+            let input = place(words, 0, line)?;
+            inputs.push(InputLeaf {
+                index: input.local,
+                projections: input.projections,
+            });
+        }
+        LeafOrigin::Inputs {
+            inputs,
+            exact: words[pivot] == "exact",
+        }
+    };
+    Ok(ReturnLeaf { separated: words[pivot] == "disjoint", projections: result.projections, origin })
+}
+fn append_return_leaf(source: &mut Option<ReturnSource>, leaf: ReturnLeaf, line: usize) -> Result<()> {
+    if source.is_none() { *source = Some(ReturnSource::Leaves(Vec::new())); }
+    match source {
+        Some(ReturnSource::Leaves(leaves)) => leaves.push(leaf),
+        _ => return Err(error(line, "cannot combine aggregate and per-leaf return contracts")),
+    }
+    Ok(())
+}
+
+/// Parse text into unchecked IR. Only check::check may grant backend access.
+pub fn read(text: &str) -> Result<Program> {
+    if text.is_empty() {
+        return Err(error(1, "expected velvalia-ir 1 header"));
+    }
+    let mut program = Program {
+        sources: Vec::new(), destructors: Vec::new(), dyn_witnesses: Vec::new(),
+        types: Vec::new(),
+        functions: Vec::new(),
+    };
+    let mut current: Option<Function> = None;
+    let mut enumeration: Option<Type> = None;
+    let mut last_line = 1;
+    for (offset, line_text) in text.lines().enumerate() {
+        let line = offset + 1;
+        last_line = line;
+        if offset == 0 {
+            if line_text != "velvalia-ir 1" {
+                return Err(error(1, "expected velvalia-ir 1 header"));
+            }
+            continue;
+        }
+        let words = words(line_text, line)?;
+        if words.is_empty() {
+            continue;
+        }
+        if let Some(mut ty) = enumeration.take() {
+            if matches!(ty.kind, TypeKind::Dyn { .. }) {
+                if words[0] == "endtype" {
+                    exact(&words, 1, line)?;
+                    program.types.push(ty);
+                    continue;
+                }
+                {
+                    let TypeKind::Dyn { slots, .. } = &mut ty.kind else { unreachable!() };
+                    match words[0].as_str() {
+                        "slot" => {
+                            let result = number(&words, 3, line)?;
+                            let (params, authority) = parameters_and_authority(&words, 4, line)?;
+                            slots.push(DynSlot { requires: Vec::new(), ensures: Vec::new(), authority,
+                                name: word(&words, 1, line)?.to_string(),
+                                mutable: flag(&words, 2, "mut", "shared", line)?,
+                                result, params, return_source: None,
+                            });
+                        }
+                        "slot-requires" | "slot-ensures" => {
+                            let slot = slots.last_mut().ok_or_else(|| error(line, "specification needs a slot"))?;
+                            let clause = spec_clause(&words, 0, line)?;
+                            if words[0] == "slot-requires" { slot.requires.push(clause); }
+                            else { slot.ensures.push(clause); }
+                        }
+                        "slot-from" => {
+                            let slot = slots.last_mut().ok_or_else(|| error(line, "slot origin needs a slot"))?;
+                            if slot.return_source.is_some() { return Err(error(line, "duplicate slot origin")); }
+                            slot.return_source = Some(if word(&words, 1, line)? == "static" {
+                                exact(&words, 2, line)?; ReturnSource::Static
+                            } else {
+                                let source = place(&words, 1, line)?;
+                                ReturnSource::Parameter { index: source.local, projections: source.projections }
+                            });
+                        }
+                        "slot-return-leaf" => {
+                            let slot = slots.last_mut().ok_or_else(|| error(line, "slot origin needs a slot"))?;
+                            append_return_leaf(&mut slot.return_source, return_leaf(&words, line)?, line)?;
+                        }
+                        _ => return Err(error(line, "expected slot, slot origin, or endtype")),
+                    }
+                }
+                enumeration = Some(ty);
+                continue;
+            }
+            match words[0].as_str() {
+                "variant" => {
+                    let variant = Variant {
+                        name: word(&words, 1, line)?.to_string(),
+                        fields: fields(&words, 2, line)?,
+                    };
+                    if let TypeKind::Enum { variants, .. } = &mut ty.kind {
+                        variants.push(variant);
+                    }
+                    enumeration = Some(ty);
+                }
+                "endtype" => {
+                    exact(&words, 1, line)?;
+                    program.types.push(ty);
+                }
+                _ => return Err(error(line, "expected variant or endtype")),
+            }
+            continue;
+        }
+        if let Some(mut function) = current.take() {
+            match words[0].as_str() {
+                "requires" => { function.requires.push(spec_clause(&words, function.file, line)?); }
+                "ensures" => { function.ensures.push(spec_clause(&words, function.file, line)?); }
+                "authority" => {
+                    if function.authority.is_some() { return Err(error(line, "repeated authority bound")); }
+                    let location = word(&words, 1, line)?.strip_prefix('@')
+                        .ok_or_else(|| error(line, "authority needs @[file/]source-line[:column]"))?;
+                    let (file, location) = match location.split_once('/') {
+                        Some((file, location)) => (file.parse::<usize>().map_err(|_| error(line, "invalid authority file"))?, location),
+                        None => (function.file, location),
+                    };
+                    let (source_line, column) = match location.split_once(':') {
+                        Some((source_line, column)) => (source_line, column.parse::<usize>().map_err(|_| error(line, "invalid authority column"))?),
+                        None => (location, 1usize),
+                    };
+                    let source_line = source_line.parse::<usize>().map_err(|_| error(line, "invalid authority line"))?;
+                    let mut operations = std::collections::BTreeSet::new();
+                    for operation in &words[2usize..] { operations.insert(operation.clone()); }
+                    let mut names = Vec::new();
+                    for operation in operations { names.push(operation); }
+                    function.authority = Some(crate::ir::AuthorityCeiling { operations: names, file, line: source_line, column });
+                }
+                "local" => {
+                    exact(&words, 4, line)?;
+                    function.locals.push(Local {
+                        name: words[1].clone(),
+                        ty: number(&words, 2, line)?,
+                        mutable: flag(&words, 3, "mut", "let", line)?,
+                    });
+                }
+                "return-leaf" => {
+                    append_return_leaf(&mut function.return_source, return_leaf(&words, line)?, line)?;
+                }
+                "endfn" => {
+                    exact(&words, 1, line)?;
+                    program.functions.push(function);
+                    continue;
+                }
+                _ => function.body.push(instruction(&words, line)?),
+            }
+            current = Some(function);
+            continue;
+        }
+        match words[0].as_str() {
+            "source" => {
+                exact(&words, 2, line)?;
+                program.sources.push(words[1].clone());
+            }
+            "type" => {
+                let name = word(&words, 1, line)?.to_string();
+                let kind = match word(&words, 2, line)? {
+                    "unit" => {
+                        exact(&words, 3, line)?;
+                        TypeKind::Unit
+                    }
+                    "bool" => {
+                        exact(&words, 3, line)?;
+                        TypeKind::Bool
+                    }
+                    "char" => {
+                        exact(&words, 3, line)?;
+                        TypeKind::Char
+                    }
+                    "f32" => {
+                        exact(&words, 3, line)?;
+                        TypeKind::F32
+                    }
+                    "f64" => {
+                        exact(&words, 3, line)?;
+                        TypeKind::F64
+                    }
+                    "function" => {
+                        let result = number(&words, 3, line)?;
+                        let (params, authority) = parameters_and_authority(&words, 4, line)?;
+                        TypeKind::Function { result, params, authority }
+                    }
+                    "dyn" => {
+                        let drop_authority = if words.len() == 3usize { Vec::new() } else {
+                            if word(&words, 3, line)? != "drop-authority" { return Err(error(line, "expected dyn drop-authority set")); }
+                            operation_set(&words[4usize..])
+                        };
+                        TypeKind::Dyn { slots: Vec::new(), drop_authority }
+                    }
+                    "str" => {
+                        exact(&words, 3, line)?;
+                        TypeKind::Str
+                    }
+                    "world" => {
+                        exact(&words, 3, line)?;
+                        TypeKind::World
+                    }
+                    "stdout" => {
+                        exact(&words, 3, line)?;
+                        TypeKind::Stdout
+                    }
+                    "stdin" | "stderr" | "directory" | "read_directory" | "read_file" | "image" | "channel" | "worker" | "read_region" | "foreign_command" | "foreign_session" | "null_device" | "file" | "process" | "clock" | "child"
+                    | "listener" | "connector" | "tcp_port" | "temporary_files" | "readiness" | "entropy" | "stop"
+                    | "arguments" | "environment" | "exit_status" => {
+                        exact(&words, 3, line)?;
+                        match words[2].as_str() {
+                            "arguments" => TypeKind::Arguments,
+                            "environment" => TypeKind::Environment,
+                            "exit_status" => TypeKind::ExitStatus,
+                            "stdin" => TypeKind::Stdin,
+                            "stderr" => TypeKind::Stderr,
+                            "directory" => TypeKind::Directory,
+                            "read_directory" => TypeKind::ReadDirectory,
+                            "read_file" => TypeKind::ReadFile,
+                            "image" => TypeKind::Image,
+                            "channel" => TypeKind::Channel,
+                            "worker" => TypeKind::Worker,
+                            "read_region" => TypeKind::ReadRegion,
+                            "foreign_command" => TypeKind::ForeignCommand,
+                            "foreign_session" => TypeKind::ForeignSession,
+                            "null_device" => TypeKind::NullDevice,
+                            "process" => TypeKind::Process,
+                            "clock" => TypeKind::Clock,
+                            "child" => TypeKind::Child,
+                            "listener" => TypeKind::Listener,
+                            "connector" => TypeKind::Connector,
+                            "tcp_port" => TypeKind::TcpPort,
+                            "temporary_files" => TypeKind::TemporaryFiles,
+                            "readiness" => TypeKind::Readiness,
+                            "entropy" => TypeKind::Entropy,
+                            "stop" => TypeKind::Stop,
+                            _ => TypeKind::File,
+                        }
+                    }
+                    "int" => {
+                        exact(&words, 5, line)?;
+                        let bits = word(&words, 3, line)?
+                            .parse::<u8>()
+                            .map_err(|_| error(line, "invalid integer bit width"))?;
+                        TypeKind::Int {
+                            bits,
+                            signed: flag(&words, 4, "signed", "unsigned", line)?,
+                        }
+                    }
+                    "ref" | "slice" => {
+                        exact(&words, 5, line)?;
+                        let mutable = flag(&words, 3, "mut", "shared", line)?;
+                        let inner = number(&words, 4, line)?;
+                        if words[2] == "ref" {
+                            TypeKind::Ref { inner, mutable }
+                        } else {
+                            TypeKind::Slice { inner, mutable }
+                        }
+                    }
+                    "array" => {
+                        exact(&words, 5, line)?;
+                        TypeKind::Array {
+                            inner: number(&words, 3, line)?,
+                            len: number(&words, 4, line)?,
+                        }
+                    }
+                    "vec" | "box" | "cell" | "refcell" => {
+                        exact(&words, 4, line)?;
+                        let inner = number(&words, 3, line)?;
+                        match words[2].as_str() {
+                            "vec" => TypeKind::Vec { inner },
+                            "box" => TypeKind::Box { inner },
+                            "cell" => TypeKind::Cell { inner },
+                            _ => TypeKind::RefCell { inner },
+                        }
+                    }
+                    "guard" => {
+                        exact(&words, 5, line)?;
+                        TypeKind::Guard {
+                            mutable: flag(&words, 3, "mut", "shared", line)?,
+                            reference: number(&words, 4, line)?,
+                        }
+                    }
+                    "struct" => {
+                        let mode = word(&words, 3, line)?;
+                        let sealed = mode == "sealed";
+                        let must_consume = mode == "consume";
+                        let at = if sealed { 4usize } else { 3usize };
+                        TypeKind::Struct {
+                            sealed,
+                            copy: !must_consume && flag(&words, at, "copy", "move", line)?,
+                            must_consume,
+                            fields: fields(&words, at + 1usize, line)?,
+                        }
+                    }
+                    "enum" => {
+                        let sealed = word(&words, 3, line)? == "sealed";
+                        let at = if sealed { 4usize } else { 3usize };
+                        exact(&words, at + 1usize, line)?;
+                        TypeKind::Enum {
+                            sealed,
+                            copy: enum_flag(text, line_text, &words, line, at)?,
+                            variants: Vec::new(),
+                        }
+                    }
+                    _ => return Err(error(line, "unknown type shape")),
+                };
+                if matches!(kind, TypeKind::Enum { .. } | TypeKind::Dyn { .. }) {
+                    enumeration = Some(Type { seal_members: None, name, kind });
+                } else {
+                    program.types.push(Type { seal_members: None, name, kind });
+                }
+            }
+            "seal-members" => {
+                let index = number(&words, 1, line)?;
+                let ty = program.types.get_mut(index).ok_or_else(|| error(line, "seal-members needs a preceding type declaration"))?;
+                if ty.seal_members.is_some() { return Err(error(line, "repeated seal-members declaration")); }
+                ty.seal_members = Some(indices(&words, 2, line)?);
+            }
+            "witness" => {
+                let owned = flag(&words, 1, "owned", "borrowed", line)?;
+                let drop = if word(&words, 4, line)? == "none" { None } else { Some(number(&words, 4, line)?) };
+                program.dyn_witnesses.push(DynWitness { owned, interface: number(&words, 2, line)?,
+                    payload: number(&words, 3, line)?, drop, methods: indices(&words, 5, line)? });
+            }
+            "destructor" => {
+                exact(&words, 3, line)?;
+                program
+                    .destructors
+                    .push((number(&words, 1, line)?, number(&words, 2, line)?));
+            }
+            "fn" => {
+                if words.len() < 4 {
+                    return Err(error(
+                        line,
+                        "function needs name, parameter count, and result type",
+                    ));
+                }
+                let mut test = false;
+                let mut return_source = None;
+                let mut file = None;
+                let mut at = 4;
+                while at < words.len() {
+                    match words[at].as_str() {
+                        "test" if !test => {
+                            test = true;
+                            at += 1;
+                        }
+                        "file" if file.is_none() => {
+                            file = Some(number(&words, at + 1, line)?);
+                            at += 2;
+                        }
+                        "from" if return_source.is_none() => {
+                            return_source = Some(if word(&words, at + 1, line)? == "static" {
+                                ReturnSource::Static
+                            } else {
+                                let mut end = at + 2;
+                                while end < words.len()
+                                    && !matches!(words[end].as_str(), "test" | "file" | "from")
+                                {
+                                    end += 1;
+                                }
+                                let source = place(&words[..end], at + 1, line)?;
+                                at = end - 2;
+                                ReturnSource::Parameter {
+                                    index: source.local,
+                                    projections: source.projections,
+                                }
+                            });
+                            at += 2;
+                        }
+                        _ => return Err(error(line, "unknown or repeated function flag")),
+                    }
+                }
+                current = Some(Function { requires: Vec::new(), ensures: Vec::new(), authority: None,
+                    file: file.unwrap_or(0),
+                    name: words[1].clone(),
+                    params: number(&words, 2, line)?,
+                    result: number(&words, 3, line)?,
+                    return_source,
+                    locals: Vec::new(),
+                    body: Vec::new(),
+                    test,
+                });
+            }
+            _ => return Err(error(line, "expected type or function")),
+        }
+    }
+    if enumeration.is_some() {
+        return Err(error(last_line, "missing endtype"));
+    }
+    if current.is_some() {
+        return Err(error(last_line, "missing endfn"));
+    }
+    Ok(program)
+}
+
+fn quoted(text: &str) -> String {
+    let mut result = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => result.push_str("\\\""),
+            '\\' => result.push_str("\\\\"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            c if c.is_control() => result.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => result.push(c),
+        }
+    }
+    result.push('"');
+    result
+}
+
+fn write_fields(text: &mut String, fields: &[Field]) {
+    for field in fields {
+        text.push_str(&format!(" {} {}", quoted(&field.name), field.ty));
+    }
+}
+
+fn write_indices(text: &mut String, indices: &[usize]) {
+    for index in indices {
+        text.push_str(&format!(" {index}"));
+    }
+}
+
+fn write_place(text: &mut String, place: &Place) {
+    text.push_str(&format!(" {}", place.local));
+    write_projections(text, &place.projections);
+}
+fn write_projections(text: &mut String, projections: &[Projection]) {
+    for projection in projections {
+        match projection {
+            Projection::Deref => text.push_str(" deref"),
+            Projection::Field(field) => text.push_str(&format!(" field {field}")),
+            Projection::VariantField(variant, field) => {
+                text.push_str(&format!(" variant {variant} {field}"))
+            }
+            Projection::Index(index) => text.push_str(&format!(" index {index}")),
+        }
+    }
+}
+
+fn write_instruction(text: &mut String, instruction: &Instruction) {
+    text.push('@');
+    if let Some(file) = instruction.file { text.push_str(&format!("{file}/")); }
+    text.push_str(&format!("{}:{} ", instruction.line, instruction.column));
+    match &instruction.op {
+        Op::Text { dst, bytes } | Op::ImageRef { dst, bytes, .. } => {
+            let mut encoded = String::new();
+            for byte in bytes {
+                encoded.push_str(&format!("{byte:02x}"));
+            }
+            if let Op::ImageRef { name, .. } = &instruction.op {
+                text.push_str(&format!("image-ref {dst} {} {}", quoted(name), quoted(&encoded)));
+            } else {
+                text.push_str(&format!("text {dst} {}", quoted(&encoded)));
+            }
+        }
+        Op::Int { dst, value } => text.push_str(&format!("int {dst} {value}")),
+        Op::Float { dst, bits } => text.push_str(&format!("float {dst} {bits}")),
+        Op::Unit { dst } => text.push_str(&format!("unit {dst}")),
+        Op::Read { dst, place, moving } => {
+            text.push_str(&format!(
+                "read {dst} {}",
+                if *moving { "move" } else { "copy" }
+            ));
+            write_place(text, place);
+        }
+        Op::Borrow {
+            dst,
+            place,
+            mutable,
+        } => {
+            text.push_str(&format!(
+                "borrow {dst} {}",
+                if *mutable { "mut" } else { "shared" }
+            ));
+            write_place(text, place);
+        }
+        Op::Array { dst, elements } => {
+            text.push_str(&format!("array {dst}"));
+            write_indices(text, elements);
+        }
+        Op::SliceBorrow {
+            dst,
+            place,
+            mutable,
+        } => {
+            text.push_str(&format!(
+                "slice-borrow {dst} {}",
+                if *mutable { "mut" } else { "shared" }
+            ));
+            write_place(text, place);
+        }
+        Op::ViewRange {
+            dst,
+            place,
+            start,
+            end,
+            inclusive,
+            mutable,
+        } => {
+            text.push_str(&format!(
+                "view-range {dst} {} {} {start} {end}",
+                if *mutable { "mut" } else { "shared" },
+                if *inclusive { "inclusive" } else { "exclusive" },
+            ));
+            write_place(text, place);
+        }
+        Op::Assign { place, src } => {
+            text.push_str(&format!("assign {src}"));
+            write_place(text, place);
+        }
+        Op::Drop { place } => {
+            text.push_str("drop");
+            write_place(text, place);
+        }
+        Op::DropIf { place } => {
+            text.push_str("drop-if");
+            write_place(text, place);
+        }
+        Op::Unary { dst, op, src } => {
+            text.push_str(&format!("unary {dst} {} {src}", quoted(op.as_str())))
+        }
+        Op::Binary {
+            dst,
+            op,
+            left,
+            right,
+        } => text.push_str(&format!(
+            "binary {dst} {} {left} {right}",
+            quoted(op.as_str())
+        )),
+        Op::Call {
+            dst,
+            function,
+            args,
+        } => {
+            text.push_str(&format!("call {dst} {function}"));
+            write_indices(text, args);
+        }
+        Op::Bind { dst, function, environment } => text.push_str(&format!("bind {dst} {function} {environment}")),
+        Op::DynBind { dst, witness, source } => text.push_str(&format!("dyn-bind {dst} {witness} {source}")),
+        Op::DynCall { dst, callee, slot, args } => {
+            text.push_str(&format!("dyn-call {dst} {callee} {slot}"));
+            for argument in args { text.push_str(&format!(" {argument}")); }
+        }
+        Op::Invoke { dst, callee, args } => {
+            text.push_str(&format!("invoke {dst} {callee}"));
+            write_indices(text, args);
+        }
+        Op::Struct { dst, fields } => {
+            text.push_str(&format!("struct {dst}"));
+            write_indices(text, fields);
+        }
+        Op::Variant {
+            dst,
+            variant,
+            fields,
+        } => {
+            text.push_str(&format!("variant {dst} {variant}"));
+            write_indices(text, fields);
+        }
+        Op::Discriminant { dst, src } => text.push_str(&format!("tag {dst} {src}")),
+        Op::TagTest {
+            dst,
+            place,
+            variant,
+        } => {
+            text.push_str(&format!("tag-test-place {dst} {variant}"));
+            write_place(text, place);
+        }
+        Op::Intrinsic { dst, name, args } => {
+            text.push_str(&format!("intrinsic {dst} {}", quoted(name.as_str())));
+            write_indices(text, args);
+        }
+        Op::If { condition } => text.push_str(&format!("if {condition}")),
+        Op::Else => text.push_str("else"),
+        Op::End => text.push_str("end"),
+        Op::Loop => text.push_str("loop"),
+        Op::Break => text.push_str("break"),
+        Op::Continue => text.push_str("continue"),
+        Op::BreakTo { depth } => text.push_str(&format!("break-to {depth}")),
+        Op::ContinueTo { depth } => text.push_str(&format!("continue-to {depth}")),
+        Op::Return { src } => text.push_str(&format!("return {src}")),
+        Op::Trap { message } => text.push_str(&format!("trap {}", quoted(message))),
+    }
+    text.push('\n');
+}
+
+/// Source-less IR is its own source: annotate actual input lines before admission.
+/// Explicit source maps retain the producer's recorded locations unchanged.
+pub fn read_located(text: &str, path: &str) -> Result<Program> {
+    let mut program = read(text)?;
+    if !program.sources.is_empty() { return Ok(program); }
+    program.sources.push(path.to_string());
+    let mut function = 0usize;
+    let mut instruction_index = 0usize;
+    let mut require_index = 0usize;
+    let mut ensure_index = 0usize;
+    let mut inside = false;
+    for (offset, line_text) in text.lines().enumerate() {
+        let line = offset + 1;
+        let fields = words(line_text, line)?;
+        if fields.is_empty() { continue; }
+        if fields[0] == "fn" {
+            inside = true;
+            instruction_index = 0;
+            require_index = 0; ensure_index = 0;
+            program.functions[function].file = 0;
+        } else if fields[0] == "endfn" {
+            inside = false;
+            function += 1;
+        } else if inside && fields[0] == "requires" {
+            let clause = &mut program.functions[function].requires[require_index];
+            clause.file = 0; clause.line = line; clause.column = 1;
+            require_index += 1;
+        } else if inside && fields[0] == "ensures" {
+            let clause = &mut program.functions[function].ensures[ensure_index];
+            clause.file = 0; clause.line = line; clause.column = 1;
+            ensure_index += 1;
+        } else if inside && fields[0] == "authority" {
+            if let Some(bound) = &mut program.functions[function].authority {
+                bound.file = 0; bound.line = line; bound.column = 1;
+            }
+        } else if inside && fields[0] != "local" && fields[0] != "return-leaf" {
+            let instruction = &mut program.functions[function].body[instruction_index];
+            instruction.file = None;
+            instruction.line = line;
+            instruction.column = 1;
+            instruction_index += 1;
+        }
+    }
+    Ok(program)
+}
+
+pub fn write(program: &Program) -> String {
+    let mut text = "velvalia-ir 1\n".to_string();
+    for source in &program.sources { text.push_str(&format!("source {}\n", quoted(source))); }
+    for (index, ty) in program.types.iter().enumerate() {
+        text.push_str(&format!("type {} ", quoted(&ty.name)));
+        match &ty.kind {
+            TypeKind::Unit => text.push_str("unit"),
+            TypeKind::Bool => text.push_str("bool"),
+            TypeKind::Char => text.push_str("char"),
+            TypeKind::F32 => text.push_str("f32"),
+            TypeKind::F64 => text.push_str("f64"),
+            TypeKind::Function { params, result, authority } => {
+                text.push_str(&format!("function {result}"));
+                write_indices(&mut text, params);
+                if !authority.is_empty() {
+                    text.push_str(" authority");
+                    for operation in authority { text.push(' '); text.push_str(&quoted(operation)); }
+                }
+            }
+            TypeKind::Str => text.push_str("str"),
+            TypeKind::Dyn { slots, drop_authority } => {
+                text.push_str("dyn");
+                if !drop_authority.is_empty() {
+                    text.push_str(" drop-authority");
+                    for operation in drop_authority { text.push(' '); text.push_str(&quoted(operation)); }
+                }
+                text.push('\n');
+                for slot in slots {
+                    text.push_str(&format!("slot {} {} {}", quoted(&slot.name), if slot.mutable { "mut" } else { "shared" }, slot.result));
+                    for parameter in &slot.params { text.push_str(&format!(" {parameter}")); }
+                    if !slot.authority.is_empty() {
+                        text.push_str(" authority");
+                        for operation in &slot.authority { text.push(' '); text.push_str(&quoted(operation)); }
+                    }
+                    text.push('\n');
+                    write_spec_clauses(&mut text, "slot-requires", &slot.requires);
+                    write_spec_clauses(&mut text, "slot-ensures", &slot.ensures);
+                    match &slot.return_source {
+                        Some(ReturnSource::Static) => text.push_str("slot-from static\n"),
+                        Some(ReturnSource::Parameter { index, projections }) => {
+                            text.push_str(&format!("slot-from {index}")); write_projections(&mut text, projections); text.push('\n');
+                        }
+                        Some(ReturnSource::Leaves(leaves)) => {
+                            for leaf in leaves { write_return_leaf(&mut text, "slot-return-leaf", leaf); }
+                        }
+                        None => {}
+                    }
+                }
+                text.push_str("endtype");
+            }
+            TypeKind::World => text.push_str("world"),
+            TypeKind::Arguments => text.push_str("arguments"),
+            TypeKind::Environment => text.push_str("environment"),
+            TypeKind::ExitStatus => text.push_str("exit_status"),
+            TypeKind::Stdout => text.push_str("stdout"),
+            TypeKind::Stdin => text.push_str("stdin"),
+            TypeKind::Stderr => text.push_str("stderr"),
+            TypeKind::Directory => text.push_str("directory"),
+            TypeKind::ReadDirectory => text.push_str("read_directory"),
+            TypeKind::ReadFile => text.push_str("read_file"),
+            TypeKind::Image => text.push_str("image"),
+            TypeKind::Channel => text.push_str("channel"),
+            TypeKind::Worker => text.push_str("worker"),
+            TypeKind::ReadRegion => text.push_str("read_region"),
+            TypeKind::ForeignCommand => text.push_str("foreign_command"),
+            TypeKind::ForeignSession => text.push_str("foreign_session"),
+            TypeKind::NullDevice => text.push_str("null_device"),
+            TypeKind::File => text.push_str("file"),
+            TypeKind::Process => text.push_str("process"),
+            TypeKind::Clock => text.push_str("clock"),
+            TypeKind::Child => text.push_str("child"),
+            TypeKind::Listener => text.push_str("listener"),
+            TypeKind::Connector => text.push_str("connector"),
+            TypeKind::TcpPort => text.push_str("tcp_port"),
+            TypeKind::TemporaryFiles => text.push_str("temporary_files"),
+            TypeKind::Readiness => text.push_str("readiness"),
+            TypeKind::Entropy => text.push_str("entropy"),
+            TypeKind::Stop => text.push_str("stop"),
+            TypeKind::Int { bits, signed } => text.push_str(&format!(
+                "int {bits} {}",
+                if *signed { "signed" } else { "unsigned" }
+            )),
+            TypeKind::Ref { inner, mutable } | TypeKind::Slice { inner, mutable } => {
+                text.push_str(&format!(
+                    "{} {} {inner}",
+                    if matches!(ty.kind, TypeKind::Ref { .. }) {
+                        "ref"
+                    } else {
+                        "slice"
+                    },
+                    if *mutable { "mut" } else { "shared" }
+                ));
+            }
+            TypeKind::Array { inner, len } => text.push_str(&format!("array {inner} {len}")),
+            TypeKind::Vec { inner } => text.push_str(&format!("vec {inner}")),
+            TypeKind::Box { inner } => text.push_str(&format!("box {inner}")),
+            TypeKind::Cell { inner } => text.push_str(&format!("cell {inner}")),
+            TypeKind::RefCell { inner } => text.push_str(&format!("refcell {inner}")),
+            TypeKind::Guard { reference, mutable } => text.push_str(&format!(
+                "guard {} {reference}",
+                if *mutable { "mut" } else { "shared" }
+            )),
+            TypeKind::Struct { fields, copy, must_consume, sealed } => {
+                text.push_str(if *sealed { "struct sealed " } else { "struct " });
+                text.push_str(if *must_consume { "consume" } else if *copy { "copy" } else { "move" });
+                write_fields(&mut text, fields);
+            }
+            TypeKind::Enum { variants, copy, sealed } => {
+                text.push_str(if *sealed { "enum sealed " } else { "enum " });
+                text.push_str(if *copy { "copy\n" } else { "move\n" });
+                for variant in variants {
+                    text.push_str(&format!("variant {}", quoted(&variant.name)));
+                    write_fields(&mut text, &variant.fields);
+                    text.push('\n');
+                }
+                text.push_str("endtype");
+            }
+        }
+        text.push('\n');
+        if let Some(members) = &ty.seal_members {
+            text.push_str(&format!("seal-members {index}"));
+            for member in members { text.push_str(&format!(" {member}")); }
+            text.push('\n');
+        }
+    }
+    for (ty, function) in &program.destructors {
+        text.push_str(&format!("destructor {ty} {function}\n"));
+    }
+    for witness in &program.dyn_witnesses {
+        text.push_str(&format!("witness {} {} {} ", if witness.owned { "owned" } else { "borrowed" }, witness.interface, witness.payload));
+        match witness.drop { Some(function) => text.push_str(&format!("{function}")), None => text.push_str("none") }
+        for method in &witness.methods { text.push_str(&format!(" {method}")); }
+        text.push('\n');
+    }
+    for function in &program.functions {
+        write_function_into(&mut text, function);
+    }
+    text
+}
+
+fn write_return_leaf(text: &mut String, name: &str, leaf: &ReturnLeaf) {
+    text.push_str(&format!("{name} 0"));
+    write_projections(text, &leaf.projections);
+    match &leaf.origin {
+        LeafOrigin::Static => text.push_str(" static"),
+        LeafOrigin::Inputs { inputs, exact } => {
+            text.push_str(if leaf.separated { " disjoint " } else if *exact { " exact " } else { " bound " });
+            for (index, input) in inputs.iter().enumerate() {
+                if index != 0 { text.push_str(" or "); }
+                text.push_str(&format!("{}", input.index));
+                write_projections(text, &input.projections);
+            }
+        }
+    }
+    text.push('\n');
+}
+
+fn write_function_into(text: &mut String, function: &Function) {
+    text.push_str(&format!(
+        "fn {} {} {}",
+        quoted(&function.name),
+        function.params,
+        function.result
+    ));
+    if function.file != 0 {
+        text.push_str(&format!(" file {}", function.file));
+    }
+    if let Some(source) = &function.return_source {
+        match source {
+            ReturnSource::Parameter { index, projections } => {
+                text.push_str(&format!(" from {index}"));
+                write_projections(text, projections);
+            }
+            ReturnSource::Static => text.push_str(" from static"),
+            ReturnSource::Leaves(_) => {}
+        }
+    }
+    if function.test {
+        text.push_str(" test");
+    }
+    text.push('\n');
+    if let Some(bound) = &function.authority {
+        text.push_str(&format!("authority @{}/{}:{}", bound.file, bound.line, bound.column));
+        for operation in &bound.operations { text.push(' '); text.push_str(&quoted(operation)); }
+        text.push('\n');
+    }
+    write_spec_clauses(text, "requires", &function.requires);
+    write_spec_clauses(text, "ensures", &function.ensures);
+    if let Some(ReturnSource::Leaves(leaves)) = &function.return_source {
+        for leaf in leaves { write_return_leaf(text, "return-leaf", leaf); }
+    }
+    for local in &function.locals {
+        text.push_str(&format!(
+            "local {} {} {}\n",
+            quoted(&local.name),
+            local.ty,
+            if local.mutable { "mut" } else { "let" }
+        ));
+    }
+    for instruction in &function.body {
+        write_instruction(text, instruction);
+    }
+    text.push_str("endfn\n");
+}
+
+/// Canonical local body bytes for content identities, without cloning the body.
+pub(crate) fn write_function(function: &Function) -> String {
+    let mut text = String::new();
+    write_function_into(&mut text, function);
+    text
+}
+
+fn write_spec_clauses(text: &mut String, name: &str, clauses: &[SpecClause]) {
+    for clause in clauses {
+        text.push_str(&format!("{name} @{}/{}:{}", clause.file, clause.line, clause.column));
+        for node in &clause.nodes {
+            match node {
+                SpecOp::Bool(value) => text.push_str(if *value { " bool:true" } else { " bool:false" }),
+                SpecOp::Int(value) => text.push_str(&format!(" int:{value}")),
+                SpecOp::Usize(value) => text.push_str(&format!(" usize:{value}")),
+                SpecOp::ParamLen(index) => text.push_str(&format!(" param_len:{index}")),
+                SpecOp::ParamOwnedLen(index) => text.push_str(&format!(" param_owned_len:{index}")),
+                SpecOp::ResultOwnedLen => text.push_str(" result_owned_len"),
+                SpecOp::ResultLen => text.push_str(" result_len"),
+                SpecOp::Param(index) => text.push_str(&format!(" param:{index}")),
+                SpecOp::Result => text.push_str(" result"),
+                SpecOp::Not(input) => text.push_str(&format!(" not:{input}")),
+                SpecOp::Binary { op, left, right } => text.push_str(&format!(" binary:{}:{left}:{right}", op.as_str())),
+            }
+        }
+        text.push('\n');
+    }
+}

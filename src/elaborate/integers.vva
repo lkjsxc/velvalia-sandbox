@@ -1,0 +1,321 @@
+//! Integer constants share one typed validation path in expressions and patterns.
+use super::{Builder, Result, a, err, ir};
+use crate::syntax::integer_literals::magnitude128;
+use std::collections::BTreeMap;
+
+fn integer_suffix(index: usize) -> &'static str {
+    match index {
+        0 => "usize",
+        1 => "isize",
+        2 => "u64",
+        3 => "i64",
+        4 => "u32",
+        5 => "i32",
+        6 => "u16",
+        7 => "i16",
+        8 => "u8",
+        9 => "i8",
+        10 => "u128",
+        11 => "i128",
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn suffix_type(names: &BTreeMap<String, usize>, text: &str) -> Option<usize> {
+    for index in 0..12 {
+        let suffix = integer_suffix(index);
+        if text.ends_with(suffix) {
+            return names.get(&suffix.to_string()).copied();
+        }
+    }
+    None
+}
+
+pub(super) fn literal_bits(
+    types: &[ir::Type],
+    names: &BTreeMap<String, usize>,
+    text: &str,
+    expected: Option<usize>,
+    negative: bool,
+    span: a::Span,
+) -> Result<((u64, u64), usize)> {
+    let mut digits = text.replace('_', "");
+    let mut ty = expected.unwrap_or(ir::I32);
+    for index in 0..12 {
+        let suffix = integer_suffix(index);
+        if digits.ends_with(suffix) {
+            ty = *names
+                .get(&suffix.to_string())
+                .ok_or_else(|| err(span, "E_TYPE", "unknown integer suffix"))?;
+            let shortened = digits[..digits.len() - suffix.len()].to_string();
+            digits = shortened;
+            if expected.is_some_and(|expected| expected != ty) {
+                return Err(err(
+                    span,
+                    "E_TYPE",
+                    "integer literal suffix differs from the expected type",
+                ));
+            }
+            break;
+        }
+    }
+    let magnitude = magnitude128(&digits)
+        .ok_or_else(|| err(span, "E_TYPE", "integer literal exceeds its representation"))?;
+    let (bits, signed) = match types[ty].kind {
+        ir::TypeKind::Int { bits, signed } => (bits, signed),
+        _ => {
+            return Err(err(
+                span,
+                "E_TYPE",
+                "integer literal requires an integer type",
+            ));
+        }
+    };
+    if negative && !signed {
+        return Err(err(span, "E_TYPE", "unsigned integers cannot be negated"));
+    }
+    let maximum = if bits == 128 {
+        if signed { (if negative { 1u64 << 63 } else { (1u64 << 63) - 1 }, if negative { 0u64 } else { !0u64 }) }
+        else { (!0u64, !0u64) }
+    } else {
+        if magnitude.0 != 0 { return Err(err(span, "E_TYPE", "integer literal exceeds its representation")); }
+        (0u64, if signed {
+            if negative { 1u64 << (bits - 1) } else { (1u64 << (bits - 1)) - 1 }
+        } else if bits == 64 { !0u64 } else { (1u64 << bits) - 1 })
+    };
+    if magnitude > maximum {
+        return Err(err(span, "E_TYPE", "integer literal does not fit its type"));
+    }
+    let value = if negative {
+        ((!magnitude.0).wrapping_add((magnitude.1 == 0) as u64), 0u64.wrapping_sub(magnitude.1))
+    } else { magnitude };
+    Ok((value, ty))
+}
+
+impl Builder<'_, '_> {
+    /// All literal bits pass through existing checked operations. No source
+    /// producer may smuggle a second limb through an unvalidated IR payload.
+    pub(super) fn integer_bits(&mut self, value: (u64, u64), ty: usize, line: usize) -> usize {
+        let wide = matches!(self.compiler.types[ty].kind, ir::TypeKind::Int { bits: 128, .. });
+        if !wide || value.0 == if value.1 >> 63 != 0 { !0u64 } else { 0u64 } {
+            let dst = self.temp(ty);
+            self.emit(ir::Op::Int { dst, value: value.1 as i64 }, line);
+            return dst;
+        }
+        let low = self.temp(ir::U64);
+        self.emit(ir::Op::Int { dst: low, value: value.1 as i64 }, line);
+        let lower = self.temp(ty);
+        self.emit(ir::Op::Intrinsic { dst: lower, name: ir::IntrinsicOp::Cast, args: vec![low] }, line);
+        if value.0 == 0 { return lower; }
+        let high = self.temp(ir::U64);
+        self.emit(ir::Op::Int { dst: high, value: value.0 as i64 }, line);
+        let upper = self.temp(ty);
+        self.emit(ir::Op::Intrinsic { dst: upper, name: ir::IntrinsicOp::Cast, args: vec![high] }, line);
+        let amount = self.temp(ty);
+        self.emit(ir::Op::Int { dst: amount, value: 64 }, line);
+        let shifted = self.temp(ty);
+        self.emit(ir::Op::Binary { dst: shifted, op: ir::BinaryOp::Shl, left: upper, right: amount }, line);
+        let dst = self.temp(ty);
+        self.emit(ir::Op::Binary { dst, op: ir::BinaryOp::BitOr, left: lower, right: shifted }, line);
+        dst
+    }
+
+    pub(super) fn source_integer_operation(&self, ty: usize, operation: ir::BinaryOp) -> ir::BinaryOp {
+        if !self.compiler.source.configuration.debug_assertions
+            && matches!(self.compiler.types[ty].kind, ir::TypeKind::Int { bits: 128, .. }) {
+            match operation {
+                ir::BinaryOp::Add => ir::BinaryOp::WrappingAdd,
+                ir::BinaryOp::Sub => ir::BinaryOp::WrappingSub,
+                ir::BinaryOp::Mul => ir::BinaryOp::WrappingMul,
+                _ => operation,
+            }
+        } else { operation }
+    }
+
+    pub(super) fn wrapping_method(
+        &mut self,
+        place: &ir::Place,
+        ty: usize,
+        name: &str,
+        types: &[usize],
+        args: &[usize],
+        span: a::Span,
+    ) -> Result<Option<(usize, usize)>> {
+        if super::methods::direct(
+            super::methods::receiver(&self.compiler.types[ty].kind),
+            name,
+        ) != Some(super::methods::Direct::Wrapping)
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 || !types.is_empty() {
+            return Err(err(
+                span,
+                "E_TYPE",
+                "wrapping arithmetic takes one value of the same integer type",
+            ));
+        }
+        let left = self.read(place.clone(), span.line)?.0;
+        let right = self.expr(args[0], Some(ty))?.0;
+        let dst = self.temp(ty);
+        self.emit(
+            ir::Op::Binary {
+                dst,
+                op: ir::BinaryOp::parse(name).unwrap(),
+                left,
+                right,
+            },
+            span.line,
+        );
+        Ok(Some((dst, ty)))
+    }
+}
+
+impl Builder<'_, '_> {
+    pub(super) fn primitive_value_type(&self, ty: usize) -> usize {
+        match self.compiler.types[ty].kind {
+            ir::TypeKind::Ref {
+                inner,
+                mutable: false,
+            } if matches!(
+                self.compiler.types[inner].kind,
+                ir::TypeKind::Bool | ir::TypeKind::Int { .. } | ir::TypeKind::F32 | ir::TypeKind::F64
+            ) =>
+            {
+                inner
+            }
+            _ => ty,
+        }
+    }
+
+    pub(super) fn primitive_operand(
+        &mut self,
+        expression: usize,
+        expected: Option<usize>,
+        span: a::Span,
+    ) -> Result<(usize, usize)> {
+        let inferred = self.inferred.expressions.get(&expression).copied();
+        let inferred = match inferred {
+            Some(ty) => Some(ty),
+            None => self.hint(expression),
+        };
+        let borrowed = inferred.is_some_and(|ty| self.primitive_value_type(ty) != ty);
+        let value = self.expr(expression, if borrowed { None } else { expected })?;
+        if self.primitive_value_type(value.1) != value.1 {
+            self.read(
+                ir::Place {
+                    local: value.0,
+                    projections: vec![ir::Projection::Deref],
+                },
+                span.line,
+            )
+        } else {
+            Ok(value)
+        }
+    }
+
+    pub(super) fn shift_amount(&mut self, ty: usize, mut right: usize, rt: usize, span: a::Span) -> Result<usize> {
+        let (bits, right_bits) = match (&self.compiler.types[ty].kind, &self.compiler.types[rt].kind) {
+            (ir::TypeKind::Int { bits, .. }, ir::TypeKind::Int { bits: right_bits, .. }) => (*bits, *right_bits),
+            _ => return Err(err(span, "E_TYPE", "shift operands must be integers")),
+        };
+        if !self.compiler.source.configuration.debug_assertions && (bits == 128 || right_bits == 128) {
+            let mask = self.temp(rt);
+            self.emit(ir::Op::Int { dst: mask, value: (bits - 1) as i64 }, span.line);
+            let masked = self.temp(rt);
+            self.emit(ir::Op::Binary { dst: masked, op: ir::BinaryOp::BitAnd, left: right, right: mask }, span.line);
+            right = masked;
+        }
+        if ty != rt {
+            let ir::TypeKind::Int { bits, .. } = self.compiler.types[ty].kind else {
+                unreachable!()
+            };
+            let ir::TypeKind::Int {
+                bits: right_bits, ..
+            } = self.compiler.types[rt].kind
+            else {
+                unreachable!()
+            };
+            if right_bits > bits {
+                // Validate before narrowing: an invalid amount such as 256_u64
+                // must not turn into a valid zero when shifted into a u8 value.
+                // Casting a negative amount to u64 also preserves its invalidity.
+                // An ordinary checked IR shift provides the arithmetic trap.
+                let check_ty = if right_bits == 128 { rt } else { ir::U64 };
+                let amount = self.temp(check_ty);
+                self.emit(
+                    ir::Op::Intrinsic {
+                        dst: amount,
+                        name: ir::IntrinsicOp::Cast,
+                        args: vec![right],
+                    },
+                    span.line,
+                );
+                let zero = self.temp(check_ty);
+                self.emit(
+                    ir::Op::Int {
+                        dst: zero,
+                        value: 0,
+                    },
+                    span.line,
+                );
+                let check_amount = self.read(ir::Place::local(amount), span.line)?.0;
+                let checked = self.temp(check_ty);
+                self.emit(
+                    ir::Op::Binary {
+                        dst: checked,
+                        op: ir::BinaryOp::Shl,
+                        left: zero,
+                        right: check_amount,
+                    },
+                    span.line,
+                );
+                right = amount;
+            }
+            let amount = self.temp(ty);
+            self.emit(
+                ir::Op::Intrinsic {
+                    dst: amount,
+                    name: ir::IntrinsicOp::Cast,
+                    args: vec![right],
+                },
+                span.line,
+            );
+            right = amount;
+        }
+        Ok(right)
+    }
+
+    pub(super) fn shift_expr(
+        &mut self,
+        operation: &str,
+        left: usize,
+        right: usize,
+        expected: Option<usize>,
+        span: a::Span,
+    ) -> Result<(usize, usize)> {
+        let expected = self
+            .hint(left)
+            .or(expected)
+            .map(|ty| self.primitive_value_type(ty));
+        let (left, ty) = self.primitive_operand(left, expected, span)?;
+        let (mut right, rt) = self.primitive_operand(right, None, span)?;
+        if !matches!(self.compiler.types[ty].kind, ir::TypeKind::Int { .. })
+            || !matches!(self.compiler.types[rt].kind, ir::TypeKind::Int { .. })
+        {
+            return Err(err(span, "E_TYPE", "shift operands must be integers"));
+        }
+        right = self.shift_amount(ty, right, rt, span)?;
+        let dst = self.temp(ty);
+        self.emit(
+            ir::Op::Binary {
+                dst,
+                op: ir::BinaryOp::parse(operation).unwrap(),
+                left,
+                right,
+            },
+            span.line,
+        );
+        Ok((dst, ty))
+    }
+}

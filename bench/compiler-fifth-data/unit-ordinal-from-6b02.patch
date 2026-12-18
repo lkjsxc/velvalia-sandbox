@@ -1,0 +1,535 @@
+--- a/src/driver/units.vva
++++ b/src/driver/units.vva
+@@ -21,6 +21,9 @@
+     inputs: Vec<u8>,
+     sources: Vec<String>,
+     messages: Vec<String>,
++    // Never decoded from a persisted input record. Populated only from the
++    // selected unit's authenticated projection or its fresh projected bytes.
++    requires: Option<Vec<String>>,
+ }
+ fn problem(detail: &str) -> String { format!("E_UNIT_SOURCE {detail}") }
+ fn maximum(stats: &mut Stats, name: &str, value: usize) {
+@@ -78,7 +81,7 @@
+         let sources = read_strings(&mut reader, bytes.len())?;
+         let messages = read_strings(&mut reader, bytes.len())?;
+         if !reader.done() { return None; }
+-        Some(Self { name, input, interface, projection, dependency_sources, dependencies, inputs, sources, messages })
++        Some(Self { name, input, interface, projection, dependency_sources, dependencies, inputs, sources, messages, requires: None })
+     }
+ }
+ fn request_key(unit: &Definition, root: &str, options: &Options) -> String {
+@@ -107,7 +110,7 @@
+     Ok(result)
+ }
+ fn source_dependencies(
+-    unit: &Definition, expected: &[Dependency], records: &BTreeMap<String, Record>, store: &mut store::Store,
++    unit: &Definition, expected: &[Dependency], records: &BTreeMap<String, Record>,
+ ) -> Result<(Vec<String>, String), String> {
+     let mut allowed: BTreeSet<String> = BTreeSet::new();
+     for dependency in expected { allowed.insert(dependency.name.clone()); }
+@@ -116,9 +119,9 @@
+     while let Some(name) = pending.pop() {
+         if !selected.insert(name.clone()) { continue; }
+         let record = records.get(&name).ok_or_else(|| problem("missing dependency source projection"))?;
+-        let projected = projection(store, record).ok_or_else(|| problem("dependency projection was evicted or failed authentication; increase --store-bytes or retry"))?;
+-        for needed in projected.requires {
+-            if allowed.contains(&needed) && !selected.contains(&needed) { pending.push(needed); }
++        let required = record.requires.as_ref().ok_or_else(|| problem("dependency projection has not been admitted"))?;
++        for needed in required {
++            if allowed.contains(needed) && !selected.contains(needed) { pending.push(needed.clone()); }
+         }
+     }
+     let mut names = Vec::new();
+@@ -382,6 +385,7 @@
+         projection: projection_key, dependency_sources: source_identity.to_string(),
+         dependencies: expected.to_vec(), inputs: input_bytes, sources,
+         messages: crate::native::messages(unit.program()),
++        requires: Some(projected.requires.clone()),
+     };
+     if !store::inputs_match(world, &record.inputs) { return Err(problem("unit sources changed during checking")); }
+     {
+@@ -463,17 +467,21 @@
+     let mut emitted = 0usize;
+     for definition in &plan.units {
+         let expected = dependencies(definition, &records)?;
+-        let (source_names, source_identity) = source_dependencies(definition, &expected, &records, memo.store.as_mut().unwrap())?;
++        let (source_names, source_identity) = source_dependencies(definition, &expected, &records)?;
+         let request = request_key(definition, &root, options);
+         let cached = memo.store.as_mut().unwrap().get(RECORDS, &request)
+             .and_then(|bytes: Vec<u8>| Record::decode(&bytes, &definition.name));
+         let mut ready: Option<(Interface, Record)> = None;
+         if let Some(record) = cached {
++            let mut record = record;
+             if record.dependencies == expected && record.dependency_sources == source_identity {
+                 let matches = reusable_inputs(world, &mut snapshot, &record.inputs, &private_source_digest);
+                 if matches {
+                     if let Some(interface) = interface(memo.store.as_mut().unwrap(), &record) {
+-                        if projection(memo.store.as_mut().unwrap(), &record).is_some() { ready = Some((interface, record)); }
++                        if let Some(projected) = projection(memo.store.as_mut().unwrap(), &record) {
++                            record.requires = Some(projected.requires);
++                            ready = Some((interface, record));
++                        }
+                     }
+                 }
+             }
+--- a/src/native/units.vva
++++ b/src/native/units.vva
+@@ -3,7 +3,7 @@
+ use crate::check::units::{Binding, CheckedUnit, Interface};
+ use crate::reuse::{ProofDomain, VerifiedPayload};
+ 
+-const NAMESPACE: &str = "unit-native-1";
++const NAMESPACE: &str = "unit-native-2";
+ const LISTENER: u64 = 1u64 << 0u32;
+ const CONNECTOR: u64 = 1u64 << 1u32;
+ const READINESS: u64 = 1u64 << 2u32;
+@@ -52,6 +52,37 @@
+     format!("unit:{}:{}:{}:{}:{}", binding.unit.len(), binding.unit,
+         binding.interface_identity.len(), binding.interface_identity, binding.name)
+ }
++
++fn symbol_part(bytes: &[u8], at: &mut usize) -> Option<String> {
++    let first = *at;
++    let mut length = 0usize;
++    while *at < bytes.len() && bytes[*at] >= b'0' && bytes[*at] <= b'9' {
++        length = length.checked_mul(10usize)?.checked_add((bytes[*at] - b'0') as usize)?;
++        *at += 1usize;
++    }
++    if *at == first || *at >= bytes.len() || bytes[*at] != b':'
++        || (*at - first > 1usize && bytes[first] == b'0') { return None; }
++    *at += 1usize;
++    let end = (*at).checked_add(length)?;
++    if end >= bytes.len() || bytes[end] != b':' { return None; }
++    let value = String::from_utf8(bytes[*at..end].to_vec()).ok()?;
++    *at = end + 1usize;
++    Some(value)
++}
++
++fn parse_symbol(name: &str) -> Option<Binding> {
++    let bytes = name.as_bytes();
++    if !bytes.starts_with(b"unit:") { return None; }
++    let mut at = 5usize;
++    let unit = symbol_part(bytes, &mut at)?;
++    let interface_identity = symbol_part(bytes, &mut at)?;
++    if unit.is_empty() || interface_identity.len() != 64usize || at == bytes.len() { return None; }
++    for byte in interface_identity.as_str().bytes() {
++        if !byte.is_ascii_digit() && !(byte >= b'a' && byte <= b'f') { return None; }
++    }
++    let name = String::from_utf8(bytes[at..].to_vec()).ok()?;
++    Some(Binding { unit, interface_identity, name })
++}
+ fn platform_symbol(index: usize) -> String { format!("platform:{index}") }
+ fn runtime_symbol(name: &str) -> String { format!("runtime:{name}") }
+ fn context_key(runtime: &Runtime) -> String {
+@@ -72,7 +103,7 @@
+ }
+ pub fn namespace() -> &'static str { NAMESPACE }
+ pub fn object_key(interface: &Interface, context: &Context<'_>, source_base: usize, sources: &[String]) -> String {
+-    let mut bytes = b"velvalia-unit-native-object-1\0"[..].to_vec();
++    let mut bytes = b"velvalia-unit-native-object-2\0"[..].to_vec();
+     string(&mut bytes, interface.name()); string(&mut bytes, interface.identity());
+     string(&mut bytes, interface.body_identity()); string(&mut bytes, interface.input_identity());
+     string(&mut bytes, &context.identity); word(&mut bytes, source_base);
+@@ -126,8 +157,9 @@
+     interface: String,
+     body: String,
+     dependencies: Vec<(String, String)>,
+-    imports: Vec<String>,
++    imports: Vec<Binding>,
+     definitions: Vec<String>,
++    exports: BTreeMap<String, (usize, Span)>,
+ }
+ fn claim(interface: &Interface) -> Claim {
+     let mut dependencies = Vec::new();
+@@ -135,11 +167,31 @@
+     let mut imports = Vec::new();
+     let mut definitions = Vec::new();
+     for index in 0usize..interface.program().functions.len() {
+-        let name = symbol(&interface.binding(index));
+-        if interface.defined(index) { definitions.push(name); } else { imports.push(name); }
++        if interface.defined(index) {
++            definitions.push(interface.program().functions[index].name.clone());
++        } else { imports.push(interface.binding(index)); }
+     }
+     Claim { name: interface.name().to_string(), interface: interface.identity().to_string(),
+-        body: interface.body_identity().to_string(), dependencies, imports, definitions }
++        body: interface.body_identity().to_string(), dependencies, imports, definitions, exports: BTreeMap::new() }
++}
++
++fn resolve_binding(claims: &BTreeMap<String, Claim>, binding: &Binding) -> Option<(usize, Span)> {
++    let claim = claims.get(&binding.unit)?;
++    if claim.interface != binding.interface_identity { return None; }
++    claim.exports.get(&binding.name).copied()
++}
++
++fn resolve_symbol(claims: &BTreeMap<String, Claim>, symbols: &BTreeMap<String, usize>, name: &String) -> Option<usize> {
++    if name.as_str().starts_with("unit:") {
++        let binding = parse_symbol(name.as_str())?;
++        resolve_binding(claims, &binding).map(|value: (usize, Span)| value.0)
++    } else { symbols.get(name).copied() }
++}
++
++struct ObjectReference {
++    at: usize,
++    name: usize,
++    site: Span,
+ }
+ pub struct Object {
+     claim: Claim,
+@@ -147,10 +199,13 @@
+     key: String,
+     source_base: usize,
+     flags: u64,
+-    sites: Vec<(String, Span)>,
++    sites: Vec<Span>,
+     sources: Vec<String>,
+     messages: Vec<String>,
+     code: Linkable,
++    symbols: Vec<String>,
++    references: Vec<ObjectReference>,
++    immediates: Vec<ObjectReference>,
+     payload: Vec<u8>,
+     code_start: usize,
+     code_length: usize,
+@@ -165,22 +220,29 @@
+         &self.payload[self.code_start..self.code_start + self.code_length]
+     }
+     pub fn encode(&self) -> Vec<u8> {
+-        let mut bytes = b"VVAUNITOBJECT1\n"[..].to_vec();
++        let mut bytes = b"VVAUNITOBJECT2\n"[..].to_vec();
+         string(&mut bytes, &self.key); string(&mut bytes, &self.context);
+         word(&mut bytes, self.source_base); word(&mut bytes, self.flags as usize);
+         word(&mut bytes, self.sources.len());
+         for path in &self.sources { string(&mut bytes, path); }
+         word(&mut bytes, self.messages.len());
+         for message in &self.messages { string(&mut bytes, message); }
+-        word(&mut bytes, self.sites.len());
+-        for (name, value) in &self.sites { string(&mut bytes, name); site(&mut bytes, *value); }
+-        blob(&mut bytes, self.code_bytes());
++        // Exact interface order supplies the authenticated export names.
+         word(&mut bytes, self.code.definitions.len());
+-        for (name, offset) in &self.code.definitions { string(&mut bytes, name); word(&mut bytes, *offset); }
+-        word(&mut bytes, self.code.references.len());
+-        for reference in &self.code.references { word(&mut bytes, reference.at); string(&mut bytes, &reference.name); site(&mut bytes, reference.site); }
+-        word(&mut bytes, self.code.immediates.len());
+-        for reference in &self.code.immediates { word(&mut bytes, reference.at); string(&mut bytes, &reference.message); site(&mut bytes, reference.site); }
++        for (index, (_, offset)) in self.code.definitions.iter().enumerate() {
++            word(&mut bytes, *offset); site(&mut bytes, self.sites[index]);
++        }
++        blob(&mut bytes, self.code_bytes());
++        word(&mut bytes, self.symbols.len());
++        for name in &self.symbols { string(&mut bytes, name); }
++        word(&mut bytes, self.references.len());
++        for reference in &self.references {
++            word(&mut bytes, reference.at); word(&mut bytes, reference.name); site(&mut bytes, reference.site);
++        }
++        word(&mut bytes, self.immediates.len());
++        for reference in &self.immediates {
++            word(&mut bytes, reference.at); word(&mut bytes, reference.name); site(&mut bytes, reference.site);
++        }
+         bytes
+     }
+     pub fn open(domain: &ProofDomain, interface: &Interface, context: &Context<'_>,
+@@ -189,7 +251,7 @@
+         let key = object_key(interface, context, source_base, sources);
+         if !payload.matches_domain(domain, NAMESPACE, &key) { return None; }
+         let bytes = payload.into_bytes();
+-        let magic = b"VVAUNITOBJECT1\n";
++        let magic = b"VVAUNITOBJECT2\n";
+         if !bytes.starts_with(magic) { return None; }
+         let mut at = magic.len();
+         if take_string(&bytes, &mut at)? != key { return None; }
+@@ -210,17 +272,20 @@
+         let mut own_messages = Vec::new();
+         for _ in 0usize..count {
+             let message = take_string(&bytes, &mut at)?;
++            if own_messages.contains(&message) { return None; }
+             own_messages.push(message);
+         }
+         let claim = claim(interface);
+         let count = take_word(&bytes, &mut at)?;
+         if count != claim.definitions.len() || count > (bytes.len() - at) / 32usize { return None; }
+         let mut sites = Vec::new();
++        let mut definitions = Vec::new();
+         for index in 0usize..count {
+-            let name = take_string(&bytes, &mut at)?;
++            let offset = take_word(&bytes, &mut at)?;
+             let value = take_site(&bytes, &mut at)?;
+-            if name != claim.definitions[index] || value.file < source_base || value.file - source_base >= sources.len() { return None; }
+-            sites.push((name, value));
++            if value.file < source_base || value.file - source_base >= sources.len() { return None; }
++            definitions.push((claim.definitions[index].clone(), offset));
++            sites.push(value);
+         }
+         // Keep the exact already-authenticated owned bytes. Cloning this span
+         // would copy every code byte again on every unchanged build.
+@@ -228,14 +293,16 @@
+         if code_length > bytes.len() - at { return None; }
+         let code_start = at;
+         at += code_length;
++        for (_, offset) in &definitions { if *offset >= code_length { return None; } }
+         let count = take_word(&bytes, &mut at)?;
+-        if count != claim.definitions.len() || count > (bytes.len() - at) / 16usize { return None; }
+-        let mut definitions = Vec::new();
+-        for index in 0usize..count {
++        if count > (bytes.len() - at) / 8usize { return None; }
++        let mut symbols = Vec::new();
++        let mut unique_symbols: BTreeSet<String> = BTreeSet::new();
++        for _ in 0usize..count {
+             let name = take_string(&bytes, &mut at)?;
+-            let offset = take_word(&bytes, &mut at)?;
+-            if name != claim.definitions[index] || offset >= code_length { return None; }
+-            definitions.push((name, offset));
++            if name.is_empty() || !unique_symbols.insert(name.clone())
++                || (name.as_str().starts_with("unit:") && parse_symbol(name.as_str()).is_none()) { return None; }
++            symbols.push(name);
+         }
+         let count = take_word(&bytes, &mut at)?;
+         if count > (bytes.len() - at) / 40usize { return None; }
+@@ -243,27 +310,29 @@
+         let mut previous = None;
+         for _ in 0usize..count {
+             let position = take_word(&bytes, &mut at)?;
+-            let name = take_string(&bytes, &mut at)?;
++            let name = take_word(&bytes, &mut at)?;
+             let value = take_site(&bytes, &mut at)?;
+-            if position > code_length || code_length - position < 4usize || value.file < source_base || value.file - source_base >= sources.len()
++            if name >= symbols.len() || position > code_length || code_length - position < 4usize
++                || value.file < source_base || value.file - source_base >= sources.len()
+                 || previous.is_some_and(|last| last + 4usize > position) { return None; }
+             previous = Some(position);
+-            references.push(SymbolReference { at: position, name, site: value });
++            references.push(ObjectReference { at: position, name, site: value });
+         }
+         let count = take_word(&bytes, &mut at)?;
+         if count > (bytes.len() - at) / 40usize { return None; }
+         let mut immediates = Vec::new();
+         for _ in 0usize..count {
+             let position = take_word(&bytes, &mut at)?;
+-            let message = take_string(&bytes, &mut at)?;
++            let name = take_word(&bytes, &mut at)?;
+             let value = take_site(&bytes, &mut at)?;
+-            if position > code_length || code_length - position < 8usize || value.file < source_base
+-                || value.file - source_base >= sources.len() || !own_messages.contains(&message) { return None; }
+-            immediates.push(ImmediateReference { at: position, message, site: value });
++            if name >= own_messages.len() || position > code_length || code_length - position < 8usize
++                || value.file < source_base || value.file - source_base >= sources.len() { return None; }
++            immediates.push(ObjectReference { at: position, name, site: value });
+         }
+         if at != bytes.len() { return None; }
+         Some(Self { claim, context: stored_context, key, source_base, flags, sites, sources: own_sources, messages: own_messages,
+-            code: Linkable { bytes: Vec::new(), definitions, references, immediates }, payload: bytes, code_start, code_length })
++            code: Linkable { bytes: Vec::new(), definitions, references: Vec::new(), immediates: Vec::new() },
++            symbols, references, immediates, payload: bytes, code_start, code_length })
+     }
+ }
+ pub fn emit(unit: &CheckedUnit, context: &Context<'_>, source_base: usize) -> Result<Object, Diagnostic> {
+@@ -328,22 +397,60 @@
+     code.definitions = Vec::new();
+     let mut by_site = BTreeMap::new();
+     for (name, value) in sites { by_site.insert(name, value); }
+-    sites = Vec::new();
++    let mut export_sites = Vec::new();
+     for name in &claim.definitions {
+-        let offset = *by_name.get(name).ok_or_else(|| error("exported function has no code"))?;
+-        let value = *by_site.get(name).ok_or_else(|| error("exported function has no source site"))?;
+-        code.definitions.push((name.clone(), offset)); sites.push((name.clone(), value));
++        let external = symbol(&Binding { unit: claim.name.clone(),
++            interface_identity: claim.interface.clone(), name: name.clone() });
++        let offset = *by_name.get(&external).ok_or_else(|| error("exported function has no code"))?;
++        let value = *by_site.get(&external).ok_or_else(|| error("exported function has no source site"))?;
++        code.definitions.push((name.clone(), offset)); export_sites.push(value);
+     }
+     let own_sources = if program.sources.is_empty() { vec!["<ir>".to_string()] } else { program.sources.clone() };
++    let mut symbols: Vec<String> = Vec::new();
++    let mut symbol_indices: BTreeMap<String, usize> = BTreeMap::new();
++    let mut references = Vec::new();
++    for reference in code.references {
++        let known: Option<usize> = {
++            let value = symbol_indices.get(&reference.name);
++            match value { Some(value) => Some(*value), None => None }
++        };
++        let index = match known {
++            Some(index) => index,
++            None => {
++                let index = symbols.len();
++                symbol_indices.insert(reference.name.clone(), index);
++                symbols.push(reference.name);
++                index
++            }
++        };
++        references.push(ObjectReference { at: reference.at, name: index, site: reference.site });
++    }
++    code.references = Vec::new();
+     let mut own_messages: Vec<String> = Vec::new();
+-    for reference in &code.immediates {
+-        if !own_messages.contains(&reference.message) { own_messages.push(reference.message.clone()); }
++    let mut message_indices: BTreeMap<String, usize> = BTreeMap::new();
++    let mut immediates = Vec::new();
++    for reference in code.immediates {
++        let known: Option<usize> = {
++            let value = message_indices.get(&reference.message);
++            match value { Some(value) => Some(*value), None => None }
++        };
++        let index = match known {
++            Some(index) => index,
++            None => {
++                let index = own_messages.len();
++                message_indices.insert(reference.message.clone(), index);
++                own_messages.push(reference.message);
++                index
++            }
++        };
++        immediates.push(ObjectReference { at: reference.at, name: index, site: reference.site });
+     }
++    code.immediates = Vec::new();
+     let code_length = code.bytes.len();
+     Ok(Object { claim, context: context.identity.clone(),
+         key: object_key(unit.interface(), context, source_base, &own_sources), source_base,
+-        flags: features(program), sites, sources: own_sources, messages: own_messages, code,
+-        payload: Vec::new(), code_start: 0usize, code_length })
++        flags: features(program), sites: export_sites, sources: own_sources, messages: own_messages, code,
++        symbols, references, immediates, payload: Vec::new(), code_start: 0usize, code_length })
+ }
+ 
+ struct Tables {
+@@ -360,7 +467,6 @@
+     flags: u64,
+     claims: BTreeMap<String, Claim>,
+     symbols: BTreeMap<String, usize>,
+-    sites: BTreeMap<String, Span>,
+     relocations: File,
+     reference_count: usize,
+     relocation_bytes: usize,
+@@ -368,6 +474,10 @@
+     failed: bool,
+     tables: Vec<Tables>,
+ }
++
++
++
++
+ impl Linker {
+     pub fn new(mut output: File, mut relocations: File) -> Result<Self, Diagnostic> {
+         output.truncate(0usize).map_err(|errno: i64| io("truncate unit output", errno))?;
+@@ -377,7 +487,7 @@
+         output.write_all(&vec![0u8; platform::CODE_OFFSET]).map_err(|errno: i64| io("reserve ELF header", errno))?;
+         output.write_all(&[0xe9u8, 0u8, 0u8, 0u8, 0u8]).map_err(|errno: i64| io("write entry branch", errno))?;
+         let mut result = Self { output, position: 5usize, context: None, flags: 0u64,
+-            claims: BTreeMap::new(), symbols: BTreeMap::new(), sites: BTreeMap::new(),
++            claims: BTreeMap::new(), symbols: BTreeMap::new(),
+             relocations, reference_count: 0usize, relocation_bytes: 0usize, relocation_hash: crate::sha256::Sha256::new(), failed: false,
+             tables: Vec::new() };
+         result.reference(0usize, 1usize, "entry", Span::default())?;
+@@ -429,6 +539,30 @@
+         self.position = next;
+         Ok(())
+     }
++    fn append_object(&mut self, object: &Object) -> Result<(), Diagnostic> {
++        let bytes = object.code_bytes();
++        let next = self.position.checked_add(bytes.len()).ok_or_else(|| error("unit image extent overflow"))?;
++        if next > 9223372036854775807usize - platform::CODE_OFFSET { return Err(error("unit image exceeds file seek representation")); }
++        let mut records = Vec::new();
++        for reference in &object.references {
++            if reference.name >= object.symbols.len() || reference.at > bytes.len()
++                || bytes.len() - reference.at < 4usize { return Err(error("unit relocation is outside its object")); }
++            word(&mut records, 0usize); word(&mut records, self.position + reference.at);
++            string(&mut records, &object.symbols[reference.name]); site(&mut records, reference.site);
++        }
++        for reference in &object.immediates {
++            if reference.name >= object.messages.len() || reference.at > bytes.len()
++                || bytes.len() - reference.at < 8usize { return Err(error("unit message relocation is outside its object")); }
++            word(&mut records, 1usize); word(&mut records, self.position + reference.at);
++            string(&mut records, &object.messages[reference.name]); site(&mut records, reference.site);
++        }
++        self.records(&records, object.references.len() + object.immediates.len())?;
++        let position = self.position + platform::CODE_OFFSET;
++        self.output.seek(position as i64, 0u8).map_err(|errno: i64| io("seek unit object", errno))?;
++        self.output.write_all(bytes).map_err(|errno: i64| io("write unit object", errno))?;
++        self.position = next;
++        Ok(())
++    }
+     pub fn push(&mut self, object: Object) -> Result<(), Diagnostic> {
+         if self.failed { return Err(error("unit linker is poisoned by an earlier failure")); }
+         self.failed = true;
+@@ -444,17 +578,31 @@
+         if self.claims.contains_key(&object.claim.name) {
+             return Err(error(&format!("duplicate unit implementation {}", object.claim.name)));
+         }
+-        if object.code.definitions.len() != object.claim.definitions.len() {
++        if object.code.definitions.len() != object.claim.definitions.len()
++            || object.sites.len() != object.claim.definitions.len() {
+             return Err(error("unit object does not define its complete checked interface"));
+         }
+-        for (index, (name, _)) in object.code.definitions.iter().enumerate() {
+-            if *name != object.claim.definitions[index] { return Err(error("unit object export differs from checked interface")); }
++        for (index, (name, offset)) in object.code.definitions.iter().enumerate() {
++            if *name != object.claim.definitions[index] || *offset >= object.bytes() {
++                return Err(error("unit object export differs from checked interface"));
++            }
+         }
+-        self.append(&object.code, object.code_bytes())?;
++        let base = self.position;
++        self.append_object(&object)?;
+         self.flags |= object.flags;
+-        for (name, site) in object.sites { self.sites.insert(name, site); }
++        let mut claim = object.claim;
++        let mut index = 0usize;
++        for (name, offset) in object.code.definitions {
++            if claim.exports.insert(name, (base + offset, object.sites[index])).is_some() {
++                return Err(error("duplicate unit export"));
++            }
++            index += 1usize;
++        }
++        // The exact ordinal/name comparison is finished. Retain each raw name
++        // once, under the one defining unit and semantic identity.
++        claim.definitions = Vec::new();
+         self.tables.push(Tables { source_base: object.source_base, sources: object.sources, messages: object.messages });
+-        self.claims.insert(object.claim.name.clone(), object.claim);
++        self.claims.insert(claim.name.clone(), claim);
+         Ok(())
+     }
+     pub fn finish(mut self, context: &Context<'_>, entry: &Interface, entry_name: &str,
+@@ -476,7 +624,9 @@
+                 if actual.interface != *identity { return Err(error(&format!("unit {} has a stale dependency interface {name}", claim.name))); }
+             }
+             for imported in &claim.imports {
+-                if !self.symbols.contains_key(imported) { return Err(error(&format!("unit {} has no exact implementation for {imported}", claim.name))); }
++                if resolve_binding(&self.claims, imported).is_none() {
++                    return Err(error(&format!("unit {} has no exact implementation for {}", claim.name, symbol(imported))));
++                }
+             }
+         }
+         for table in &self.tables {
+@@ -502,8 +652,9 @@
+         let selected = program.functions.iter().position(|function| function.name == entry_name)
+             .ok_or_else(|| error(&format!("unknown unit entry {entry_name}")))?;
+         if !entry.defined(selected) { return Err(error("entry must be defined by its selected unit")); }
+-        let binding = symbol(&entry.binding(selected));
+-        let site = *self.sites.get(&binding).ok_or_else(|| error("entry site has no implementation"))?;
++        let selected_binding = entry.binding(selected);
++        let binding = symbol(&selected_binding);
++        let (_, site) = resolve_binding(&self.claims, &selected_binding).ok_or_else(|| error("entry site has no implementation"))?;
+         let (support, data_offset) = support(runtime, program, selected, &binding, site, grants,
+             sources, &message_names, result_fd, self.flags, self.position)?;
+         self.append(&support, &support.bytes)?;
+@@ -517,7 +668,7 @@
+                 let width = if kind == 0usize { 4usize } else if kind == 1usize { 8usize } else { return Err(error("unknown unit relocation kind")); };
+                 if position > data_offset || width > data_offset - position { return Err(error("unit relocation is outside image code")); }
+                 let bytes = if kind == 0usize {
+-                    let target = *self.symbols.get(&name)
++                    let target = resolve_symbol(&self.claims, &self.symbols, &name)
+                         .ok_or_else(|| Diagnostic::new(site, "E_UNIT_LINK", &format!("unresolved unit symbol {name}")))?;
+                     crate::x86::displacement(target, position, site)?[..].to_vec()
+                 } else {
+@@ -537,9 +688,6 @@
+         Ok((self.output, length))
+     }
+ }
+-
+-
+-
+ const LINK_BUFFER: usize = 65536usize;
+ 
+ struct Relocations<'a> {

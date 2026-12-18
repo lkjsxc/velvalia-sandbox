@@ -1,0 +1,204 @@
+//! Boundary predicates use private fixed frame storage and scratch registers only.
+use super::*;
+
+pub(super) struct Storage {
+    pub parameters: Vec<Option<i64>>,
+    pub values: Vec<i64>,
+    /// High signed limb of exact usize +/- usize, distinct from the low word.
+    pub highs: Vec<i64>,
+    pub result: Option<i64>,
+}
+fn inputs(clauses: &[ir::SpecClause], used: &mut [bool], count: &mut usize) -> bool {
+    let mut result = false;
+    for clause in clauses {
+        *count = (*count).max(clause.nodes.len());
+        for node in &clause.nodes {
+            match node {
+                ir::SpecOp::Param(index) | ir::SpecOp::ParamLen(index)
+                | ir::SpecOp::ParamOwnedLen(index) => used[*index] = true,
+                ir::SpecOp::Result | ir::SpecOp::ResultLen | ir::SpecOp::ResultOwnedLen => result = true,
+                _ => {}
+            }
+        }
+    }
+    result
+}
+impl Storage {
+    pub(super) fn new(function: &Function, frame: &mut u64, site: Span) -> Result<Self, Diagnostic> {
+        if function.requires.is_empty() && function.ensures.is_empty() {
+            return Ok(Self { parameters: Vec::new(), values: Vec::new(), highs: Vec::new(), result: None });
+        }
+        let mut used = vec![false; function.params];
+        let mut count = 0usize;
+        inputs(&function.requires, &mut used, &mut count);
+        let needs_result = inputs(&function.ensures, &mut used, &mut count);
+        let mut parameters = Vec::new();
+        for used in used {
+            parameters.push(if used { Some(allocate_slot(frame, 8, 8, site)?) } else { None });
+        }
+        let mut values = Vec::new();
+        let mut highs = Vec::new();
+        for _ in 0..count {
+            values.push(allocate_slot(frame, 8, 8, site)?);
+            highs.push(allocate_slot(frame, 8, 8, site)?);
+        }
+        let result = if needs_result { Some(allocate_slot(frame, 8, 8, site)?) } else { None };
+        Ok(Self { parameters, values, highs, result })
+    }
+}
+impl Body<'_> {
+    pub(super) fn capture_spec_arguments(&mut self) {
+        for index in 0..self.spec.parameters.len() {
+            if let Some(slot) = self.spec.parameters[index] {
+                let ty = self.ty(index);
+                let owned_loan = match self.program.types[ty].kind {
+                    TypeKind::Ref { inner, mutable: true } => matches!(self.program.types[inner].kind,
+                        TypeKind::Vec { .. } | TypeKind::Struct { .. }),
+                    _ => false,
+                };
+                let has_descriptor = matches!(self.program.types[ty].kind,
+                    TypeKind::Ref { .. } | TypeKind::Vec { .. } | TypeKind::Struct { .. });
+                if owned_loan {
+                    // Exclusive owned-container loan: read the live owner
+                    // descriptor once, while the ordinary loan is valid.
+                    self.read(index, A);
+                    self.a.load(A, A, 8);
+                } else if has_descriptor {
+                    // Views and owned vectors/Strings keep a length in word 1.
+                    self.read_word(index, 1, A);
+                } else {
+                    self.read(index, A);
+                }
+                self.a.store(BP, slot, A);
+            }
+        }
+    }
+    pub(super) fn specifications(
+        &mut self, clauses: &[ir::SpecClause], result: Option<usize>, post: bool,
+    ) -> Result<(), Diagnostic> {
+        if clauses.is_empty() { return Ok(()); }
+        let previous = self.site;
+        let previous_kind = self.a.scope_kind(KIND_CHECK);
+        if post {
+            if let Some(slot) = self.spec.result {
+                let local = result.ok_or_else(|| self.problem("postcondition has no return value"))?;
+                if matches!(self.program.types[self.function.result].kind,
+                    TypeKind::Ref { .. } | TypeKind::Vec { .. } | TypeKind::Struct { .. }) {
+                    self.read_word(local, 1, A);
+                } else {
+                    self.read(local, A);
+                }
+                self.a.store(BP, slot, A);
+            }
+        }
+        for clause in clauses {
+            self.site = Span { file: clause.file + self.source_base, start: 0, end: 0,
+                line: clause.line, column: clause.column };
+            self.a.location(self.site.file, self.site.line, self.site.column);
+            // 1 bool, 2 signed i64, 3 usize, 4 exact widened unsigned delta.
+            let mut kinds: Vec<u8> = Vec::new();
+            for (index, node) in clause.nodes.iter().enumerate() {
+                let kind = match node {
+                    ir::SpecOp::Bool(_) | ir::SpecOp::Not(_) => 1u8,
+                    ir::SpecOp::Int(_) => 2u8,
+                    ir::SpecOp::Usize(_) | ir::SpecOp::ParamLen(_) | ir::SpecOp::ResultLen
+                    | ir::SpecOp::ParamOwnedLen(_) | ir::SpecOp::ResultOwnedLen => 3u8,
+                    ir::SpecOp::Param(parameter) => match self.program.types[self.ty(*parameter)].kind {
+                        TypeKind::Bool => 1u8,
+                        TypeKind::Int { signed: false, bits: 64 } => 3u8,
+                        _ => 2u8,
+                    },
+                    ir::SpecOp::Result => match self.program.types[self.function.result].kind {
+                        TypeKind::Bool => 1u8,
+                        TypeKind::Int { signed: false, bits: 64 } => 3u8,
+                        _ => 2u8,
+                    },
+                    ir::SpecOp::Binary { op: BinaryOp::Add | BinaryOp::Sub, .. } => 4u8,
+                    ir::SpecOp::Binary { .. } => 1u8,
+                };
+                match node {
+                    ir::SpecOp::Bool(value) => { self.a.immediate(A, if *value { 1 } else { 0 }); }
+                    ir::SpecOp::Int(value) => { self.a.immediate(A, *value as u64); }
+                    ir::SpecOp::Usize(value) => { self.a.immediate(A, *value); }
+                    ir::SpecOp::Param(parameter) | ir::SpecOp::ParamLen(parameter)
+                    | ir::SpecOp::ParamOwnedLen(parameter) => {
+                        let slot = self.spec.parameters[*parameter]
+                            .ok_or_else(|| self.problem("contract parameter has no entry snapshot"))?;
+                        self.a.load(A, BP, slot);
+                    }
+                    ir::SpecOp::Result | ir::SpecOp::ResultLen | ir::SpecOp::ResultOwnedLen => {
+                        let slot = self.spec.result
+                            .ok_or_else(|| self.problem("contract result has no return snapshot"))?;
+                        self.a.load(A, BP, slot);
+                    }
+                    ir::SpecOp::Not(source) => {
+                        self.a.load(A, BP, self.spec.values[*source]);
+                        self.a.immediate(C, 1);
+                        self.a.rr(0x31, A, C, true);
+                    }
+                    ir::SpecOp::Binary { op, left, right } => {
+                        self.a.load(A, BP, self.spec.values[*left]);
+                        self.a.load(C, BP, self.spec.values[*right]);
+                        match op {
+                            BinaryOp::Add | BinaryOp::Sub => {
+                                // The IR checker guarantees two unsigned words, so
+                                // ADC/SBB gives a complete signed-128 result without
+                                // invoking ordinary checked or wrapping arithmetic.
+                                self.a.immediate(D, 0);
+                                self.a.rr(if *op == BinaryOp::Add { 0x01 } else { 0x29 }, A, C, true);
+                                self.a.rr(if *op == BinaryOp::Add { 0x11 } else { 0x19 }, D, D, true);
+                            }
+                            BinaryOp::And => self.a.rr(0x21, A, C, true),
+                            BinaryOp::Or => self.a.rr(0x09, A, C, true),
+                            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                            | BinaryOp::Gt | BinaryOp::Ge => {
+                                if kinds[*left] == 4u8 || kinds[*right] == 4u8 {
+                                    if kinds[*left] == 4u8 { self.a.load(D, BP, self.spec.highs[*left]); }
+                                    else { self.a.immediate(D, 0); }
+                                    if kinds[*right] == 4u8 { self.a.load(R11, BP, self.spec.highs[*right]); }
+                                    else { self.a.immediate(R11, 0); }
+                                    let different = self.a.label(); let done = self.a.label();
+                                    self.a.compare(D, R11); self.a.condition(5, different);
+                                    self.a.compare(A, C);
+                                    self.a.setcc(A, match op {
+                                        BinaryOp::Eq => 4, BinaryOp::Ne => 5,
+                                        BinaryOp::Lt => 2, BinaryOp::Le => 6,
+                                        BinaryOp::Gt => 7, _ => 3,
+                                    });
+                                    self.a.jump(done); self.a.bind(different);
+                                    self.a.setcc(A, match op {
+                                        BinaryOp::Eq => 4, BinaryOp::Ne => 5,
+                                        BinaryOp::Lt => 12, BinaryOp::Le => 14,
+                                        BinaryOp::Gt => 15, _ => 13,
+                                    });
+                                    self.a.bind(done);
+                                } else {
+                                    let unsigned = kinds[*left] == 3u8;
+                                    let condition = match op {
+                                        BinaryOp::Eq => 4, BinaryOp::Ne => 5,
+                                        BinaryOp::Lt => if unsigned { 2 } else { 12 },
+                                        BinaryOp::Le => if unsigned { 6 } else { 14 },
+                                        BinaryOp::Gt => if unsigned { 7 } else { 15 },
+                                        _ => if unsigned { 3 } else { 13 },
+                                    };
+                                    self.a.compare(A, C);
+                                    self.a.setcc(A, condition);
+                                }
+                            }
+                            _ => return Err(self.problem("operation is outside the specification fragment")),
+                        }
+                    }
+                }
+                self.a.store(BP, self.spec.values[index], A);
+                if kind == 4u8 { self.a.store(BP, self.spec.highs[index], D); }
+                kinds.push(kind);
+            }
+            self.a.test(A, true);
+            self.trap_if(4, if post { 10 } else { 9 });
+        }
+        self.site = previous;
+        self.a.location(previous.file, previous.line, previous.column);
+        self.a.scope_kind(previous_kind);
+        Ok(())
+    }
+}

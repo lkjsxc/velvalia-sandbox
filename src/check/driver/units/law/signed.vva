@@ -1,0 +1,97 @@
+//! Replay the range on the provider selected by each pinned entry call.
+use super::{error, link_binding, selected, Records, Requirement, Unit};
+use super::site::Site;
+use crate::{check, ir, store};
+
+pub(super) fn bounds(text: &str) -> Result<(i64, i64), String> {
+    let Some((low, high)) = text.split_once(' ') else {
+        return Err(error("expected signed-result-range MINIMUM MAXIMUM"));
+    };
+    let lo = low.parse::<i64>().map_err(|_| error("invalid signed minimum"))?;
+    let hi = high.parse::<i64>().map_err(|_| error("invalid signed maximum"))?;
+    if lo > hi { return Err(error("signed minimum exceeds maximum")); }
+    Ok((lo, hi))
+}
+
+fn checked_leaf(provider: &Unit, id: usize) -> Result<check::CheckedProgram, String> {
+    let function = &provider.program.functions[id];
+    let types = ir::primitives();
+    if provider.program.types.len() < types.len() || provider.program.types[..types.len()] != types[..]
+        || function.locals.iter().any(|local| local.ty >= types.len()) || function.result >= types.len() {
+        return Err(error("signed result range requires a scalar definition"));
+    }
+    let program = ir::Program { sources: provider.program.sources.clone(), types,
+        functions: vec![function.clone()], destructors: Vec::new(), dyn_witnesses: Vec::new() };
+    check::check(program).map_err(|problem: crate::diagnostic::Diagnostic| -> String {
+        let file = provider.program.sources.get(problem.file).map_or("<replay>", |path| path.as_str());
+        format!("{file}:{}:{}: {}", problem.line, problem.column,
+            error(&format!("scalar projection failed IR checking: {} {}", problem.code, problem.message)))
+    })
+}
+
+pub(super) fn replay(request: &Requirement, root: &str, sites: &[Site], minimum: i64, maximum: i64,
+    store: &mut store::Store, records: &mut Records) -> Result<String, String> {
+    let consumer = selected(store, records, &request.consumer)?;
+    let caller = consumer.function(&request.entry)?;
+    if consumer.imports[caller].is_some() { return Err(error("entry must be a selected local definition")); }
+    let expected = &request.slots[0usize];
+    let mut edges = Vec::new();
+    let mut selected_binding: Option<crate::check::units::Binding> = None;
+    for site in sites {
+        let physical = site.physical(root);
+        let (pc, slot) = site.select(&consumer.program, caller, &physical)?;
+        let actual = consumer.program.functions[slot].name.as_str();
+        let binding = match &consumer.imports[slot] {
+            Some(binding) if actual == expected.name.as_str()
+                && binding.unit == expected.provider && binding.name == expected.export => binding,
+            _ => {
+                return Err(site.refuse(&physical, &format!("expected import {}, observed callee {actual}", expected.name)));
+            }
+        };
+        link_binding(records, binding).map_err(|detail: String| site.refuse(&physical, &detail))?;
+        selected_binding = Some(binding.clone());
+        edges.push((pc, slot));
+    }
+    let binding = selected_binding.unwrap();
+    let client_body = consumer.body_identity.clone();
+    drop(consumer);
+
+    let provider = selected(store, records, &binding.unit)?;
+    let callee = provider.function(&binding.name)?;
+    if provider.imports[callee].is_some() { return Err(error("proof target must be a selected local definition")); }
+    let body = &provider.program.functions[callee];
+    let checked = checked_leaf(&provider, callee)?;
+    let range = check::signed_result_range(&checked, 0usize);
+    let location = match &range {
+        Some(range) => body.body.get(range.returns[0usize]),
+        None => body.body.first(),
+    };
+    let file = location.and_then(|row| row.file).unwrap_or(body.file);
+    let path = provider.program.sources.get(file).map_or("<replay>", |path| path.as_str());
+    let line = location.map_or(1usize, |row| row.line);
+    let column = location.map_or(1usize, |row| row.column);
+    let refusal = |detail: &str| format!("{path}:{line}:{column}: {}", error(detail));
+    let Some(range) = range else {
+        return Err(refusal(&format!("{} has no signed result range in the supported fragment", binding.name)));
+    };
+    let lo = range.interval.minimum;
+    let hi = range.interval.maximum;
+    if lo < minimum {
+        return Err(refusal(&format!("{} minimum {lo} is below required {minimum}", binding.name)));
+    }
+    if hi > maximum {
+        return Err(refusal(&format!("{} maximum {hi} exceeds required {maximum}", binding.name)));
+    }
+
+    let mut returns = String::new();
+    for pc in &range.returns {
+        if !returns.is_empty() { returns.push(','); }
+        returns.push_str(&format!("{pc}"));
+    }
+    let mut receipt = String::new();
+    for (index, (pc, slot)) in edges.iter().enumerate() {
+        receipt.push_str(&format!("VELVALIA_UNIT_SIGNED_RANGE entry={} caller_slot={caller} site={} pc={pc} operand={slot} client_body={client_body} callee={} callee_slot={callee} interface={} provider_body={} returns={returns} minimum={lo} maximum={hi} required_minimum={minimum} required_maximum={maximum}\n",
+            request.entry, sites[index].coordinate(), binding.name, binding.interface_identity, provider.body_identity));
+    }
+    Ok(receipt)
+}

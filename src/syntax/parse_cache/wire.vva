@@ -1,0 +1,1454 @@
+//! Lossless producer-only wire for authored parser arena suffixes.
+//! This format is not a stored source representation or an admission proof.
+use crate::ast::*;
+use crate::ast::macros::PatternExport;
+use crate::diagnostics::BlockedRegion;
+
+pub(super) fn put_usize(out: &mut Vec<u8>, value: &usize) {
+    let mut value = *value;
+    while value >= 128usize {
+        out.push(((value & 127usize) as u8) | 128u8);
+        value >>= 7usize;
+    }
+    out.push(value as u8);
+}
+pub(super) fn put_u8(out: &mut Vec<u8>, value: &u8) { out.push(*value); }
+pub(super) fn put_bool(out: &mut Vec<u8>, value: &bool) { out.push(if *value { 1u8 } else { 0u8 }); }
+pub(super) fn put_char(out: &mut Vec<u8>, value: &char) { put_usize(out, &(*value as usize)); }
+pub(super) fn put_vec_u8(out: &mut Vec<u8>, value: &[u8]) {
+    put_usize(out, &value.len()); out.extend_from_slice(value);
+}
+pub(super) fn put_string(out: &mut Vec<u8>, value: &String) { put_vec_u8(out, value.as_bytes()); }
+
+// The parser's three body arenas are relocatable independently of declarations.
+// All other indices (including type, macro and module identities) stay exact.
+#[derive(Clone, Copy)]
+pub(super) enum BodyArena { Expression, Pattern, Block }
+
+pub(super) struct Reader<'a> {
+    bytes: &'a [u8], at: usize,
+    bases: [(usize, usize); 3],
+}
+impl<'a> Reader<'a> {
+    pub(super) fn new(bytes: &'a [u8]) -> Self { Self { bytes, at: 0usize, bases: [(0usize, 0usize); 3] } }
+    pub(super) fn set_body_bases(&mut self, bases: [(usize, usize); 3]) {
+        self.bases = bases;
+    }
+    fn relocate(&self, arena: BodyArena, id: usize) -> Option<usize> {
+        let index = match arena {
+            BodyArena::Expression => 0usize,
+            BodyArena::Pattern => 1usize,
+            BodyArena::Block => 2usize,
+        };
+        let (old, new) = self.bases[index];
+        if old == new { return Some(id); }
+        // Any cross-file body reference is outside the authored suffix proof.
+        new.checked_add(id.checked_sub(old)?)
+    }
+    pub(super) fn byte(&mut self) -> Option<u8> {
+        if self.at == self.bytes.len() { return None; }
+        let value = self.bytes[self.at];
+        self.at += 1usize; Some(value)
+    }
+    pub(super) fn word(&mut self) -> Option<usize> {
+        // Arena indices and source coordinates overwhelmingly fit in 21 bits.
+        // Keep those canonical cases off the general shift loop.
+        let first = self.byte()?;
+        if first < 128u8 { return Some(first as usize); }
+        let second = self.byte()?;
+        let mut value = (first & 127u8) as usize | (((second & 127u8) as usize) << 7usize);
+        if second < 128u8 { return if second == 0u8 { None } else { Some(value) }; }
+        let third = self.byte()?;
+        value |= ((third & 127u8) as usize) << 14usize;
+        if third < 128u8 { return if third == 0u8 { None } else { Some(value) }; }
+        let mut shift = 21usize;
+        while shift < 64usize {
+            let next = self.byte()?;
+            let bits = (next & 127u8) as usize;
+            if shift == 63usize && bits > 1usize { return None; }
+            value |= bits << shift;
+            if next < 128u8 {
+                if bits == 0usize { return None; }
+                return Some(value);
+            }
+            shift += 7usize;
+        }
+        None
+    }
+    pub(super) fn count(&mut self) -> Option<usize> {
+        let count = self.word()?;
+        if count <= self.bytes.len() - self.at { Some(count) } else { None }
+    }
+    pub(super) fn done(&self) -> bool { self.at == self.bytes.len() }
+}
+pub(super) fn take_usize(input: &mut Reader<'_>) -> Option<usize> { input.word() }
+pub(super) fn take_u8(input: &mut Reader<'_>) -> Option<u8> { input.byte() }
+
+pub(super) fn take_body_id(input: &mut Reader<'_>, arena: BodyArena) -> Option<usize> {
+    let id = input.word()?;
+    input.relocate(arena, id)
+}
+fn take_optional_body_id(input: &mut Reader<'_>, arena: BodyArena) -> Option<Option<usize>> {
+    match input.byte()? {
+        0 => Some(None),
+        1 => Some(Some(take_body_id(input, arena)?)),
+        _ => None,
+    }
+}
+fn take_body_ids(input: &mut Reader<'_>, arena: BodyArena) -> Option<Vec<usize>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_body_id(input, arena)?); }
+    Some(result)
+}
+fn take_named_body_ids(input: &mut Reader<'_>, arena: BodyArena) -> Option<Vec<(String, usize)>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count {
+        result.push((take_string(input)?, take_body_id(input, arena)?));
+    }
+    Some(result)
+}
+pub(super) fn take_parameter_patterns(input: &mut Reader<'_>) -> Option<Vec<(usize, usize)>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count {
+        result.push((take_usize(input)?, take_body_id(input, BodyArena::Pattern)?));
+    }
+    Some(result)
+}
+
+// The typed let-else desugaring names its hidden binding by expression ID.
+// Only identifier fields may contain this unspellable parser name.
+fn take_body_name(input: &mut Reader<'_>) -> Option<String> {
+    let name = take_string(input)?;
+    if input.bases[0usize].0 == input.bases[0usize].1 || !name.starts_with("$let_else") {
+        return Some(name);
+    }
+    let tail = &name.as_bytes()[9usize..];
+    if tail.is_empty() { return None; }
+    let mut old = 0usize;
+    for digit in tail {
+        if !digit.is_ascii_digit() { return None; }
+        old = old.checked_mul(10usize)?.checked_add((*digit - b'0') as usize)?;
+    }
+    Some(format!("$let_else{}", input.relocate(BodyArena::Expression, old)?))
+}
+pub(super) fn take_bool(input: &mut Reader<'_>) -> Option<bool> {
+    match input.byte()? { 0 => Some(false), 1 => Some(true), _ => None }
+}
+pub(super) fn take_char(input: &mut Reader<'_>) -> Option<char> {
+    let value = input.word()?;
+    if value > 0x10ffffusize { return None; }
+    char::from_u32(value as u32)
+}
+pub(super) fn take_vec_u8(input: &mut Reader<'_>) -> Option<Vec<u8>> {
+    let len = input.count()?;
+    let result = input.bytes[input.at..input.at + len].to_vec();
+    input.at += len; Some(result)
+}
+pub(super) fn take_string(input: &mut Reader<'_>) -> Option<String> { String::from_utf8(take_vec_u8(input)?).ok() }
+
+pub(super) fn put_option_usize(out: &mut Vec<u8>, value: &Option<usize>) {
+    match value { None => out.push(0u8), Some(item) => { out.push(1u8); put_usize(out, item); } }
+}
+pub(super) fn take_option_usize(input: &mut Reader<'_>) -> Option<Option<usize>> {
+    match input.byte()? { 0 => Some(None), 1 => Some(Some(take_usize(input)?)), _ => None }
+}
+
+pub(super) fn put_span(out: &mut Vec<u8>, value: &Span) {
+    put_usize(out, &value.file);
+    put_usize(out, &value.start);
+    put_usize(out, &value.end);
+    put_usize(out, &value.line);
+    put_usize(out, &value.column);
+}
+pub(super) fn take_span(input: &mut Reader<'_>) -> Option<Span> {
+    Some(Span {
+        file: take_usize(input)?,
+        start: take_usize(input)?,
+        end: take_usize(input)?,
+        line: take_usize(input)?,
+        column: take_usize(input)?,
+    })
+}
+
+pub(super) fn put_qualified_path(out: &mut Vec<u8>, value: &QualifiedPath) {
+    put_usize(out, &value.receiver);
+    put_option_usize(out, &value.trait_ty);
+    put_span(out, &value.member_span);
+}
+pub(super) fn take_qualified_path(input: &mut Reader<'_>) -> Option<QualifiedPath> {
+    Some(QualifiedPath {
+        receiver: take_usize(input)?,
+        trait_ty: take_option_usize(input)?,
+        member_span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_option_qualified_path(out: &mut Vec<u8>, value: &Option<QualifiedPath>) {
+    match value { None => out.push(0u8), Some(item) => { out.push(1u8); put_qualified_path(out, item); } }
+}
+pub(super) fn take_option_qualified_path(input: &mut Reader<'_>) -> Option<Option<QualifiedPath>> {
+    match input.byte()? { 0 => Some(None), 1 => Some(Some(take_qualified_path(input)?)), _ => None }
+}
+
+pub(super) fn put_vec_usize(out: &mut Vec<u8>, value: &[usize]) {
+    put_usize(out, &value.len());
+    for item in value { put_usize(out, item); }
+}
+pub(super) fn take_vec_usize(input: &mut Reader<'_>) -> Option<Vec<usize>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_usize(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_associated_binding(out: &mut Vec<u8>, value: &AssociatedBinding) {
+    put_string(out, &value.name);
+    put_usize(out, &value.value);
+    put_span(out, &value.span);
+}
+pub(super) fn take_associated_binding(input: &mut Reader<'_>) -> Option<AssociatedBinding> {
+    Some(AssociatedBinding {
+        name: take_string(input)?,
+        value: take_usize(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_associated_binding(out: &mut Vec<u8>, value: &[AssociatedBinding]) {
+    put_usize(out, &value.len());
+    for item in value { put_associated_binding(out, item); }
+}
+pub(super) fn take_vec_associated_binding(input: &mut Reader<'_>) -> Option<Vec<AssociatedBinding>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_associated_binding(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_path(out: &mut Vec<u8>, value: &Path) {
+    put_option_qualified_path(out, &value.qualification);
+    put_option_usize(out, &value.declaration);
+    put_string(out, &value.name);
+    put_vec_usize(out, &value.args);
+    put_vec_associated_binding(out, &value.bindings);
+}
+pub(super) fn take_path(input: &mut Reader<'_>) -> Option<Path> {
+    Some(Path {
+        qualification: take_option_qualified_path(input)?,
+        declaration: take_option_usize(input)?,
+        name: take_body_name(input)?,
+        args: take_vec_usize(input)?,
+        bindings: take_vec_associated_binding(input)?,
+    })
+}
+
+pub(super) fn put_vec_string(out: &mut Vec<u8>, value: &[String]) {
+    put_usize(out, &value.len());
+    for item in value { put_string(out, item); }
+}
+pub(super) fn take_vec_string(input: &mut Reader<'_>) -> Option<Vec<String>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_string(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_type(out: &mut Vec<u8>, value: &Type) {
+    match value {
+        Type::Infer => { out.push(0u8); }
+        Type::Path(v0) => { out.push(1u8); put_path(out, v0); }
+        Type::Ref { mutable, lifetime, inner } => { out.push(2u8); put_bool(out, mutable); put_string(out, lifetime); put_usize(out, inner); }
+        Type::Dyn(v0) => { out.push(3u8); put_vec_usize(out, v0); }
+        Type::Slice(v0) => { out.push(4u8); put_usize(out, v0); }
+        Type::Array { inner, len } => { out.push(5u8); put_usize(out, inner); put_string(out, len); }
+        Type::Tuple(v0) => { out.push(6u8); put_vec_usize(out, v0); }
+        Type::Function { params, result, authority } => { out.push(7u8); put_vec_usize(out, params); put_usize(out, result); put_vec_string(out, authority); }
+        Type::Never => { out.push(8u8); }
+    }
+}
+pub(super) fn take_type(input: &mut Reader<'_>) -> Option<Type> {
+    Some(match input.byte()? {
+        0 => Type::Infer,
+        1 => Type::Path(take_path(input)?),
+        2 => Type::Ref { mutable: take_bool(input)?, lifetime: take_string(input)?, inner: take_usize(input)? },
+        3 => Type::Dyn(take_vec_usize(input)?),
+        4 => Type::Slice(take_usize(input)?),
+        5 => Type::Array { inner: take_usize(input)?, len: take_string(input)? },
+        6 => Type::Tuple(take_vec_usize(input)?),
+        7 => Type::Function { params: take_vec_usize(input)?, result: take_usize(input)?, authority: take_vec_string(input)? },
+        8 => Type::Never,
+        _ => return None,
+    })
+}
+
+pub(super) fn put_option_string(out: &mut Vec<u8>, value: &Option<String>) {
+    match value { None => out.push(0u8), Some(item) => { out.push(1u8); put_string(out, item); } }
+}
+pub(super) fn take_option_string(input: &mut Reader<'_>) -> Option<Option<String>> {
+    match input.byte()? { 0 => Some(None), 1 => Some(Some(take_string(input)?)), _ => None }
+}
+
+pub(super) fn put_trait_region(out: &mut Vec<u8>, value: &TraitRegion) {
+    match value {
+        TraitRegion::Static => { out.push(0u8); }
+        TraitRegion::Fresh => { out.push(1u8); }
+        TraitRegion::Function(v0, v1) => { out.push(2u8); put_usize(out, v0); put_string(out, v1); }
+        TraitRegion::Implementation(v0, v1) => { out.push(3u8); put_usize(out, v0); put_string(out, v1); }
+    }
+}
+pub(super) fn take_trait_region(input: &mut Reader<'_>) -> Option<TraitRegion> {
+    Some(match input.byte()? {
+        0 => TraitRegion::Static,
+        1 => TraitRegion::Fresh,
+        2 => TraitRegion::Function(take_usize(input)?, take_string(input)?),
+        3 => TraitRegion::Implementation(take_usize(input)?, take_string(input)?),
+        _ => return None,
+    })
+}
+
+pub(super) fn put_option_trait_region(out: &mut Vec<u8>, value: &Option<TraitRegion>) {
+    match value { None => out.push(0u8), Some(item) => { out.push(1u8); put_trait_region(out, item); } }
+}
+pub(super) fn take_option_trait_region(input: &mut Reader<'_>) -> Option<Option<TraitRegion>> {
+    match input.byte()? { 0 => Some(None), 1 => Some(Some(take_trait_region(input)?)), _ => None }
+}
+
+pub(super) fn put_type_node(out: &mut Vec<u8>, value: &TypeNode) {
+    put_usize(out, &value.scope);
+    put_option_usize(out, &value.block);
+    put_type(out, &value.kind);
+    put_span(out, &value.span);
+    put_option_string(out, &value.higher_ranked);
+    put_option_usize(out, &value.lending_input);
+    put_option_trait_region(out, &value.trait_region);
+}
+pub(super) fn take_type_node(input: &mut Reader<'_>) -> Option<TypeNode> {
+    Some(TypeNode {
+        scope: take_usize(input)?,
+        block: take_optional_body_id(input, BodyArena::Block)?,
+        kind: take_type(input)?,
+        span: take_span(input)?,
+        higher_ranked: take_option_string(input)?,
+        lending_input: take_option_usize(input)?,
+        trait_region: take_option_trait_region(input)?,
+    })
+}
+
+pub(super) fn put_tuple_string_usize(out: &mut Vec<u8>, value: &(String, usize)) {
+    put_string(out, &value.0);
+    put_usize(out, &value.1);
+}
+
+pub(super) fn put_vec_tuple_string_usize(out: &mut Vec<u8>, value: &[(String, usize)]) {
+    put_usize(out, &value.len());
+    for item in value { put_tuple_string_usize(out, item); }
+}
+
+pub(super) fn put_arm(out: &mut Vec<u8>, value: &Arm) {
+    put_usize(out, &value.pattern);
+    put_option_usize(out, &value.guard);
+    put_usize(out, &value.value);
+    put_span(out, &value.span);
+}
+pub(super) fn take_arm(input: &mut Reader<'_>) -> Option<Arm> {
+    Some(Arm {
+        pattern: take_body_id(input, BodyArena::Pattern)?,
+        guard: take_optional_body_id(input, BodyArena::Expression)?,
+        value: take_body_id(input, BodyArena::Expression)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_arm(out: &mut Vec<u8>, value: &[Arm]) {
+    put_usize(out, &value.len());
+    for item in value { put_arm(out, item); }
+}
+pub(super) fn take_vec_arm(input: &mut Reader<'_>) -> Option<Vec<Arm>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_arm(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_param(out: &mut Vec<u8>, value: &Param) {
+    put_string(out, &value.name);
+    put_usize(out, &value.ty);
+    put_bool(out, &value.mutable);
+    put_span(out, &value.span);
+}
+pub(super) fn take_param(input: &mut Reader<'_>) -> Option<Param> {
+    Some(Param {
+        name: take_string(input)?,
+        ty: take_usize(input)?,
+        mutable: take_bool(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_param(out: &mut Vec<u8>, value: &[Param]) {
+    put_usize(out, &value.len());
+    for item in value { put_param(out, item); }
+}
+pub(super) fn take_vec_param(input: &mut Reader<'_>) -> Option<Vec<Param>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_param(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_expr(out: &mut Vec<u8>, value: &Expr) {
+    match value {
+        Expr::Int(v0) => { out.push(0u8); put_string(out, v0); }
+        Expr::Float(v0) => { out.push(1u8); put_string(out, v0); }
+        Expr::Bool(v0) => { out.push(2u8); put_bool(out, v0); }
+        Expr::String(v0) => { out.push(3u8); put_string(out, v0); }
+        Expr::FilePath => { out.push(4u8); }
+        Expr::Char(v0) => { out.push(5u8); put_char(out, v0); }
+        Expr::Bytes(v0) => { out.push(6u8); put_vec_u8(out, v0); }
+        Expr::Path(v0) => { out.push(7u8); put_path(out, v0); }
+        Expr::Tuple(v0) => { out.push(8u8); put_vec_usize(out, v0); }
+        Expr::Array(v0) => { out.push(9u8); put_vec_usize(out, v0); }
+        Expr::Repeat { value, count } => { out.push(10u8); put_usize(out, value); put_usize(out, count); }
+        Expr::Unary { op, value } => { out.push(11u8); put_string(out, op); put_usize(out, value); }
+        Expr::Binary { op, left, right } => { out.push(12u8); put_string(out, op); put_usize(out, left); put_usize(out, right); }
+        Expr::Assign { op, place, value } => { out.push(13u8); put_string(out, op); put_usize(out, place); put_usize(out, value); }
+        Expr::Borrow { mutable, value } => { out.push(14u8); put_bool(out, mutable); put_usize(out, value); }
+        Expr::Cast { value, ty } => { out.push(15u8); put_usize(out, value); put_usize(out, ty); }
+        Expr::Call { callee, args } => { out.push(16u8); put_usize(out, callee); put_vec_usize(out, args); }
+        Expr::Method { receiver, name, types, args } => { out.push(17u8); put_usize(out, receiver); put_string(out, name); put_vec_usize(out, types); put_vec_usize(out, args); }
+        Expr::Field { value, name } => { out.push(18u8); put_usize(out, value); put_string(out, name); }
+        Expr::Index { value, index } => { out.push(19u8); put_usize(out, value); put_usize(out, index); }
+        Expr::Struct { path, fields, base } => { out.push(20u8); put_path(out, path); put_vec_tuple_string_usize(out, fields); put_option_usize(out, base); }
+        Expr::Block(v0) => { out.push(21u8); put_usize(out, v0); }
+        Expr::If { condition, then_block, otherwise } => { out.push(22u8); put_usize(out, condition); put_usize(out, then_block); put_option_usize(out, otherwise); }
+        Expr::IfLet { pattern, value, then_block, otherwise } => { out.push(23u8); put_usize(out, pattern); put_usize(out, value); put_usize(out, then_block); put_option_usize(out, otherwise); }
+        Expr::While { condition, body } => { out.push(24u8); put_usize(out, condition); put_usize(out, body); }
+        Expr::WhileLet { pattern, value, body } => { out.push(25u8); put_usize(out, pattern); put_usize(out, value); put_usize(out, body); }
+        Expr::Loop { body } => { out.push(26u8); put_usize(out, body); }
+        Expr::For { pattern, iterator, body } => { out.push(27u8); put_usize(out, pattern); put_usize(out, iterator); put_usize(out, body); }
+        Expr::Match { value, arms } => { out.push(28u8); put_usize(out, value); put_vec_arm(out, arms); }
+        Expr::Closure { moved, params, patterns, result, body } => { out.push(29u8); put_bool(out, moved); put_vec_param(out, params); put_vec_usize(out, patterns); put_option_usize(out, result); put_usize(out, body); }
+        Expr::Return(v0) => { out.push(30u8); put_option_usize(out, v0); }
+        Expr::Break(v0) => { out.push(31u8); put_option_usize(out, v0); }
+        Expr::Continue => { out.push(32u8); }
+        Expr::MacroInvocation(v0) => { out.push(33u8); put_usize(out, v0); }
+        Expr::Macro { name, args, separator } => { out.push(34u8); put_string(out, name); put_vec_usize(out, args); put_string(out, separator); }
+        Expr::Try(v0) => { out.push(35u8); put_usize(out, v0); }
+        Expr::Diverge(v0) => { out.push(36u8); put_usize(out, v0); }
+        Expr::Range { start, end, inclusive } => { out.push(37u8); put_option_usize(out, start); put_option_usize(out, end); put_bool(out, inclusive); }
+    }
+}
+pub(super) fn take_expr(input: &mut Reader<'_>) -> Option<Expr> {
+    Some(match input.byte()? {
+        0 => Expr::Int(take_string(input)?),
+        1 => Expr::Float(take_string(input)?),
+        2 => Expr::Bool(take_bool(input)?),
+        3 => Expr::String(take_string(input)?),
+        4 => Expr::FilePath,
+        5 => Expr::Char(take_char(input)?),
+        6 => Expr::Bytes(take_vec_u8(input)?),
+        7 => Expr::Path(take_path(input)?),
+        8 => Expr::Tuple(take_body_ids(input, BodyArena::Expression)?),
+        9 => Expr::Array(take_body_ids(input, BodyArena::Expression)?),
+        10 => Expr::Repeat { value: take_body_id(input, BodyArena::Expression)?, count: take_body_id(input, BodyArena::Expression)? },
+        11 => Expr::Unary { op: take_string(input)?, value: take_body_id(input, BodyArena::Expression)? },
+        12 => Expr::Binary { op: take_string(input)?, left: take_body_id(input, BodyArena::Expression)?, right: take_body_id(input, BodyArena::Expression)? },
+        13 => Expr::Assign { op: take_string(input)?, place: take_body_id(input, BodyArena::Expression)?, value: take_body_id(input, BodyArena::Expression)? },
+        14 => Expr::Borrow { mutable: take_bool(input)?, value: take_body_id(input, BodyArena::Expression)? },
+        15 => Expr::Cast { value: take_body_id(input, BodyArena::Expression)?, ty: take_usize(input)? },
+        16 => Expr::Call { callee: take_body_id(input, BodyArena::Expression)?, args: take_body_ids(input, BodyArena::Expression)? },
+        17 => Expr::Method { receiver: take_body_id(input, BodyArena::Expression)?, name: take_string(input)?, types: take_vec_usize(input)?, args: take_body_ids(input, BodyArena::Expression)? },
+        18 => Expr::Field { value: take_body_id(input, BodyArena::Expression)?, name: take_string(input)? },
+        19 => Expr::Index { value: take_body_id(input, BodyArena::Expression)?, index: take_body_id(input, BodyArena::Expression)? },
+        20 => Expr::Struct { path: take_path(input)?, fields: take_named_body_ids(input, BodyArena::Expression)?, base: take_optional_body_id(input, BodyArena::Expression)? },
+        21 => Expr::Block(take_body_id(input, BodyArena::Block)?),
+        22 => Expr::If { condition: take_body_id(input, BodyArena::Expression)?, then_block: take_body_id(input, BodyArena::Block)?, otherwise: take_optional_body_id(input, BodyArena::Expression)? },
+        23 => Expr::IfLet { pattern: take_body_id(input, BodyArena::Pattern)?, value: take_body_id(input, BodyArena::Expression)?, then_block: take_body_id(input, BodyArena::Block)?, otherwise: take_optional_body_id(input, BodyArena::Expression)? },
+        24 => Expr::While { condition: take_body_id(input, BodyArena::Expression)?, body: take_body_id(input, BodyArena::Block)? },
+        25 => Expr::WhileLet { pattern: take_body_id(input, BodyArena::Pattern)?, value: take_body_id(input, BodyArena::Expression)?, body: take_body_id(input, BodyArena::Block)? },
+        26 => Expr::Loop { body: take_body_id(input, BodyArena::Block)? },
+        27 => Expr::For { pattern: take_body_id(input, BodyArena::Pattern)?, iterator: take_body_id(input, BodyArena::Expression)?, body: take_body_id(input, BodyArena::Block)? },
+        28 => Expr::Match { value: take_body_id(input, BodyArena::Expression)?, arms: take_vec_arm(input)? },
+        29 => Expr::Closure { moved: take_bool(input)?, params: take_vec_param(input)?, patterns: take_body_ids(input, BodyArena::Pattern)?, result: take_option_usize(input)?, body: take_body_id(input, BodyArena::Expression)? },
+        30 => Expr::Return(take_optional_body_id(input, BodyArena::Expression)?),
+        31 => Expr::Break(take_optional_body_id(input, BodyArena::Expression)?),
+        32 => Expr::Continue,
+        33 => Expr::MacroInvocation(take_usize(input)?),
+        34 => Expr::Macro { name: take_string(input)?, args: take_body_ids(input, BodyArena::Expression)?, separator: take_string(input)? },
+        35 => Expr::Try(take_body_id(input, BodyArena::Expression)?),
+        36 => Expr::Diverge(take_body_id(input, BodyArena::Expression)?),
+        37 => Expr::Range { start: take_optional_body_id(input, BodyArena::Expression)?, end: take_optional_body_id(input, BodyArena::Expression)?, inclusive: take_bool(input)? },
+        _ => return None,
+    })
+}
+
+pub(super) fn put_expr_node(out: &mut Vec<u8>, value: &ExprNode) {
+    put_usize(out, &value.scope);
+    put_option_usize(out, &value.block);
+    put_expr(out, &value.kind);
+    put_span(out, &value.span);
+}
+pub(super) fn take_expr_node(input: &mut Reader<'_>) -> Option<ExprNode> {
+    Some(ExprNode {
+        scope: take_usize(input)?,
+        block: take_optional_body_id(input, BodyArena::Block)?,
+        kind: take_expr(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_pattern(out: &mut Vec<u8>, value: &Pattern) {
+    match value {
+        Pattern::MacroInvocation(v0) => { out.push(0u8); put_usize(out, v0); }
+        Pattern::Wild => { out.push(1u8); }
+        Pattern::Rest => { out.push(2u8); }
+        Pattern::Bind { name, mutable, by_ref, ref_mut } => { out.push(3u8); put_string(out, name); put_bool(out, mutable); put_bool(out, by_ref); put_bool(out, ref_mut); }
+        Pattern::Path(v0) => { out.push(4u8); put_path(out, v0); }
+        Pattern::Literal(v0) => { out.push(5u8); put_usize(out, v0); }
+        Pattern::Range { start, end, inclusive } => { out.push(6u8); put_option_usize(out, start); put_option_usize(out, end); put_bool(out, inclusive); }
+        Pattern::Tuple(v0) => { out.push(7u8); put_vec_usize(out, v0); }
+        Pattern::Slice(v0) => { out.push(8u8); put_vec_usize(out, v0); }
+        Pattern::At { binding, inner } => { out.push(9u8); put_usize(out, binding); put_usize(out, inner); }
+        Pattern::Variant { path, fields } => { out.push(10u8); put_path(out, path); put_vec_usize(out, fields); }
+        Pattern::Struct { path, fields, rest } => { out.push(11u8); put_path(out, path); put_vec_tuple_string_usize(out, fields); put_bool(out, rest); }
+        Pattern::Ref { mutable, inner } => { out.push(12u8); put_bool(out, mutable); put_usize(out, inner); }
+        Pattern::Or(v0) => { out.push(13u8); put_vec_usize(out, v0); }
+    }
+}
+pub(super) fn take_pattern(input: &mut Reader<'_>) -> Option<Pattern> {
+    Some(match input.byte()? {
+        0 => Pattern::MacroInvocation(take_usize(input)?),
+        1 => Pattern::Wild,
+        2 => Pattern::Rest,
+        3 => Pattern::Bind { name: take_body_name(input)?, mutable: take_bool(input)?, by_ref: take_bool(input)?, ref_mut: take_bool(input)? },
+        4 => Pattern::Path(take_path(input)?),
+        5 => Pattern::Literal(take_body_id(input, BodyArena::Expression)?),
+        6 => Pattern::Range { start: take_optional_body_id(input, BodyArena::Expression)?, end: take_optional_body_id(input, BodyArena::Expression)?, inclusive: take_bool(input)? },
+        7 => Pattern::Tuple(take_body_ids(input, BodyArena::Pattern)?),
+        8 => Pattern::Slice(take_body_ids(input, BodyArena::Pattern)?),
+        9 => Pattern::At { binding: take_body_id(input, BodyArena::Pattern)?, inner: take_body_id(input, BodyArena::Pattern)? },
+        10 => Pattern::Variant { path: take_path(input)?, fields: take_body_ids(input, BodyArena::Pattern)? },
+        11 => Pattern::Struct { path: take_path(input)?, fields: take_named_body_ids(input, BodyArena::Pattern)?, rest: take_bool(input)? },
+        12 => Pattern::Ref { mutable: take_bool(input)?, inner: take_body_id(input, BodyArena::Pattern)? },
+        13 => Pattern::Or(take_body_ids(input, BodyArena::Pattern)?),
+        _ => return None,
+    })
+}
+
+pub(super) fn put_pattern_node(out: &mut Vec<u8>, value: &PatternNode) {
+    put_usize(out, &value.scope);
+    put_option_usize(out, &value.block);
+    put_pattern(out, &value.kind);
+    put_span(out, &value.span);
+}
+pub(super) fn take_pattern_node(input: &mut Reader<'_>) -> Option<PatternNode> {
+    Some(PatternNode {
+        scope: take_usize(input)?,
+        block: take_optional_body_id(input, BodyArena::Block)?,
+        kind: take_pattern(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_item(out: &mut Vec<u8>, value: &Item) {
+    match value {
+        Item::Function(v0) => { out.push(0u8); put_usize(out, v0); }
+        Item::Struct(v0) => { out.push(1u8); put_usize(out, v0); }
+        Item::Enum(v0) => { out.push(2u8); put_usize(out, v0); }
+        Item::Trait(v0) => { out.push(3u8); put_usize(out, v0); }
+        Item::Impl(v0) => { out.push(4u8); put_usize(out, v0); }
+        Item::Use(v0) => { out.push(5u8); put_usize(out, v0); }
+        Item::Module(v0) => { out.push(6u8); put_usize(out, v0); }
+        Item::Alias(v0) => { out.push(7u8); put_usize(out, v0); }
+        Item::Constant(v0) => { out.push(8u8); put_usize(out, v0); }
+        Item::MacroInvocation(v0) => { out.push(9u8); put_usize(out, v0); }
+    }
+}
+pub(super) fn take_item(input: &mut Reader<'_>) -> Option<Item> {
+    Some(match input.byte()? {
+        0 => Item::Function(take_usize(input)?),
+        1 => Item::Struct(take_usize(input)?),
+        2 => Item::Enum(take_usize(input)?),
+        3 => Item::Trait(take_usize(input)?),
+        4 => Item::Impl(take_usize(input)?),
+        5 => Item::Use(take_usize(input)?),
+        6 => Item::Module(take_usize(input)?),
+        7 => Item::Alias(take_usize(input)?),
+        8 => Item::Constant(take_usize(input)?),
+        9 => Item::MacroInvocation(take_usize(input)?),
+        _ => return None,
+    })
+}
+
+pub(super) fn put_stmt(out: &mut Vec<u8>, value: &Stmt) {
+    match value {
+        Stmt::Let { pattern, ty, value, span } => { out.push(0u8); put_usize(out, pattern); put_option_usize(out, ty); put_option_usize(out, value); put_span(out, span); }
+        Stmt::Expr { value, semicolon } => { out.push(1u8); put_usize(out, value); put_bool(out, semicolon); }
+        Stmt::Item(v0) => { out.push(2u8); put_item(out, v0); }
+        Stmt::MacroInvocation(v0) => { out.push(3u8); put_usize(out, v0); }
+    }
+}
+pub(super) fn take_stmt(input: &mut Reader<'_>) -> Option<Stmt> {
+    Some(match input.byte()? {
+        0 => Stmt::Let { pattern: take_body_id(input, BodyArena::Pattern)?, ty: take_option_usize(input)?, value: take_optional_body_id(input, BodyArena::Expression)?, span: take_span(input)? },
+        1 => Stmt::Expr { value: take_body_id(input, BodyArena::Expression)?, semicolon: take_bool(input)? },
+        2 => Stmt::Item(take_item(input)?),
+        3 => Stmt::MacroInvocation(take_usize(input)?),
+        _ => return None,
+    })
+}
+
+pub(super) fn put_vec_stmt(out: &mut Vec<u8>, value: &[Stmt]) {
+    put_usize(out, &value.len());
+    for item in value { put_stmt(out, item); }
+}
+pub(super) fn take_vec_stmt(input: &mut Reader<'_>) -> Option<Vec<Stmt>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_stmt(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_block(out: &mut Vec<u8>, value: &Block) {
+    put_usize(out, &value.scope);
+    put_option_usize(out, &value.parent);
+    put_vec_stmt(out, &value.statements);
+    put_option_usize(out, &value.tail);
+    put_span(out, &value.span);
+}
+pub(super) fn take_block(input: &mut Reader<'_>) -> Option<Block> {
+    Some(Block {
+        scope: take_usize(input)?,
+        parent: take_optional_body_id(input, BodyArena::Block)?,
+        statements: take_vec_stmt(input)?,
+        tail: take_optional_body_id(input, BodyArena::Expression)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_generic_param(out: &mut Vec<u8>, value: &GenericParam) {
+    put_string(out, &value.name);
+    put_vec_usize(out, &value.bounds);
+    put_option_usize(out, &value.default);
+    put_bool(out, &value.lifetime);
+    put_bool(out, &value.constant);
+    put_bool(out, &value.implicit);
+    put_span(out, &value.span);
+}
+pub(super) fn take_generic_param(input: &mut Reader<'_>) -> Option<GenericParam> {
+    Some(GenericParam {
+        name: take_string(input)?,
+        bounds: take_vec_usize(input)?,
+        default: take_option_usize(input)?,
+        lifetime: take_bool(input)?,
+        constant: take_bool(input)?,
+        implicit: take_bool(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_generic_param(out: &mut Vec<u8>, value: &[GenericParam]) {
+    put_usize(out, &value.len());
+    for item in value { put_generic_param(out, item); }
+}
+pub(super) fn take_vec_generic_param(input: &mut Reader<'_>) -> Option<Vec<GenericParam>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_generic_param(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_where_predicate(out: &mut Vec<u8>, value: &WherePredicate) {
+    put_usize(out, &value.target);
+    put_vec_usize(out, &value.bounds);
+    put_span(out, &value.span);
+}
+pub(super) fn take_where_predicate(input: &mut Reader<'_>) -> Option<WherePredicate> {
+    Some(WherePredicate {
+        target: take_usize(input)?,
+        bounds: take_vec_usize(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_where_predicate(out: &mut Vec<u8>, value: &[WherePredicate]) {
+    put_usize(out, &value.len());
+    for item in value { put_where_predicate(out, item); }
+}
+pub(super) fn take_vec_where_predicate(input: &mut Reader<'_>) -> Option<Vec<WherePredicate>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_where_predicate(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_named_lifetime(out: &mut Vec<u8>, value: &NamedLifetime) {
+    put_string(out, &value.name);
+    put_span(out, &value.span);
+}
+pub(super) fn take_named_lifetime(input: &mut Reader<'_>) -> Option<NamedLifetime> {
+    Some(NamedLifetime {
+        name: take_string(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_named_lifetime(out: &mut Vec<u8>, value: &[NamedLifetime]) {
+    put_usize(out, &value.len());
+    for item in value { put_named_lifetime(out, item); }
+}
+pub(super) fn take_vec_named_lifetime(input: &mut Reader<'_>) -> Option<Vec<NamedLifetime>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_named_lifetime(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_lifetime_predicate(out: &mut Vec<u8>, value: &LifetimePredicate) {
+    put_named_lifetime(out, &value.target);
+    put_vec_named_lifetime(out, &value.bounds);
+    put_span(out, &value.span);
+}
+pub(super) fn take_lifetime_predicate(input: &mut Reader<'_>) -> Option<LifetimePredicate> {
+    Some(LifetimePredicate {
+        target: take_named_lifetime(input)?,
+        bounds: take_vec_named_lifetime(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_lifetime_predicate(out: &mut Vec<u8>, value: &[LifetimePredicate]) {
+    put_usize(out, &value.len());
+    for item in value { put_lifetime_predicate(out, item); }
+}
+pub(super) fn take_vec_lifetime_predicate(input: &mut Reader<'_>) -> Option<Vec<LifetimePredicate>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_lifetime_predicate(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_attribute(out: &mut Vec<u8>, value: &Attribute) {
+    put_string(out, &value.name);
+    put_vec_string(out, &value.args);
+    put_span(out, &value.span);
+}
+pub(super) fn take_attribute(input: &mut Reader<'_>) -> Option<Attribute> {
+    Some(Attribute {
+        name: take_string(input)?,
+        args: take_vec_string(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_attribute(out: &mut Vec<u8>, value: &[Attribute]) {
+    put_usize(out, &value.len());
+    for item in value { put_attribute(out, item); }
+}
+pub(super) fn take_vec_attribute(input: &mut Reader<'_>) -> Option<Vec<Attribute>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_attribute(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_visibility(out: &mut Vec<u8>, value: &Visibility) {
+    match value {
+        Visibility::Private => { out.push(0u8); }
+        Visibility::Parent => { out.push(1u8); }
+        Visibility::Crate => { out.push(2u8); }
+        Visibility::Restricted(v0) => { out.push(3u8); put_usize(out, v0); }
+        Visibility::Public => { out.push(4u8); }
+    }
+}
+pub(super) fn take_visibility(input: &mut Reader<'_>) -> Option<Visibility> {
+    Some(match input.byte()? {
+        0 => Visibility::Private,
+        1 => Visibility::Parent,
+        2 => Visibility::Crate,
+        3 => Visibility::Restricted(take_usize(input)?),
+        4 => Visibility::Public,
+        _ => return None,
+    })
+}
+
+pub(super) fn put_function(out: &mut Vec<u8>, value: &Function) {
+    put_bool(out, &value.const_qualified);
+    put_string(out, &value.name);
+    put_string(out, &value.module);
+    put_vec_generic_param(out, &value.generics);
+    put_vec_where_predicate(out, &value.predicates);
+    put_vec_lifetime_predicate(out, &value.outlives);
+    put_vec_param(out, &value.params);
+    put_usize(out, &value.result);
+    put_option_usize(out, &value.body);
+    put_vec_attribute(out, &value.attrs);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+}
+pub(super) fn take_function(input: &mut Reader<'_>) -> Option<Function> {
+    Some(Function {
+        const_qualified: take_bool(input)?,
+        name: take_string(input)?,
+        module: take_string(input)?,
+        generics: take_vec_generic_param(input)?,
+        predicates: take_vec_where_predicate(input)?,
+        outlives: take_vec_lifetime_predicate(input)?,
+        params: take_vec_param(input)?,
+        result: take_usize(input)?,
+        body: take_optional_body_id(input, BodyArena::Block)?,
+        attrs: take_vec_attribute(input)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_field(out: &mut Vec<u8>, value: &Field) {
+    put_string(out, &value.name);
+    put_usize(out, &value.ty);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+}
+pub(super) fn take_field(input: &mut Reader<'_>) -> Option<Field> {
+    Some(Field {
+        name: take_string(input)?,
+        ty: take_usize(input)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_field(out: &mut Vec<u8>, value: &[Field]) {
+    put_usize(out, &value.len());
+    for item in value { put_field(out, item); }
+}
+pub(super) fn take_vec_field(input: &mut Reader<'_>) -> Option<Vec<Field>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_field(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_struct(out: &mut Vec<u8>, value: &Struct) {
+    put_string(out, &value.name);
+    put_string(out, &value.module);
+    put_vec_generic_param(out, &value.generics);
+    put_vec_where_predicate(out, &value.predicates);
+    put_vec_field(out, &value.fields);
+    put_bool(out, &value.tuple);
+    put_bool(out, &value.unit);
+    put_vec_attribute(out, &value.attrs);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+}
+pub(super) fn take_struct(input: &mut Reader<'_>) -> Option<Struct> {
+    Some(Struct {
+        name: take_string(input)?,
+        module: take_string(input)?,
+        generics: take_vec_generic_param(input)?,
+        predicates: take_vec_where_predicate(input)?,
+        fields: take_vec_field(input)?,
+        tuple: take_bool(input)?,
+        unit: take_bool(input)?,
+        attrs: take_vec_attribute(input)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_variant_style(out: &mut Vec<u8>, value: &VariantStyle) {
+    match value {
+        VariantStyle::Unit => { out.push(0u8); }
+        VariantStyle::Tuple => { out.push(1u8); }
+        VariantStyle::Named => { out.push(2u8); }
+    }
+}
+pub(super) fn take_variant_style(input: &mut Reader<'_>) -> Option<VariantStyle> {
+    Some(match input.byte()? {
+        0 => VariantStyle::Unit,
+        1 => VariantStyle::Tuple,
+        2 => VariantStyle::Named,
+        _ => return None,
+    })
+}
+
+pub(super) fn put_variant(out: &mut Vec<u8>, value: &Variant) {
+    put_string(out, &value.name);
+    put_vec_field(out, &value.fields);
+    put_variant_style(out, &value.style);
+    put_option_usize(out, &value.discriminant);
+    put_span(out, &value.span);
+}
+pub(super) fn take_variant(input: &mut Reader<'_>) -> Option<Variant> {
+    Some(Variant {
+        name: take_string(input)?,
+        fields: take_vec_field(input)?,
+        style: take_variant_style(input)?,
+        discriminant: take_optional_body_id(input, BodyArena::Expression)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_variant(out: &mut Vec<u8>, value: &[Variant]) {
+    put_usize(out, &value.len());
+    for item in value { put_variant(out, item); }
+}
+pub(super) fn take_vec_variant(input: &mut Reader<'_>) -> Option<Vec<Variant>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_variant(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_enum(out: &mut Vec<u8>, value: &Enum) {
+    put_string(out, &value.name);
+    put_string(out, &value.module);
+    put_vec_generic_param(out, &value.generics);
+    put_vec_where_predicate(out, &value.predicates);
+    put_vec_variant(out, &value.variants);
+    put_vec_attribute(out, &value.attrs);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+}
+pub(super) fn take_enum(input: &mut Reader<'_>) -> Option<Enum> {
+    Some(Enum {
+        name: take_string(input)?,
+        module: take_string(input)?,
+        generics: take_vec_generic_param(input)?,
+        predicates: take_vec_where_predicate(input)?,
+        variants: take_vec_variant(input)?,
+        attrs: take_vec_attribute(input)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_associated_type(out: &mut Vec<u8>, value: &AssociatedType) {
+    put_string(out, &value.name);
+    put_vec_generic_param(out, &value.generics);
+    put_vec_where_predicate(out, &value.predicates);
+    put_vec_usize(out, &value.bounds);
+    put_option_usize(out, &value.value);
+    put_span(out, &value.span);
+    put_option_usize(out, &value.member_expansion);
+}
+pub(super) fn take_associated_type(input: &mut Reader<'_>) -> Option<AssociatedType> {
+    Some(AssociatedType {
+        name: take_string(input)?,
+        generics: take_vec_generic_param(input)?,
+        predicates: take_vec_where_predicate(input)?,
+        bounds: take_vec_usize(input)?,
+        value: take_option_usize(input)?,
+        span: take_span(input)?,
+        member_expansion: take_option_usize(input)?,
+    })
+}
+
+pub(super) fn put_vec_associated_type(out: &mut Vec<u8>, value: &[AssociatedType]) {
+    put_usize(out, &value.len());
+    for item in value { put_associated_type(out, item); }
+}
+pub(super) fn take_vec_associated_type(input: &mut Reader<'_>) -> Option<Vec<AssociatedType>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_associated_type(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_associated_constant(out: &mut Vec<u8>, value: &AssociatedConstant) {
+    put_string(out, &value.name);
+    put_usize(out, &value.ty);
+    put_span(out, &value.span);
+}
+pub(super) fn take_associated_constant(input: &mut Reader<'_>) -> Option<AssociatedConstant> {
+    Some(AssociatedConstant {
+        name: take_string(input)?,
+        ty: take_usize(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_associated_constant(out: &mut Vec<u8>, value: &[AssociatedConstant]) {
+    put_usize(out, &value.len());
+    for item in value { put_associated_constant(out, item); }
+}
+pub(super) fn take_vec_associated_constant(input: &mut Reader<'_>) -> Option<Vec<AssociatedConstant>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_associated_constant(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_trait(out: &mut Vec<u8>, value: &Trait) {
+    put_vec_string(out, &value.drop_authority);
+    put_string(out, &value.name);
+    put_string(out, &value.module);
+    put_vec_generic_param(out, &value.generics);
+    put_vec_where_predicate(out, &value.predicates);
+    put_vec_usize(out, &value.bounds);
+    put_vec_usize(out, &value.methods);
+    put_vec_associated_type(out, &value.associated);
+    put_vec_associated_constant(out, &value.constants);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+}
+pub(super) fn take_trait(input: &mut Reader<'_>) -> Option<Trait> {
+    Some(Trait {
+        drop_authority: take_vec_string(input)?,
+        name: take_string(input)?,
+        module: take_string(input)?,
+        generics: take_vec_generic_param(input)?,
+        predicates: take_vec_where_predicate(input)?,
+        bounds: take_vec_usize(input)?,
+        methods: take_vec_usize(input)?,
+        associated: take_vec_associated_type(input)?,
+        constants: take_vec_associated_constant(input)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_vec_span(out: &mut Vec<u8>, value: &[Span]) {
+    put_usize(out, &value.len());
+    for item in value { put_span(out, item); }
+}
+pub(super) fn take_vec_span(input: &mut Reader<'_>) -> Option<Vec<Span>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_span(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_impl_macro_member(out: &mut Vec<u8>, value: &ImplMacroMember) {
+    put_usize(out, &value.invocation);
+    put_usize(out, &value.methods_before);
+    put_usize(out, &value.associated_before);
+    put_usize(out, &value.constants_before);
+}
+pub(super) fn take_impl_macro_member(input: &mut Reader<'_>) -> Option<ImplMacroMember> {
+    Some(ImplMacroMember {
+        invocation: take_usize(input)?,
+        methods_before: take_usize(input)?,
+        associated_before: take_usize(input)?,
+        constants_before: take_usize(input)?,
+    })
+}
+
+pub(super) fn put_vec_impl_macro_member(out: &mut Vec<u8>, value: &[ImplMacroMember]) {
+    put_usize(out, &value.len());
+    for item in value { put_impl_macro_member(out, item); }
+}
+pub(super) fn take_vec_impl_macro_member(input: &mut Reader<'_>) -> Option<Vec<ImplMacroMember>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_impl_macro_member(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_impl_syntax(out: &mut Vec<u8>, value: &ImplSyntax) {
+    put_span(out, &value.header);
+    put_span(out, &value.close);
+    put_vec_span(out, &value.methods);
+    put_vec_span(out, &value.refused_members);
+    put_vec_impl_macro_member(out, &value.macro_members);
+}
+pub(super) fn take_impl_syntax(input: &mut Reader<'_>) -> Option<ImplSyntax> {
+    Some(ImplSyntax {
+        header: take_span(input)?,
+        close: take_span(input)?,
+        methods: take_vec_span(input)?,
+        refused_members: take_vec_span(input)?,
+        macro_members: take_vec_impl_macro_member(input)?,
+    })
+}
+
+pub(super) fn put_option_impl_syntax(out: &mut Vec<u8>, value: &Option<ImplSyntax>) {
+    match value { None => out.push(0u8), Some(item) => { out.push(1u8); put_impl_syntax(out, item); } }
+}
+pub(super) fn take_option_impl_syntax(input: &mut Reader<'_>) -> Option<Option<ImplSyntax>> {
+    match input.byte()? { 0 => Some(None), 1 => Some(Some(take_impl_syntax(input)?)), _ => None }
+}
+
+pub(super) fn put_impl(out: &mut Vec<u8>, value: &Impl) {
+    put_string(out, &value.module);
+    put_vec_generic_param(out, &value.generics);
+    put_vec_where_predicate(out, &value.predicates);
+    put_usize(out, &value.target);
+    put_option_usize(out, &value.trait_ty);
+    put_vec_usize(out, &value.methods);
+    put_vec_associated_type(out, &value.associated);
+    put_vec_usize(out, &value.constants);
+    put_span(out, &value.span);
+    put_option_impl_syntax(out, &value.authored);
+}
+pub(super) fn take_impl(input: &mut Reader<'_>) -> Option<Impl> {
+    Some(Impl {
+        module: take_string(input)?,
+        generics: take_vec_generic_param(input)?,
+        predicates: take_vec_where_predicate(input)?,
+        target: take_usize(input)?,
+        trait_ty: take_option_usize(input)?,
+        methods: take_vec_usize(input)?,
+        associated: take_vec_associated_type(input)?,
+        constants: take_vec_usize(input)?,
+        span: take_span(input)?,
+        authored: take_option_impl_syntax(input)?,
+    })
+}
+
+pub(super) fn put_library_crate(out: &mut Vec<u8>, value: &LibraryCrate) {
+    match value {
+        LibraryCrate::Core => { out.push(0u8); }
+        LibraryCrate::Alloc => { out.push(1u8); }
+        LibraryCrate::Std => { out.push(2u8); }
+    }
+}
+pub(super) fn take_library_crate(input: &mut Reader<'_>) -> Option<LibraryCrate> {
+    Some(match input.byte()? {
+        0 => LibraryCrate::Core,
+        1 => LibraryCrate::Alloc,
+        2 => LibraryCrate::Std,
+        _ => return None,
+    })
+}
+
+pub(super) fn put_option_library_crate(out: &mut Vec<u8>, value: &Option<LibraryCrate>) {
+    match value { None => out.push(0u8), Some(item) => { out.push(1u8); put_library_crate(out, item); } }
+}
+pub(super) fn take_option_library_crate(input: &mut Reader<'_>) -> Option<Option<LibraryCrate>> {
+    match input.byte()? { 0 => Some(None), 1 => Some(Some(take_library_crate(input)?)), _ => None }
+}
+
+pub(super) fn put_option_span(out: &mut Vec<u8>, value: &Option<Span>) {
+    match value { None => out.push(0u8), Some(item) => { out.push(1u8); put_span(out, item); } }
+}
+pub(super) fn take_option_span(input: &mut Reader<'_>) -> Option<Option<Span>> {
+    match input.byte()? { 0 => Some(None), 1 => Some(Some(take_span(input)?)), _ => None }
+}
+
+pub(super) fn put_tuple_usize_usize(out: &mut Vec<u8>, value: &(usize, usize)) {
+    put_usize(out, &value.0);
+    put_usize(out, &value.1);
+}
+pub(super) fn take_tuple_usize_usize(input: &mut Reader<'_>) -> Option<(usize, usize)> {
+    Some((take_usize(input)?, take_usize(input)?))
+}
+
+pub(super) fn put_option_tuple_usize_usize(out: &mut Vec<u8>, value: &Option<(usize, usize)>) {
+    match value { None => out.push(0u8), Some(item) => { out.push(1u8); put_tuple_usize_usize(out, item); } }
+}
+pub(super) fn take_option_tuple_usize_usize(input: &mut Reader<'_>) -> Option<Option<(usize, usize)>> {
+    match input.byte()? { 0 => Some(None), 1 => Some(Some(take_tuple_usize_usize(input)?)), _ => None }
+}
+
+pub(super) fn put_use(out: &mut Vec<u8>, value: &Use) {
+    put_string(out, &value.module);
+    put_option_usize(out, &value.block);
+    put_string(out, &value.path);
+    put_option_library_crate(out, &value.library_crate);
+    put_string(out, &value.alias);
+    put_bool(out, &value.explicit_alias);
+    put_bool(out, &value.type_only);
+    put_bool(out, &value.glob);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+    put_option_span(out, &value.statement);
+    put_option_tuple_usize_usize(out, &value.generated_at);
+}
+pub(super) fn take_use(input: &mut Reader<'_>) -> Option<Use> {
+    Some(Use {
+        module: take_string(input)?,
+        block: take_optional_body_id(input, BodyArena::Block)?,
+        path: take_string(input)?,
+        library_crate: take_option_library_crate(input)?,
+        alias: take_string(input)?,
+        explicit_alias: take_bool(input)?,
+        type_only: take_bool(input)?,
+        glob: take_bool(input)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+        statement: take_option_span(input)?,
+        generated_at: take_option_tuple_usize_usize(input)?,
+    })
+}
+
+pub(super) fn put_vec_item(out: &mut Vec<u8>, value: &[Item]) {
+    put_usize(out, &value.len());
+    for item in value { put_item(out, item); }
+}
+pub(super) fn take_vec_item(input: &mut Reader<'_>) -> Option<Vec<Item>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_item(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_module(out: &mut Vec<u8>, value: &Module) {
+    put_usize(out, &value.scope);
+    put_string(out, &value.name);
+    put_string(out, &value.parent);
+    put_vec_item(out, &value.items);
+    put_bool(out, &value.external);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+    put_option_tuple_usize_usize(out, &value.generated_at);
+}
+pub(super) fn take_module(input: &mut Reader<'_>) -> Option<Module> {
+    Some(Module {
+        scope: take_usize(input)?,
+        name: take_string(input)?,
+        parent: take_string(input)?,
+        items: take_vec_item(input)?,
+        external: take_bool(input)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+        generated_at: take_option_tuple_usize_usize(input)?,
+    })
+}
+
+pub(super) fn put_alias(out: &mut Vec<u8>, value: &Alias) {
+    put_string(out, &value.name);
+    put_string(out, &value.module);
+    put_vec_generic_param(out, &value.generics);
+    put_vec_where_predicate(out, &value.predicates);
+    put_usize(out, &value.ty);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+}
+pub(super) fn take_alias(input: &mut Reader<'_>) -> Option<Alias> {
+    Some(Alias {
+        name: take_string(input)?,
+        module: take_string(input)?,
+        generics: take_vec_generic_param(input)?,
+        predicates: take_vec_where_predicate(input)?,
+        ty: take_usize(input)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_constant(out: &mut Vec<u8>, value: &Constant) {
+    put_string(out, &value.name);
+    put_string(out, &value.module);
+    put_bool(out, &value.image_storage);
+    put_option_usize(out, &value.owner);
+    put_usize(out, &value.ty);
+    put_usize(out, &value.value);
+    put_visibility(out, &value.public);
+    put_span(out, &value.span);
+}
+pub(super) fn take_constant(input: &mut Reader<'_>) -> Option<Constant> {
+    Some(Constant {
+        name: take_string(input)?,
+        module: take_string(input)?,
+        image_storage: take_bool(input)?,
+        owner: take_option_usize(input)?,
+        ty: take_usize(input)?,
+        value: take_body_id(input, BodyArena::Expression)?,
+        public: take_visibility(input)?,
+        span: take_span(input)?,
+    })
+}
+
+pub(super) fn put_module_scope(out: &mut Vec<u8>, value: &ModuleScope) {
+    put_string(out, &value.path);
+    put_option_usize(out, &value.parent);
+    put_usize(out, &value.crate_root);
+}
+pub(super) fn take_module_scope(input: &mut Reader<'_>) -> Option<ModuleScope> {
+    Some(ModuleScope {
+        path: take_string(input)?,
+        parent: take_option_usize(input)?,
+        crate_root: take_usize(input)?,
+    })
+}
+
+pub(super) fn put_macro_token(out: &mut Vec<u8>, value: &MacroToken) {
+    put_u8(out, &value.kind);
+    put_string(out, &value.text);
+    put_string(out, &value.literal_spelling);
+    put_span(out, &value.span);
+    put_span(out, &value.origin);
+    put_usize(out, &value.context);
+    put_option_usize(out, &value.capture);
+}
+pub(super) fn take_macro_token(input: &mut Reader<'_>) -> Option<MacroToken> {
+    Some(MacroToken {
+        kind: take_u8(input)?,
+        text: take_string(input)?,
+        literal_spelling: take_string(input)?,
+        span: take_span(input)?,
+        origin: take_span(input)?,
+        context: take_usize(input)?,
+        capture: take_option_usize(input)?,
+    })
+}
+
+pub(super) fn put_vec_macro_token(out: &mut Vec<u8>, value: &[MacroToken]) {
+    put_usize(out, &value.len());
+    for item in value { put_macro_token(out, item); }
+}
+pub(super) fn take_vec_macro_token(input: &mut Reader<'_>) -> Option<Vec<MacroToken>> {
+    let count = input.count()?;
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(take_macro_token(input)?); }
+    Some(result)
+}
+
+pub(super) fn put_macro_definition(out: &mut Vec<u8>, value: &MacroDefinition) {
+    put_string(out, &value.name);
+    put_usize(out, &value.scope);
+    put_span(out, &value.span);
+    put_span(out, &value.name_span);
+    put_vec_macro_token(out, &value.body);
+    put_bool(out, &value.exported);
+    put_bool(out, &value.local_inner);
+    put_option_tuple_usize_usize(out, &value.generated_at);
+}
+pub(super) fn take_macro_definition(input: &mut Reader<'_>) -> Option<MacroDefinition> {
+    Some(MacroDefinition {
+        name: take_string(input)?,
+        scope: take_usize(input)?,
+        span: take_span(input)?,
+        name_span: take_span(input)?,
+        body: take_vec_macro_token(input)?,
+        exported: take_bool(input)?,
+        local_inner: take_bool(input)?,
+        generated_at: take_option_tuple_usize_usize(input)?,
+    })
+}
+
+pub(super) fn put_macro_position(out: &mut Vec<u8>, value: &MacroPosition) {
+    match value {
+        MacroPosition::Item => { out.push(0u8); }
+        MacroPosition::ImplMember => { out.push(1u8); }
+        MacroPosition::Expression => { out.push(2u8); }
+        MacroPosition::Pattern => { out.push(3u8); }
+        MacroPosition::Statement { semicolon, braces } => { out.push(4u8); put_bool(out, semicolon); put_bool(out, braces); }
+    }
+}
+pub(super) fn take_macro_position(input: &mut Reader<'_>) -> Option<MacroPosition> {
+    Some(match input.byte()? {
+        0 => MacroPosition::Item,
+        1 => MacroPosition::ImplMember,
+        2 => MacroPosition::Expression,
+        3 => MacroPosition::Pattern,
+        4 => MacroPosition::Statement { semicolon: take_bool(input)?, braces: take_bool(input)? },
+        _ => return None,
+    })
+}
+
+pub(super) fn put_macro_invocation(out: &mut Vec<u8>, value: &MacroInvocation) {
+    put_string(out, &value.name);
+    put_usize(out, &value.scope);
+    put_usize(out, &value.destination);
+    put_option_usize(out, &value.block);
+    put_span(out, &value.span);
+    put_span(out, &value.name_span);
+    put_vec_macro_token(out, &value.tokens);
+    put_option_usize(out, &value.self_context);
+    put_option_usize(out, &value.parent);
+    put_option_usize(out, &value.output_offset);
+    put_macro_position(out, &value.position);
+}
+pub(super) fn take_macro_invocation(input: &mut Reader<'_>) -> Option<MacroInvocation> {
+    Some(MacroInvocation {
+        name: take_string(input)?,
+        scope: take_usize(input)?,
+        destination: take_usize(input)?,
+        block: take_optional_body_id(input, BodyArena::Block)?,
+        span: take_span(input)?,
+        name_span: take_span(input)?,
+        tokens: take_vec_macro_token(input)?,
+        self_context: take_option_usize(input)?,
+        parent: take_option_usize(input)?,
+        output_offset: take_option_usize(input)?,
+        position: take_macro_position(input)?,
+    })
+}
+
+pub(super) fn put_pattern_export(out: &mut Vec<u8>, value: &PatternExport) {
+    put_usize(out, &value.source);
+    put_vec_usize(out, &value.sources);
+    put_usize(out, &value.outer);
+    put_usize(out, &value.result);
+    put_option_usize(out, &value.expansion);
+}
+pub(super) fn take_pattern_export(input: &mut Reader<'_>) -> Option<PatternExport> {
+    Some(PatternExport {
+        source: take_body_id(input, BodyArena::Pattern)?,
+        sources: take_body_ids(input, BodyArena::Pattern)?,
+        outer: take_body_id(input, BodyArena::Pattern)?,
+        result: take_body_id(input, BodyArena::Expression)?,
+        expansion: take_option_usize(input)?,
+    })
+}
+
+pub(super) fn put_blocked_region(out: &mut Vec<u8>, value: &BlockedRegion) {
+    put_string(out, &value.path);
+    put_span(out, &value.span);
+    put_string(out, &value.kind);
+    put_string(out, &value.reason);
+}
+pub(super) fn take_blocked_region(input: &mut Reader<'_>) -> Option<BlockedRegion> {
+    Some(BlockedRegion {
+        path: take_string(input)?,
+        span: take_span(input)?,
+        kind: take_string(input)?,
+        reason: take_string(input)?,
+    })
+}
+
+pub(super) fn put_impl_trait(out: &mut Vec<u8>, value: &ImplTrait) {
+    put_vec_usize(out, &value.bounds);
+    put_bool(out, &value.argument);
+    put_option_usize(out, &value.result);
+}
+pub(super) fn take_impl_trait(input: &mut Reader<'_>) -> Option<ImplTrait> {
+    Some(ImplTrait {
+        bounds: take_vec_usize(input)?,
+        argument: take_bool(input)?,
+        result: take_option_usize(input)?,
+    })
+}
+
+pub(super) fn put_tuple_usize_span(out: &mut Vec<u8>, value: &(usize, Span)) {
+    put_usize(out, &value.0);
+    put_span(out, &value.1);
+}
+pub(super) fn take_tuple_usize_span(input: &mut Reader<'_>) -> Option<(usize, Span)> {
+    Some((take_usize(input)?, take_span(input)?))
+}
+
+pub(super) fn put_vec_tuple_usize_usize(out: &mut Vec<u8>, value: &[(usize, usize)]) {
+    put_usize(out, &value.len());
+    for item in value { put_tuple_usize_usize(out, item); }
+}
+
+pub(super) fn put_tuple_string_bool(out: &mut Vec<u8>, value: &(String, bool)) {
+    put_string(out, &value.0);
+    put_bool(out, &value.1);
+}
+pub(super) fn take_tuple_string_bool(input: &mut Reader<'_>) -> Option<(String, bool)> {
+    Some((take_string(input)?, take_bool(input)?))
+}
+
+pub(super) fn put_tuple_usize_bool_bool(out: &mut Vec<u8>, value: &(usize, bool, bool)) {
+    put_usize(out, &value.0);
+    put_bool(out, &value.1);
+    put_bool(out, &value.2);
+}
+pub(super) fn take_tuple_usize_bool_bool(input: &mut Reader<'_>) -> Option<(usize, bool, bool)> {
+    Some((take_usize(input)?, take_bool(input)?, take_bool(input)?))
+}
+
+pub(super) fn put_tuple_usize_string(out: &mut Vec<u8>, value: &(usize, String)) {
+    put_usize(out, &value.0);
+    put_string(out, &value.1);
+}
+pub(super) fn take_tuple_usize_string(input: &mut Reader<'_>) -> Option<(usize, String)> {
+    Some((take_usize(input)?, take_string(input)?))
+}

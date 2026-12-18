@@ -1,0 +1,183 @@
+//! Live projection of two checked edits' inputs. No checker proof or stored authority.
+use super::{Memo, Options, normal, relative_input};
+use crate::{semantic::{Catalog, Item}, sha256, structure_edit, syntax};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn word(out: &mut Vec<u8>, value: usize) {
+    for n in 0usize..8usize { out.push((value >> (8usize * n)) as u8); }
+}
+fn field(out: &mut Vec<u8>, text: &str) {
+    word(out, text.len());
+    out.extend_from_slice(text.as_bytes());
+}
+fn free(catalog: &Catalog, item: &Item) -> bool {
+    item.kind == "function" && item.body.is_some() && (item.parent == "crate" ||
+        catalog.by_identity.get(&item.parent).is_some_and(|index| catalog.items[*index].kind == "module"))
+}
+fn authored(catalog: &Catalog, item: &Item) -> u8 {
+    if !item.generated_from.is_empty() || !item.generated_expansion.is_empty() { return 0u8; }
+    if free(catalog, item) { return 1u8; }
+    if item.kind == "module" { return 2u8; }
+    if item.kind == "parameter" && catalog.by_identity.get(&item.parent)
+        .is_some_and(|index| free(catalog, &catalog.items[*index])) { return 3u8; }
+    0u8
+}
+
+// Only plain integer functions with simple parameters, arithmetic and named
+// paths. Require an exact positive edge for *each* identifier in the body.
+// Even a "complete" empty catalog is insufficient for an identifier use.
+fn covered(item: &Item, sites: &BTreeSet<(usize, usize)>) -> bool {
+    let Ok(tokens) = syntax::semantic_tokens(&item.text) else { return false; };
+    let mut at = 0usize;
+    if at < tokens.len() && tokens[at].text == "pub" { at += 1usize; }
+    if tokens.len() < at + 4usize || tokens[at].text != "fn" || tokens[at + 1usize].text != item.name
+        || tokens[at + 2usize].text != "(" { return false; }
+    at += 3usize;
+    while at < tokens.len() && tokens[at].text != ")" {
+        if at + 3usize >= tokens.len() || tokens[at].kind != 0u8 || tokens[at + 1usize].text != ":"
+            || tokens[at + 2usize].text != "i64" { return false; }
+        at += 3usize;
+        if tokens[at].text == "," { at += 1usize; }
+        else if tokens[at].text != ")" { return false; }
+    }
+    if at + 4usize >= tokens.len() || tokens[at + 1usize].text != "->" ||
+        tokens[at + 2usize].text != "i64" || tokens[at + 3usize].text != "{" ||
+        tokens[tokens.len() - 1usize].text != "}" { return false; }
+    let mut seen = 0usize;
+    for index in at + 4usize..tokens.len() - 1usize {
+        let token = &tokens[index];
+        if token.kind == 0u8 {
+            if !sites.contains(&(token.span.start, token.span.end)) { return false; }
+            seen += 1usize;
+        } else if token.kind != 1u8 && !(token.kind == 6u8 &&
+            matches!(token.text.as_str(), "(" | ")" | "::" | "," | "+" | "-" | "*" | "/" | "%")) {
+            return false;
+        }
+    }
+    seen == sites.len()
+}
+
+fn snapshot(out: &mut Vec<u8>, root: &str, memo: &Memo, catalog: &Catalog, meaning: &str) -> Result<(), String> {
+    let mut files: BTreeMap<String, usize> = BTreeMap::new();
+    let mut embedded: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, (path, _)) in memo.source_inputs.iter().enumerate() {
+        // The loader can revisit a positive read. Coalesce only the same
+        // captured input, never distinct spellings or different bytes.
+        let prior = if memo.embedded_sources.contains(&normal(path)) { embedded.insert(path.clone(), index) }
+            else { files.insert(relative_input(root, path)?, index) };
+        if let Some(old) = prior {
+            if memo.source_inputs[old].0 != *path || memo.source_inputs[old].1 != memo.source_inputs[index].1 {
+                return Err("E_EDIT_EVIDENCE ambiguous relative input".to_string());
+            }
+        }
+    }
+    let mut inputs = Vec::new();
+    word(&mut inputs, files.len());
+    for (path, index) in &files {
+        field(&mut inputs, path);
+        inputs.extend_from_slice(&sha256::digest(&memo.source_inputs[*index].1));
+    }
+    let mut library = Vec::new();
+    for (path, index) in &embedded {
+        field(&mut library, path);
+        library.extend_from_slice(&sha256::digest(&memo.source_inputs[*index].1));
+    }
+    inputs.extend_from_slice(&sha256::digest(&library));
+    out.extend_from_slice(&sha256::digest(&inputs));
+    out.extend_from_slice(&inputs);
+    out.extend_from_slice(meaning.as_bytes());
+
+    let mut rows: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, item) in catalog.items.iter().enumerate() {
+        if !memo.embedded_sources.contains(&normal(&item.file)) && authored(catalog, item) != 0u8 {
+            rows.insert(item.identity.clone(), index);
+        }
+    }
+    let mut incomplete: BTreeSet<String> = BTreeSet::new();
+    for site in &catalog.unresolved { incomplete.insert(site.owner.clone()); }
+    for site in &catalog.generated_references { incomplete.insert(site.owner.clone()); }
+    let mut edges: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, site) in catalog.references.iter().enumerate() {
+        if !rows.contains_key(&site.owner) { continue; }
+        if edges.contains_key(&site.owner) { edges.get_mut(&site.owner).unwrap().push(index); }
+        else { edges.insert(site.owner.clone(), vec![index]); }
+    }
+    word(out, rows.len());
+    for (key, index) in &rows {
+        let item = &catalog.items[*index];
+        let kind = authored(catalog, item);
+        field(out, key);
+        out.push(kind);
+        field(out, &item.parent);
+        field(out, &relative_input(root, &item.file)?);
+        word(out, item.start); word(out, item.end);
+        out.extend_from_slice(&sha256::digest(item.text.as_bytes()));
+        out.extend_from_slice(&sha256::digest(item.canonical_type.as_bytes()));
+        out.extend_from_slice(&sha256::digest(item.signature.as_bytes()));
+        let mut complete = catalog.references_recorded && item.references_complete && item.type_resolved
+            && !incomplete.contains(key);
+        let mut sites: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut bytes = Vec::new();
+        if let Some(list) = edges.get(key) {
+            for position in list {
+                let site = &catalog.references[*position];
+                let Some(target) = rows.get(&site.target) else { complete = false; continue; };
+                let declaration = &catalog.items[*target];
+                let tag = match site.kind.as_str() {
+                    "value" if free(catalog, declaration) => 1u8,
+                    "qualification" if declaration.kind == "module" => 2u8,
+                    "local-value" if declaration.kind == "parameter" && declaration.parent == *key => 3u8,
+                    _ => { complete = false; continue; }
+                };
+                if site.file != item.file || site.start < item.start || site.end > item.end || site.start >= site.end {
+                    complete = false; continue;
+                }
+                let span = (site.start - item.start, site.end - item.start);
+                if !sites.insert(span) { complete = false; continue; }
+                word(&mut bytes, span.0); word(&mut bytes, span.1); bytes.push(tag);
+                field(&mut bytes, &site.target);
+            }
+        }
+        if kind == 1u8 && !covered(item, &sites) { complete = false; }
+        out.push(complete as u8);
+        word(out, sites.len());
+        out.extend_from_slice(&bytes);
+    }
+    Ok(())
+}
+
+pub(super) fn encode(options: &Options, root: &str, raw: &[u8], request: &structure_edit::Request,
+    draft: &structure_edit::Draft, before: &Memo, old: &Catalog, original: &str,
+    after: &Memo, new: &Catalog, candidate: &str) -> Result<Vec<u8>, String> {
+    if options.library_directory.is_some() || !options.macro_providers.is_empty() || !draft.projections.is_empty() {
+        return Err("E_EDIT_EVIDENCE requires fixed paths and embedded library or --no-library".to_string());
+    }
+    let mut out = b"VVAJOIN1"[..].to_vec();
+    out.extend_from_slice(&sha256::digest(raw));
+    field(&mut out, &options.path);
+    out.push(options.configuration.debug_assertions as u8);
+    out.push(options.configuration.doctest as u8);
+    out.push(options.configuration.doc as u8);
+    out.push(options.no_library as u8);
+    snapshot(&mut out, root, before, old, original)?;
+    snapshot(&mut out, root, after, new, candidate)?;
+    word(&mut out, request.operations.len());
+    for op in &request.operations {
+        let selected = structure_edit::selected_operation(old, op)?;
+        field(&mut out, &selected.kind);
+        field(&mut out, &selected.identity);
+        out.extend_from_slice(&sha256::digest(selected.data.as_bytes()));
+    }
+    // Ordered complete edit plan, including writes whose final bytes are
+    // identical. The consumer checks the untouched gaps against both trees.
+    word(&mut out, draft.patches.len());
+    for patch in &draft.patches {
+        field(&mut out, &relative_input(root, &patch.file)?);
+        word(&mut out, patch.start); word(&mut out, patch.end);
+        word(&mut out, patch.replacement.len());
+        out.extend_from_slice(&sha256::digest(patch.replacement.as_bytes()));
+    }
+    let checksum = sha256::digest(&out);
+    out.extend_from_slice(&checksum);
+    Ok(out)
+}

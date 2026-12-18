@@ -1,0 +1,307 @@
+//! Llama-2 decoder for llama2.c version-0 checkpoints.
+//!
+//! The header is seven little-endian i32 values: dim, hidden_dim, n_layers,
+//! n_heads, n_kv_heads, vocab_size and seq_len. A negative vocab_size means
+//! the classifier has its own weights; otherwise it shares the embedding table.
+//! f32 tensors follow in this order: embedding (vocab, dim); per-layer
+//! attention norms (layers, dim); wq, wk, wv (layers, out, dim); wo; per-layer
+//! FFN norms; w1 (layers, hidden, dim); w2 (layers, dim, hidden); w3; the final
+//! norm (dim); two legacy RoPE tables (seq_len * head_size / 2 each); and, when
+//! unshared, the classifier (vocab, dim).
+
+use crate::math;
+
+pub struct Config {
+    pub dim: usize,
+    pub hidden_dim: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub vocab_size: usize,
+    pub seq_len: usize,
+    pub head_size: usize,
+    pub kv_dim: usize,
+    pub rope_theta: f32,
+    pub rope_scale: f32,
+    pub norm_epsilon: f32,
+}
+
+/// Every tensor lives in one buffer; the fields are element offsets into it.
+pub struct Weights {
+    pub data: Vec<f32>,
+    pub embedding: usize,
+    pub attention_norm: usize,
+    pub wq: usize,
+    pub wk: usize,
+    pub wv: usize,
+    pub wo: usize,
+    pub ffn_norm: usize,
+    pub w1: usize,
+    pub w2: usize,
+    pub w3: usize,
+    pub final_norm: usize,
+    pub classifier: usize,
+}
+
+pub struct State {
+    pub x: Vec<f32>,
+    pub xb: Vec<f32>,
+    pub xb2: Vec<f32>,
+    pub hb: Vec<f32>,
+    pub hb2: Vec<f32>,
+    pub q: Vec<f32>,
+    pub att: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub key_cache: Vec<f32>,
+    pub value_cache: Vec<f32>,
+    pub rope_cos: Vec<f32>,
+    pub rope_sin: Vec<f32>,
+    pub frequencies: Vec<f32>,
+}
+
+pub struct Model {
+    pub config: Config,
+    pub weights: Weights,
+    pub state: State,
+}
+
+#[authority()]
+fn header_field(bytes: &[u8], index: usize) -> i32 {
+    let at = index * 4;
+    let word = (bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24);
+    word as i32
+}
+
+#[authority()]
+fn positive(value: i32, name: &str) -> Result<usize, String> {
+    if value <= 0 {
+        return Err(format!("checkpoint: {} must be positive, found {}", name, value));
+    }
+    Ok(value as usize)
+}
+
+#[authority()]
+fn zeros(count: usize) -> Vec<f32> {
+    vec![0.0f32; count]
+}
+
+#[authority()]
+pub fn make_state(config: &Config) -> State {
+    let mut frequencies: Vec<f32> = Vec::new();
+    let mut pair = 0usize;
+    while pair < config.head_size {
+        let exponent = (pair as f32) / (config.head_size as f32);
+        frequencies.push(1.0f32 / math::pow(config.rope_theta, exponent));
+        pair += 2;
+    }
+    State {
+        x: zeros(config.dim),
+        xb: zeros(config.dim),
+        xb2: zeros(config.dim),
+        hb: zeros(config.hidden_dim),
+        hb2: zeros(config.hidden_dim),
+        q: zeros(config.dim),
+        att: zeros(config.n_heads * config.seq_len),
+        logits: zeros(config.vocab_size),
+        key_cache: zeros(config.n_layers * config.seq_len * config.kv_dim),
+        value_cache: zeros(config.n_layers * config.seq_len * config.kv_dim),
+        rope_cos: zeros(config.head_size / 2),
+        rope_sin: zeros(config.head_size / 2),
+        frequencies,
+    }
+}
+
+/// Parses the header and copies the tensors out of the checkpoint bytes.
+#[authority()]
+pub fn load(bytes: &[u8]) -> Result<Model, String> {
+    if bytes.len() < 28 {
+        return Err("checkpoint: shorter than its 28-byte header".to_string());
+    }
+    let dim = positive(header_field(bytes, 0), "dim")?;
+    let hidden_dim = positive(header_field(bytes, 1), "hidden_dim")?;
+    let n_layers = positive(header_field(bytes, 2), "n_layers")?;
+    let n_heads = positive(header_field(bytes, 3), "n_heads")?;
+    let n_kv_heads = positive(header_field(bytes, 4), "n_kv_heads")?;
+    let signed_vocab = header_field(bytes, 5);
+    let shared = signed_vocab > 0;
+    let vocab_size = positive(if shared { signed_vocab } else { 0 - signed_vocab }, "vocab_size")?;
+    let seq_len = positive(header_field(bytes, 6), "seq_len")?;
+    if dim % n_heads != 0 || n_heads % n_kv_heads != 0 {
+        return Err("checkpoint: heads do not divide the model dimension".to_string());
+    }
+    let head_size = dim / n_heads;
+    if head_size % 2 != 0 {
+        return Err("checkpoint: head size must be even for rotary embeddings".to_string());
+    }
+    let kv_dim = dim * n_kv_heads / n_heads;
+    let config = Config { dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len, head_size, kv_dim, rope_theta: 10000.0f32, rope_scale: 1.0f32, norm_epsilon: 0.00001f32 };
+
+    let embedding = 0usize;
+    let attention_norm = embedding + vocab_size * dim;
+    let wq = attention_norm + n_layers * dim;
+    let wk = wq + n_layers * dim * dim;
+    let wv = wk + n_layers * kv_dim * dim;
+    let wo = wv + n_layers * kv_dim * dim;
+    let ffn_norm = wo + n_layers * dim * dim;
+    let w1 = ffn_norm + n_layers * dim;
+    let w2 = w1 + n_layers * hidden_dim * dim;
+    let w3 = w2 + n_layers * dim * hidden_dim;
+    let final_norm = w3 + n_layers * hidden_dim * dim;
+    let legacy_rope = final_norm + dim;
+    let unshared_classifier = legacy_rope + seq_len * head_size;
+    let classifier = if shared { embedding } else { unshared_classifier };
+    let count = if shared { unshared_classifier } else { unshared_classifier + vocab_size * dim };
+    let available = (bytes.len() - 28) / 4;
+    if available < count {
+        return Err(format!("checkpoint: needs {} floats after the header, found {}", count, available));
+    }
+
+    let mut data: Vec<f32> = Vec::new();
+    let mut at = 28usize;
+    let mut index = 0usize;
+    while index < count {
+        data.push(f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]));
+        at += 4;
+        index += 1;
+    }
+    let weights = Weights { data, embedding, attention_norm, wq, wk, wv, wo, ffn_norm, w1, w2, w3, final_norm, classifier };
+
+    let state = make_state(&config);
+    Ok(Model { config, weights, state })
+}
+
+/// Rotates each (even, odd) pair of `vector` by its position-dependent angle.
+#[authority()]
+fn rotate(vector: &mut [f32], cos: &[f32], sin: &[f32], head_size: usize) {
+    let mut i = 0usize;
+    while i < vector.len() {
+        let pair = (i % head_size) / 2;
+        let v0 = vector[i];
+        let v1 = vector[i + 1];
+        vector[i] = v0 * cos[pair] - v1 * sin[pair];
+        vector[i + 1] = v0 * sin[pair] + v1 * cos[pair];
+        i += 2;
+    }
+}
+
+/// Runs one token at `position` through the network and leaves the logits in
+/// `model.state.logits`.
+#[authority()]
+pub fn forward(model: &mut Model, token: usize, position: usize) {
+    let config = &model.config;
+    let weights = &model.weights;
+    let state = &mut model.state;
+    let w = weights.data.as_slice();
+    let dim = config.dim;
+    let hidden_dim = config.hidden_dim;
+    let head_size = config.head_size;
+    let kv_dim = config.kv_dim;
+    let seq_len = config.seq_len;
+    let group = config.n_heads / config.n_kv_heads;
+
+    let row = weights.embedding + token * dim;
+    let mut i = 0usize;
+    while i < dim {
+        state.x[i] = w[row + i];
+        i += 1;
+    }
+
+    let mut pair = 0usize;
+    while pair < head_size / 2 {
+        let (sin, cos) = math::sin_cos(((position as f32) / config.rope_scale) * state.frequencies[pair]);
+        state.rope_cos[pair] = cos;
+        state.rope_sin[pair] = sin;
+        pair += 1;
+    }
+    let scale = (head_size as f32).sqrt();
+
+    let mut layer = 0usize;
+    while layer < config.n_layers {
+        let norm = weights.attention_norm + layer * dim;
+        math::rmsnorm_epsilon(state.xb.as_mut_slice(), state.x.as_slice(), &w[norm..norm + dim], config.norm_epsilon);
+
+        let cache = layer * seq_len * kv_dim + position * kv_dim;
+        let wq = weights.wq + layer * dim * dim;
+        let wk = weights.wk + layer * kv_dim * dim;
+        let wv = weights.wv + layer * kv_dim * dim;
+        math::matmul(state.q.as_mut_slice(), state.xb.as_slice(), &w[wq..wq + dim * dim]);
+        math::matmul(&mut state.key_cache[cache..cache + kv_dim], state.xb.as_slice(), &w[wk..wk + kv_dim * dim]);
+        math::matmul(&mut state.value_cache[cache..cache + kv_dim], state.xb.as_slice(), &w[wv..wv + kv_dim * dim]);
+        rotate(state.q.as_mut_slice(), state.rope_cos.as_slice(), state.rope_sin.as_slice(), head_size);
+        rotate(&mut state.key_cache[cache..cache + kv_dim], state.rope_cos.as_slice(), state.rope_sin.as_slice(), head_size);
+
+        let layer_cache = layer * seq_len * kv_dim;
+        let mut head = 0usize;
+        while head < config.n_heads {
+            let q = head * head_size;
+            let kv_head = (head / group) * head_size;
+            let scores = head * seq_len;
+            let mut t = 0usize;
+            while t <= position {
+                let k = layer_cache + t * kv_dim + kv_head;
+                let mut score = 0.0f32;
+                let mut i = 0usize;
+                while i < head_size {
+                    score = score + state.q[q + i] * state.key_cache[k + i];
+                    i += 1;
+                }
+                state.att[scores + t] = score / scale;
+                t += 1;
+            }
+            math::softmax(&mut state.att[scores..scores + position + 1]);
+            let mut i = 0usize;
+            while i < head_size {
+                state.xb[q + i] = 0.0f32;
+                i += 1;
+            }
+            t = 0;
+            while t <= position {
+                let v = layer_cache + t * kv_dim + kv_head;
+                let a = state.att[scores + t];
+                i = 0;
+                while i < head_size {
+                    state.xb[q + i] = state.xb[q + i] + a * state.value_cache[v + i];
+                    i += 1;
+                }
+                t += 1;
+            }
+            head += 1;
+        }
+
+        let wo = weights.wo + layer * dim * dim;
+        math::matmul(state.xb2.as_mut_slice(), state.xb.as_slice(), &w[wo..wo + dim * dim]);
+        let mut i = 0usize;
+        while i < dim {
+            state.x[i] = state.x[i] + state.xb2[i];
+            i += 1;
+        }
+
+        let norm = weights.ffn_norm + layer * dim;
+        math::rmsnorm_epsilon(state.xb.as_mut_slice(), state.x.as_slice(), &w[norm..norm + dim], config.norm_epsilon);
+        let w1 = weights.w1 + layer * hidden_dim * dim;
+        let w2 = weights.w2 + layer * dim * hidden_dim;
+        let w3 = weights.w3 + layer * hidden_dim * dim;
+        math::matmul(state.hb.as_mut_slice(), state.xb.as_slice(), &w[w1..w1 + hidden_dim * dim]);
+        math::matmul(state.hb2.as_mut_slice(), state.xb.as_slice(), &w[w3..w3 + hidden_dim * dim]);
+        i = 0;
+        while i < hidden_dim {
+            // SwiGLU: silu(w1 x) * (w3 x), with silu(v) = v * sigmoid(v).
+            let value = state.hb[i];
+            let gated = value * (1.0f32 / (1.0f32 + math::exp(-value)));
+            state.hb[i] = gated * state.hb2[i];
+            i += 1;
+        }
+        math::matmul(state.xb.as_mut_slice(), state.hb.as_slice(), &w[w2..w2 + dim * hidden_dim]);
+        i = 0;
+        while i < dim {
+            state.x[i] = state.x[i] + state.xb[i];
+            i += 1;
+        }
+        layer += 1;
+    }
+
+    let residual = state.x.clone();
+    math::rmsnorm_epsilon(state.x.as_mut_slice(), residual.as_slice(), &w[weights.final_norm..weights.final_norm + dim], config.norm_epsilon);
+    let classifier = weights.classifier;
+    math::matmul(state.logits.as_mut_slice(), state.x.as_slice(), &w[classifier..classifier + config.vocab_size * dim]);
+}

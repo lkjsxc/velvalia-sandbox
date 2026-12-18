@@ -1,0 +1,605 @@
+//! Authority is declared by entry parameters; this query never manufactures it.
+//! Effects are a conservative traversal of checked-IR control flow, direct calls,
+//! custom destructors and owning structural cleanup. No source/library scan.
+use crate::check::CheckedProgram;
+use crate::ir::{Function, IntrinsicOp, Op, Place, Program, Projection, TypeKind};
+
+#[derive(Clone)]
+pub struct Requirement {
+    pub parameter: usize,
+    pub ty: usize,
+    pub name: String,
+    pub capability: String,
+    pub needs_value: bool,
+}
+#[derive(Clone)]
+pub struct Manifest {
+    pub full_world: bool,
+    pub requirements: Vec<Requirement>,
+}
+#[derive(Clone)]
+pub struct Operation {
+    pub name: String,
+    pub line: usize,
+    pub column: usize,
+    pub cleanup: bool,
+}
+#[derive(Clone)]
+pub struct ReachableFunction {
+    pub function: usize,
+    pub through_drop: bool,
+    pub operations: Vec<Operation>,
+}
+pub struct Report {
+    pub entry: usize,
+    pub manifest: Manifest,
+    pub functions: Vec<ReachableFunction>,
+}
+
+fn capability(kind: &TypeKind) -> Option<(&'static str, bool)> {
+    match kind {
+        TypeKind::Arguments => Some(("Arguments", false)),
+        TypeKind::File => Some(("File Unix stream", true)),
+        TypeKind::Environment => Some(("Environment", true)),
+        TypeKind::ExitStatus => Some(("ExitStatus", false)),
+        TypeKind::Stdout => Some(("Stdout", false)),
+        TypeKind::Stdin => Some(("Stdin", false)),
+        TypeKind::Stderr => Some(("Stderr", false)),
+        TypeKind::Clock => Some(("Clock", false)),
+        TypeKind::Process => Some(("Process", false)),
+        TypeKind::Directory => Some(("Directory", true)),
+        TypeKind::ReadDirectory => Some(("ReadDirectory", true)),
+        TypeKind::Image => Some(("Image", true)),
+        TypeKind::Channel => Some(("Channel", false)),
+        TypeKind::Worker => Some(("Worker", false)),
+        TypeKind::ReadRegion => Some(("ReadRegion", false)),
+        TypeKind::ForeignCommand => Some(("ForeignCommand", true)),
+        TypeKind::ForeignSession => Some(("ForeignSession", true)),
+        TypeKind::NullDevice => Some(("NullDevice", false)),
+        TypeKind::Listener => Some(("Listener", true)),
+        TypeKind::Connector => Some(("Connector", true)),
+        TypeKind::TcpPort => Some(("TcpPort", true)),
+        TypeKind::TemporaryFiles => Some(("TemporaryFiles", false)),
+        TypeKind::Readiness => Some(("Readiness", false)),
+        TypeKind::Entropy => Some(("Entropy", false)),
+        TypeKind::Stop => Some(("Stop", false)),
+        _ => None,
+    }
+}
+pub fn manifest(checked: &CheckedProgram, entry: usize) -> Result<Manifest, String> {
+    manifest_program(checked.program(), entry)
+}
+// Positional grant inspection; callers supply admitted IR, never mint authority here.
+pub(crate) fn manifest_program(program: &Program, entry: usize) -> Result<Manifest, String> {
+    let function = program
+        .functions
+        .get(entry)
+        .ok_or("E_ENTRY unknown entry function")?;
+    if function.params == 1 && matches!(program.types[function.locals[0].ty].kind, TypeKind::World)
+    {
+        return Ok(Manifest {
+            full_world: true,
+            requirements: Vec::new(),
+        });
+    }
+    let mut requirements: Vec<Requirement> = Vec::new();
+    for parameter in 0..function.params {
+        let local = &function.locals[parameter];
+        let ty = &program.types[local.ty];
+        if matches!(ty.kind, TypeKind::World) {
+            return Err("E_ENTRY World must be the entry's only parameter".to_string());
+        }
+        if matches!(ty.kind, TypeKind::ReadFile) {
+            return Err(format!("E_ENTRY File parameter {} cannot be granted; accept Directory and open the file inside the entry", local.name));
+        }
+        let (label, needs_value) = match capability(&ty.kind) {
+            Some(value) => value,
+            None => {
+                return Err(format!(
+                "E_ENTRY parameter {} has ungrantable type {}; use an owned capability parameter",
+                local.name, ty.name
+            ))
+            }
+        };
+        let mut valid_name = !local.name.is_empty();
+        for byte in local.name.as_bytes() {
+            if *byte <= 32 || *byte == b'=' || *byte == 127 {
+                valid_name = false;
+            }
+        }
+        if !valid_name {
+            return Err("E_ENTRY grant parameter names must be nonempty and contain no whitespace or equals sign".to_string());
+        }
+        for previous in &requirements {
+            if previous.name == local.name {
+                return Err(format!(
+                    "E_ENTRY duplicate grant parameter name {}",
+                    local.name
+                ));
+            }
+        }
+        requirements.push(Requirement {
+            parameter,
+            ty: local.ty,
+            name: local.name.clone(),
+            capability: label.to_string(),
+            needs_value,
+        });
+    }
+    Ok(Manifest {
+        full_world: false,
+        requirements,
+    })
+}
+fn effect(op: IntrinsicOp) -> bool {
+    // All remaining closed-vocabulary intrinsics consume explicit authority.
+    // Keep additions conservative: an unclassified new operation is displayed.
+    !matches!(
+        op,
+        IntrinsicOp::CharFromU32
+            | IntrinsicOp::F32FromBits
+            | IntrinsicOp::F32ToBits
+            | IntrinsicOp::F64FromBits
+            | IntrinsicOp::F64ToBits
+            | IntrinsicOp::ArrayRepeat
+            | IntrinsicOp::StrLen
+            | IntrinsicOp::StrAsBytes
+            | IntrinsicOp::StrFromUtf8
+            | IntrinsicOp::Assert
+            | IntrinsicOp::VecNew
+            | IntrinsicOp::VecLen
+            | IntrinsicOp::VecPush
+            | IntrinsicOp::VecPop
+            | IntrinsicOp::DisjointMut
+            | IntrinsicOp::Replace
+            | IntrinsicOp::BoxNew
+            | IntrinsicOp::Cast
+            | IntrinsicOp::Clone
+            | IntrinsicOp::CellNew
+            | IntrinsicOp::CellIntoInner
+            | IntrinsicOp::CellGet
+            | IntrinsicOp::CellReplace
+            | IntrinsicOp::RefCellTryBorrow
+            | IntrinsicOp::RefCellTryBorrowMut
+            | IntrinsicOp::ArenaIncarnation
+    )
+}
+fn operation(
+    operations: &mut Vec<Operation>,
+    name: &str,
+    line: usize,
+    column: usize,
+    cleanup: bool,
+) {
+    for previous in operations.iter() {
+        if previous.name == name && previous.cleanup == cleanup {
+            return;
+        }
+    }
+    operations.push(Operation {
+        name: name.to_string(),
+        line,
+        column,
+        cleanup,
+    });
+}
+fn place_type(program: &Program, function: &Function, place: &Place) -> usize {
+    let mut ty = function.locals[place.local].ty;
+    for projection in &place.projections {
+        ty = match (projection, &program.types[ty].kind) {
+            (Projection::Deref, TypeKind::Ref { inner, .. } | TypeKind::Box { inner }) => *inner,
+            (Projection::Deref, TypeKind::Guard { .. }) => crate::ir::guard_target(&program.types, ty).unwrap().1,
+            (Projection::Field(index), TypeKind::Struct { fields, .. }) => fields[*index].ty,
+            (Projection::Field(_), TypeKind::Array { inner, .. }) => *inner,
+            (Projection::VariantField(variant, index), TypeKind::Enum { variants, .. }) => {
+                variants[*variant].fields[*index].ty
+            }
+            (
+                Projection::Index(_),
+                TypeKind::Array { inner, .. }
+                | TypeKind::Vec { inner }
+                | TypeKind::Slice { inner, .. },
+            ) => *inner,
+            _ => unreachable!(),
+        };
+    }
+    ty
+}
+fn enqueue(
+    function: usize,
+    through_drop: bool,
+    seen: &mut [bool],
+    pending: &mut Vec<(usize, bool)>,
+) {
+    if !seen[function] {
+        seen[function] = true;
+        pending.push((function, through_drop));
+    }
+}
+fn cleanup(
+    program: &Program,
+    first: usize,
+    stamp: usize,
+    visited: &mut [usize],
+    seen_functions: &mut [bool],
+    functions: &mut Vec<(usize, bool)>,
+    operations: &mut Vec<Operation>,
+    line: usize,
+    column: usize,
+) {
+    let mut pending = vec![first];
+    while let Some(ty) = pending.pop() {
+        if visited[ty] == stamp {
+            continue;
+        }
+        visited[ty] = stamp;
+        for (owner, function) in &program.destructors {
+            if *owner == ty {
+                enqueue(*function, true, seen_functions, functions);
+            }
+        }
+        match &program.types[ty].kind {
+            TypeKind::Struct { fields, .. } => {
+                for field in fields {
+                    pending.push(field.ty);
+                }
+            }
+            TypeKind::Enum { variants, .. } => {
+                for variant in variants {
+                    for field in &variant.fields {
+                        pending.push(field.ty);
+                    }
+                }
+            }
+            TypeKind::Array { inner, len } => {
+                if *len != 0 {
+                    pending.push(*inner);
+                }
+            }
+            TypeKind::Vec { inner } | TypeKind::Box { inner }
+            | TypeKind::Cell { inner } | TypeKind::RefCell { inner } => pending.push(*inner),
+            TypeKind::Dyn { drop_authority, .. } => {
+                for name in drop_authority { operation(operations, name, line, column, true); }
+            }
+            TypeKind::File | TypeKind::ReadFile => operation(operations, "file_close", line, column, true),
+            TypeKind::Image => operation(operations, "image_close", line, column, true),
+            TypeKind::Channel => operation(operations, "channel_close", line, column, true),
+            TypeKind::Worker => operation(operations, "worker_kill_reap_close", line, column, true),
+            TypeKind::ReadRegion => operation(operations, "read_region_unmap_close", line, column, true),
+            TypeKind::ForeignCommand => operation(operations, "foreign_command_close", line, column, true),
+            TypeKind::ForeignSession => operation(operations, "foreign_session_kill_reap_close", line, column, true),
+            TypeKind::NullDevice => operation(operations, "null_device_close", line, column, true),
+            TypeKind::Directory | TypeKind::ReadDirectory => operation(operations, "directory_close", line, column, true),
+            TypeKind::Listener => operation(operations, "listener_close", line, column, true),
+            TypeKind::Readiness => operation(operations, "readiness_close", line, column, true),
+            TypeKind::Stop => operation(operations, "stop_close", line, column, true),
+            TypeKind::Child => {
+                operation(operations, "child_terminate", line, column, true);
+                operation(operations, "child_wait", line, column, true);
+            }
+            // A reference does not own its referent. In particular, a borrowed
+            // aggregate must not make its custom destructor reachable.
+            _ => {}
+        }
+    }
+}
+struct Block {
+    start: usize,
+    otherwise: Option<usize>,
+    is_loop: bool,
+}
+fn reachable(function: &Function) -> Vec<bool> {
+    let count = function.body.len();
+    let mut ends = vec![count; count];
+    let mut alternatives = vec![count; count];
+    let mut starts = vec![count; count];
+    let mut loop_targets = vec![count; count];
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut loops: Vec<usize> = Vec::new();
+    for (index, instruction) in function.body.iter().enumerate() {
+        match instruction.op {
+            Op::If { .. } => blocks.push(Block {
+                start: index,
+                otherwise: None,
+                is_loop: false,
+            }),
+            Op::Loop => {
+                blocks.push(Block {
+                    start: index,
+                    otherwise: None,
+                    is_loop: true,
+                });
+                loops.push(index);
+            }
+            Op::Else => {
+                let last = blocks.len() - 1;
+                blocks[last].otherwise = Some(index);
+            }
+            Op::End => {
+                let block = blocks.pop().unwrap();
+                starts[index] = block.start;
+                ends[block.start] = index;
+                alternatives[block.start] = block.otherwise.unwrap_or(index);
+                if let Some(otherwise) = block.otherwise {
+                    ends[otherwise] = index;
+                }
+                if block.is_loop {
+                    loops.pop();
+                }
+            }
+            Op::Break | Op::Continue => loop_targets[index] = loops[loops.len() - 1],
+            Op::BreakTo { depth } | Op::ContinueTo { depth } => {
+                loop_targets[index] = loops[loops.len() - depth - 1]
+            }
+            _ => {}
+        }
+    }
+    let mut seen = vec![false; count];
+    let mut pending = vec![0usize];
+    while let Some(index) = pending.pop() {
+        if index == count || seen[index] {
+            continue;
+        }
+        seen[index] = true;
+        match function.body[index].op {
+            Op::Return { .. } | Op::Trap { .. } => {}
+            Op::If { .. } => {
+                pending.push(index + 1);
+                pending.push(alternatives[index] + 1);
+            }
+            Op::Else => pending.push(ends[index] + 1),
+            Op::End if matches!(function.body[starts[index]].op, Op::Loop) => {
+                pending.push(starts[index] + 1)
+            }
+            Op::Break | Op::BreakTo { .. } => pending.push(ends[loop_targets[index]] + 1),
+            Op::Continue | Op::ContinueTo { .. } => pending.push(loop_targets[index] + 1),
+            _ => pending.push(index + 1),
+        }
+    }
+    seen
+}
+
+/** Direct checked relations. Shared marker tables avoid an all-pairs closure. */
+pub struct Relations {
+    pub calls: Vec<(usize, bool)>,
+    pub operations: Vec<Operation>,
+}
+pub fn relations(checked: &CheckedProgram) -> Vec<Relations> {
+    let program = checked.program();
+    let mut seen = vec![false; program.functions.len()];
+    let mut visited_types = vec![0usize; program.types.len()];
+    let mut result = Vec::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        let live = reachable(function);
+        let mut calls: Vec<(usize, bool)> = Vec::new();
+        let mut operations = Vec::new();
+        for (position, instruction) in function.body.iter().enumerate() {
+            if !live[position] { continue; }
+            match &instruction.op {
+                Op::Call { function, .. } => enqueue(*function, false, &mut seen, &mut calls),
+                Op::Invoke { callee, .. } => {
+                    if let TypeKind::Ref { inner, .. } = program.types[function.locals[*callee].ty].kind {
+                        if let TypeKind::Function { authority, .. } = &program.types[inner].kind {
+                            for name in authority { operation(&mut operations, name, instruction.line, instruction.column, false); }
+                        }
+                    }
+                }
+                Op::DynCall { callee, slot, .. } => {
+                    if let TypeKind::Ref { inner, .. } = program.types[function.locals[*callee].ty].kind {
+                        if let TypeKind::Dyn { slots, .. } = &program.types[inner].kind {
+                            for name in &slots[*slot].authority { operation(&mut operations, name, instruction.line, instruction.column, false); }
+                        }
+                    }
+                }
+                Op::Intrinsic { name, .. } if effect(*name) =>
+                    operation(&mut operations, name.as_str(), instruction.line, instruction.column, false),
+                Op::Drop { place } | Op::DropIf { place } => cleanup(
+                    program, place_type(program, function, place), index + 1usize,
+                    &mut visited_types, &mut seen, &mut calls, &mut operations,
+                    instruction.line, instruction.column,
+                ),
+                _ => {}
+            }
+        }
+        for (function, _) in &calls { seen[*function] = false; }
+        result.push(Relations { calls, operations });
+    }
+    result
+}
+pub fn analyze(checked: &CheckedProgram, entry: usize) -> Result<Report, String> {
+    let manifest = manifest(checked, entry)?;
+    let program = checked.program();
+    let mut seen = vec![false; program.functions.len()];
+    let mut visited_types = vec![0usize; program.types.len()];
+    let mut pending: Vec<(usize, bool)> = Vec::new();
+    enqueue(entry, false, &mut seen, &mut pending);
+    let mut functions: Vec<ReachableFunction> = Vec::new();
+    let mut next = 0usize;
+    while next < pending.len() {
+        let (index, through_drop) = pending[next];
+        next += 1;
+        let function = &program.functions[index];
+        let reachable = reachable(function);
+        let mut operations: Vec<Operation> = Vec::new();
+        for (position, instruction) in function.body.iter().enumerate() {
+            if !reachable[position] {
+                continue;
+            }
+            match &instruction.op {
+                Op::Call { function, .. } => enqueue(*function, false, &mut seen, &mut pending),
+                Op::Invoke { callee, .. } => {
+                    if let TypeKind::Ref { inner, .. } = program.types[function.locals[*callee].ty].kind {
+                        if let TypeKind::Function { authority, .. } = &program.types[inner].kind {
+                            for name in authority { operation(&mut operations, name, instruction.line, instruction.column, false); }
+                        }
+                    }
+                }
+                Op::DynCall { callee, slot, .. } => {
+                    if let TypeKind::Ref { inner, .. } = program.types[function.locals[*callee].ty].kind {
+                        if let TypeKind::Dyn { slots, .. } = &program.types[inner].kind {
+                            for name in &slots[*slot].authority { operation(&mut operations, name, instruction.line, instruction.column, false); }
+                        }
+                    }
+                }
+                Op::Intrinsic { name, .. } if effect(*name) => operation(
+                    &mut operations,
+                    name.as_str(),
+                    instruction.line,
+                    instruction.column,
+                    false,
+                ),
+                Op::Drop { place } | Op::DropIf { place } => cleanup(
+                    program,
+                    place_type(program, function, place),
+                    index + 1,
+                    &mut visited_types,
+                    &mut seen,
+                    &mut pending,
+                    &mut operations,
+                    instruction.line,
+                    instruction.column,
+                ),
+                _ => {}
+            }
+        }
+        functions.push(ReachableFunction {
+            function: index,
+            through_drop,
+            operations,
+        });
+    }
+    Ok(Report {
+        entry,
+        manifest,
+        functions,
+    })
+}
+fn name(text: &str) -> String {
+    let mut out = String::new();
+    for character in text.chars() {
+        match character {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            _ if (character as u32) < 32
+                || character as u32 == 127
+                || character as u32 == 0x2028
+                || character as u32 == 0x2029 =>
+            {
+                out.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            _ => out.push(character),
+        }
+    }
+    out
+}
+pub fn render(checked: &CheckedProgram, report: &Report) -> String {
+    let program = checked.program();
+    let entry = &program.functions[report.entry];
+    let mut text = format!("entry {}\ndeclared authority:\n", name(&entry.name));
+    if report.manifest.full_world {
+        text.push_str(&format!(
+            "  {}: World (implicit full authority)\n",
+            name(&entry.locals[0].name)
+        ));
+    } else if report.manifest.requirements.is_empty() {
+        text.push_str("  none\n");
+    } else {
+        for requirement in &report.manifest.requirements {
+            let value = if requirement.capability == "Directory" || requirement.capability == "ReadDirectory" || requirement.capability == "ForeignCommand" || requirement.capability == "Image" {
+                "=PATH"
+            } else if requirement.capability == "File Unix stream" {
+                "=unix:/PATH|unix:env:NAME"
+            } else if requirement.capability == "Environment" {
+                "=NAME"
+            } else if requirement.capability == "TcpPort" {
+                "=PORT"
+            } else if requirement.capability == "Listener" || requirement.capability == "Connector" {
+                "=ADDRESS"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "  {}: {} (--grant {}{value})\n",
+                name(&requirement.name),
+                requirement.capability,
+                name(&requirement.name)
+            ));
+        }
+    }
+    let mut foreign = false;
+    let mut persistent = false;
+    let mut captured = false;
+    for function in &report.functions {
+        for operation in &function.operations {
+            if operation.name == "foreign_run" { foreign = true; captured = true; }
+            if operation.name == "foreign_start" { foreign = true; persistent = true; }
+        }
+    }
+    if foreign {
+        text.push_str("foreign execution profile (invocation template):\n");
+        if persistent {
+            text.push_str("  long-lived sessions: attached stdin/stdout channel; stderr goes to the explicit NullDevice; absolute per-request deadlines poison, kill and reap; drop kills and reaps\n");
+        }
+        text.push_str("  immutable initial ELF snapshot; foreign_image exposes its transformed bytes for checked SHA256\n");
+        text.push_str("  read/execute beneath the passed read-only root until reap, including preexisting special files and mutable runtime code\n");
+        if captured {
+            text.push_str("  explicit verified NullDevice read/write without ioctl; private readable/writable/seekable stdout/stderr capture memfds\n");
+        }
+        text.push_str("  anonymous memfd_create and ftruncate for private scratch and capture memory; no path, so no filesystem write\n");
+        text.push_str("  no socket-creation syscalls, descendants, filesystem metadata mutation syscalls or credential changes; reexec retains confinement; runtime files need not be immutable\n");
+        if captured { text.push_str("  one-shot captures can be reexecuted inside the same confinement; absolute deadline begins before setup; return only after kill/reap\n"); }
+        if persistent { text.push_str("  sessions retain a read-only root descriptor after the start borrow ends; exchanges have one absolute deadline across request and response; idle lifetime is attached to the owner\n"); }
+        text.push_str("  outside metadata, clocks and entropy remain observable; no claim of complete IPC/information isolation\n");
+        text.push_str("  fixed environment: LD_LIBRARY_PATH=/proc/self/fd/5/.runtime; HOME=/proc/self/fd/5; GIT_CONFIG_GLOBAL=/proc/self/fd/5/.no-global-config; GIT_CONFIG_NOSYSTEM=1; GIT_OPTIONAL_LOCKS=0; GIT_TERMINAL_PROMPT=0; LC_ALL=C\n");
+    }
+    text.push_str("reachable operations (conservative checked-IR branches and owned cleanup):\n");
+
+    let mut any = false;
+    for function in &report.functions {
+        if function.operations.is_empty() {
+            continue;
+        }
+        any = true;
+        text.push_str(&format!(
+            "  {}{}:\n",
+            name(&program.functions[function.function].name),
+            if function.through_drop {
+                " [custom Drop]"
+            } else {
+                ""
+            }
+        ));
+        for operation in &function.operations {
+            text.push_str(&format!(
+                "    {}{}\n",
+                operation.name,
+                if operation.cleanup {
+                    " [structural cleanup]"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
+    if !any {
+        text.push_str("  none\n");
+    }
+    text.push_str(&format!(
+        "reachable functions ({}; each listed once):\n",
+        report.functions.len()
+    ));
+    for function in &report.functions {
+        text.push_str(&format!(
+            "  {}{}\n",
+            name(&program.functions[function.function].name),
+            if function.through_drop {
+                " [custom Drop]"
+            } else {
+                ""
+            }
+        ));
+    }
+    text
+}

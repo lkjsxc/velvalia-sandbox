@@ -1,0 +1,241 @@
+//! One guarded history reference. Each process reads one request line on stdin
+//! and writes at most one reply line:
+//!
+//!   init HISTORY REF               -> written 0 TIP | exists
+//!   advance ACTION TIP REF EVENT   -> recorded N TIP_N | action-conflict
+//!                                     | written N NEW_TIP | stale N TIP REF
+//!   show                           -> HISTORY N TIP REF
+//!
+//! `no-history`, `damaged` and `invalid` answer any request they apply to. A failed
+//! write or sync prints `uncertain` on stderr, exits 1 and sends no reply.
+mod history_store;
+use history_store::{Fault, Store, NAME_LIMIT, EVENT_LIMIT};
+
+const INIT: &[u8] = b"init";
+const ADVANCE: &[u8] = b"advance";
+const SHOW: &[u8] = b"show";
+const CUT_RECORD: &[u8] = b"record";
+const CUT_SYNC: &[u8] = b"sync";
+const CUT_HEAD: &[u8] = b"head";
+
+enum Request {
+    Init(Vec<u8>, [u8; 32]),
+    Advance(Vec<u8>, [u8; 32], [u8; 32], Vec<u8>),
+    Show,
+}
+enum Plan { Reply(String), Write([u8; 32], Vec<u8>, Vec<u8>) }
+#[derive(Clone, Copy, PartialEq)]
+enum Cut { Nothing, Record, Sync, Head }
+
+fn name(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > NAME_LIMIT { return None; }
+    for byte in bytes {
+        let b = *byte;
+        let word = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9');
+        if !word && b != b'.' && b != b'_' && b != b'-' { return None; }
+    }
+    Some(bytes.to_vec())
+}
+fn digit(byte: u8) -> Option<u8> {
+    if byte >= b'0' && byte <= b'9' { Some(byte - b'0') }
+    else if byte >= b'a' && byte <= b'f' { Some(byte - b'a' + 10u8) }
+    else { None }
+}
+fn hash(text: &[u8]) -> Option<[u8; 32]> {
+    if text.len() != 64usize { return None; }
+    let mut bytes = [0u8; 32];
+    for index in 0usize..32usize {
+        bytes[index] = (digit(text[2usize * index])? << 4u8) | digit(text[2usize * index + 1usize])?;
+    }
+    Some(bytes)
+}
+fn hex(bytes: &[u8; 32]) -> String {
+    let alphabet = b"0123456789abcdef";
+    let mut text = String::new();
+    for byte in &bytes[..] {
+        text.push(alphabet[(*byte >> 4u8) as usize] as char);
+        text.push(alphabet[(*byte & 15u8) as usize] as char);
+    }
+    text
+}
+fn text(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in bytes { text.push(*byte as char); }
+    text
+}
+/// Fields are separated by single spaces; EVENT is the rest of the line.
+fn parse(line: &[u8]) -> Option<Request> {
+    let mut spaces = [0usize; 4];
+    let mut found = 0usize;
+    let mut at = 0usize;
+    while at < line.len() && found < 4usize {
+        if line[at] == b' ' {
+            spaces[found] = at;
+            found += 1usize;
+        }
+        at += 1usize;
+    }
+    let verb = if found == 0usize { line } else { &line[..spaces[0]] };
+    if verb == SHOW && found == 0usize { return Some(Request::Show); }
+    if verb == INIT && found == 2usize {
+        let history = name(&line[spaces[0] + 1usize..spaces[1]])?;
+        let first = hash(&line[spaces[1] + 1usize..])?;
+        return Some(Request::Init(history, first));
+    }
+    if verb == ADVANCE && found == 4usize {
+        let action = name(&line[spaces[0] + 1usize..spaces[1]])?;
+        let tip = hash(&line[spaces[1] + 1usize..spaces[2]])?;
+        let reference = hash(&line[spaces[2] + 1usize..spaces[3]])?;
+        let event = &line[spaces[3] + 1usize..];
+        if event.len() > EVENT_LIMIT { return None; }
+        return Some(Request::Advance(action, tip, reference, event.to_vec()));
+    }
+    None
+}
+fn plan(store: &Store, request: Request) -> Plan {
+    let records = store.records();
+    match request {
+        Request::Init(history, first) => {
+            if records.is_empty() { Plan::Write(first, history, Vec::new()) }
+            else { Plan::Reply("exists".to_string()) }
+        }
+        Request::Show => {
+            if records.is_empty() { return Plan::Reply("no-history".to_string()); }
+            let last = records.len() - 1usize;
+            Plan::Reply(format!("{} {} {} {}", text(&records[0].name), last,
+                hex(&records[last].tip), hex(&records[last].reference)))
+        }
+        Request::Advance(action, tip, reference, event) => {
+            if records.is_empty() { return Plan::Reply("no-history".to_string()); }
+            // A known action answers from its own record, however far the tip has moved.
+            if let Some(index) = store.find(&action) {
+                let record = &records[index];
+                if record.prev == tip && record.reference == reference && record.event == event {
+                    return Plan::Reply(format!("recorded {} {}", index, hex(&record.tip)));
+                }
+                return Plan::Reply("action-conflict".to_string());
+            }
+            let last = records.len() - 1usize;
+            if records[last].tip == tip { return Plan::Write(reference, action, event); }
+            Plan::Reply(format!("stale {} {} {}", last, hex(&records[last].tip), hex(&records[last].reference)))
+        }
+    }
+}
+fn uncertain(errors: &mut Stderr, status: &mut ExitStatus, problem: &str) {
+    errors.write(format!("uncertain {problem}\n").as_bytes());
+    status.set_status(1u8);
+}
+fn read_line(input: &mut Stdin) -> Result<Option<Vec<u8>>, i64> {
+    // The longest valid request: "advance", three single-space-led 64-byte
+    // fields at most (ACTION is at most 64), a space, EVENT and a newline.
+    let mut bytes = [0u8; 4301];
+    assert!(bytes.len() == 7usize + 3usize * 65usize + 1usize + EVENT_LIMIT + 1usize + 1usize);
+    let mut used = 0usize;
+    while used < bytes.len() {
+        let count = input.read(&mut bytes[used..])?;
+        if count == 0usize { break; }
+        used += count;
+    }
+    if used == bytes.len() { return Ok(None); }
+    let mut end = used;
+    if end != 0usize && bytes[end - 1usize] == b'\n' { end -= 1usize; }
+    for index in 0usize..end {
+        if bytes[index] == b'\n' { return Ok(None); }
+    }
+    Ok(Some(bytes[..end].to_vec()))
+}
+fn serve(mut input: Stdin, mut output: Stdout, mut errors: Stderr, mut status: ExitStatus,
+    root: Directory, test: bool) {
+    let line = match read_line(&mut input) {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            output.write(b"invalid\n");
+            return;
+        }
+        Err(errno) => {
+            uncertain(&mut errors, &mut status, &format!("read request: errno {errno}"));
+            return;
+        }
+    };
+    // The test entry prefixes the request with the step at which it stops.
+    let mut cut = Cut::Nothing;
+    let mut start = 0usize;
+    if test {
+        let mut space = 0usize;
+        while space < line.len() && line[space] != b' ' { space += 1usize; }
+        let word = &line[..space];
+        cut = if word == CUT_RECORD { Cut::Record } else if word == CUT_SYNC { Cut::Sync }
+            else if word == CUT_HEAD { Cut::Head } else { Cut::Nothing };
+        if cut == Cut::Nothing || space == line.len() {
+            output.write(b"invalid\n");
+            return;
+        }
+        start = space + 1usize;
+    }
+    let request = match parse(&line[start..]) {
+        Some(request) => request,
+        None => {
+            output.write(b"invalid\n");
+            return;
+        }
+    };
+    let mut store = match Store::open(root) {
+        Ok(store) => store,
+        Err(Fault::Damaged(reason)) => {
+            errors.write(format!("damaged: {reason}\n").as_bytes());
+            output.write(b"damaged\n");
+            return;
+        }
+        Err(Fault::Uncertain(problem)) => {
+            uncertain(&mut errors, &mut status, &problem);
+            return;
+        }
+    };
+    let (reference, action, event) = match plan(&store, request) {
+        Plan::Reply(reply) => {
+            output.write(format!("{reply}\n").as_bytes());
+            return;
+        }
+        Plan::Write(reference, action, event) => (reference, action, event),
+    };
+    if cut == Cut::Record {
+        // Leave the first half of the record unsynced, as a crash mid-write would.
+        let (bytes, _) = store.draft(&reference, &action, &event);
+        let mut log = match store.directory().open_append("log") {
+            Ok(log) => log,
+            Err(errno) => panic!("cut open log: errno {errno}"),
+        };
+        if log.write_all(&bytes[..bytes.len() / 2usize]).is_err() { panic!("cut write"); }
+        errors.write(b"cut record\n");
+        status.set_status(1u8);
+        return;
+    }
+    if cut == Cut::Sync {
+        // Occupy the head staging name, so publication fails after the record sync.
+        if store.directory().create_new(".head-next").is_err() { panic!("cut stage"); }
+    }
+    match store.append(reference, action, event) {
+        Ok(()) => {}
+        Err(Fault::Damaged(reason)) | Err(Fault::Uncertain(reason)) => {
+            uncertain(&mut errors, &mut status, &reason);
+            return;
+        }
+    }
+    if cut == Cut::Head {
+        errors.write(b"cut head\n");
+        status.set_status(1u8);
+        return;
+    }
+    let records = store.records();
+    let last = records.len() - 1usize;
+    output.write(format!("written {} {}\n", last, hex(&records[last].tip)).as_bytes());
+}
+
+pub fn main(input: Stdin, output: Stdout, errors: Stderr, status: ExitStatus, root: Directory) {
+    serve(input, output, errors, status, root, false);
+}
+/// Test entry: `record|sync|head REQUEST` stops a write mid-record, after the
+/// record sync (by failing head publication) or after `head`, with no reply.
+pub fn cut(input: Stdin, output: Stdout, errors: Stderr, status: ExitStatus, root: Directory) {
+    serve(input, output, errors, status, root, true);
+}

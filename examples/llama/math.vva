@@ -1,0 +1,256 @@
+//! Pure single-precision kernels for transformer inference.
+//!
+//! The elementary functions evaluate in binary64 and round once to binary32,
+//! so each result is the correctly rounded value except in rare near-tie cases.
+//! The kernels keep the sequential summation order of the model's reference math.
+
+const LN2_HI: f64 = 0.6931471803691238;
+const LN2_LO: f64 = 1.9082149292705877e-10;
+const LOG2_E: f64 = 1.4426950408889634;
+const PIO2_1: f64 = 1.5707963267341256;
+const PIO2_1T: f64 = 6.077100506506192e-11;
+const TWO_OVER_PI: f64 = 0.6366197723675814;
+
+/// Rounds a binary64 value to the nearest integer, ties away from zero.
+#[authority()]
+fn nearest(value: f64) -> f64 {
+    let shifted = if value < 0.0 { value - 0.5 } else { value + 0.5 };
+    (shifted as i64) as f64
+}
+
+/// 2^n for the exponents that binary32 results need.
+#[authority()]
+#[requires(n >= -1000)]
+#[requires(n <= 1000)]
+fn power_of_two(n: i64) -> f64 {
+    f64::from_bits(((n + 1023) as u64) << 52)
+}
+
+/// e^x in binary64 for |x| below about 700.
+#[authority()]
+fn exp_wide(x: f64) -> f64 {
+    let k = nearest(x * LOG2_E);
+    let r = (x - k * LN2_HI) - k * LN2_LO;
+    // Taylor series to degree 13 on |r| <= 0.35 leaves a relative error below 1e-17.
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut n = 1.0;
+    while n < 14.0 {
+        term = term * r / n;
+        sum = sum + term;
+        n = n + 1.0;
+    }
+    sum * power_of_two(k as i64)
+}
+
+/// Natural logarithm in binary64 for finite positive x.
+#[authority()]
+fn ln_wide(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let mut exponent = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mut mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if mantissa > 1.4142135623730951 {
+        mantissa = mantissa * 0.5;
+        exponent = exponent + 1;
+    }
+    let s = (mantissa - 1.0) / (mantissa + 1.0);
+    let s2 = s * s;
+    let mut power = s;
+    let mut sum = 0.0;
+    let mut odd = 1.0;
+    while odd < 30.0 {
+        sum = sum + power / odd;
+        power = power * s2;
+        odd = odd + 2.0;
+    }
+    let e = exponent as f64;
+    e * LN2_HI + (e * LN2_LO + 2.0 * sum)
+}
+
+/// e^x rounded to binary32.
+#[authority()]
+pub fn exp(x: f32) -> f32 {
+    if x != x {
+        return x;
+    }
+    if x > 89.0 {
+        return f32::INFINITY;
+    }
+    if x < -104.0 {
+        return 0.0;
+    }
+    exp_wide(x as f64) as f32
+}
+
+/// base^y rounded to binary32; callers pass a positive finite base.
+#[authority()]
+pub fn pow(base: f32, y: f32) -> f32 {
+    let wide = (y as f64) * ln_wide(base as f64);
+    if wide > 89.0 {
+        return f32::INFINITY;
+    }
+    if wide < -104.0 {
+        return 0.0;
+    }
+    exp_wide(wide) as f32
+}
+
+/// sin and cos of r for |r| <= pi/4.
+#[authority()]
+fn sin_cos_kernel(r: f64) -> (f64, f64) {
+    let r2 = r * r;
+    let mut sin_term = r;
+    let mut sin_sum = r;
+    let mut cos_term = 1.0;
+    let mut cos_sum = 1.0;
+    let mut n = 1.0;
+    while n < 20.0 {
+        sin_term = -sin_term * r2 / ((2.0 * n) * (2.0 * n + 1.0));
+        cos_term = -cos_term * r2 / ((2.0 * n - 1.0) * (2.0 * n));
+        sin_sum = sin_sum + sin_term;
+        cos_sum = cos_sum + cos_term;
+        n = n + 1.0;
+    }
+    (sin_sum, cos_sum)
+}
+
+/// (sin x, cos x) rounded to binary32; accurate for |x| below about 1e6.
+#[authority()]
+pub fn sin_cos(x: f32) -> (f32, f32) {
+    let wide = x as f64;
+    let k = nearest(wide * TWO_OVER_PI);
+    // Two-part Cody-Waite reduction: k * PIO2_1 is exact for |k| < 2^20.
+    let r = (wide - k * PIO2_1) - k * PIO2_1T;
+    let (s, c) = sin_cos_kernel(r);
+    let quadrant = (k as i64) & 3;
+    if quadrant == 0 {
+        (s as f32, c as f32)
+    } else if quadrant == 1 {
+        (c as f32, -s as f32)
+    } else if quadrant == 2 {
+        (-s as f32, -c as f32)
+    } else {
+        (-c as f32, s as f32)
+    }
+}
+
+/// o = weight * (x / rms(x)) with the model's epsilon.
+#[authority()]
+#[requires(weight.len() == x.len())]
+#[requires(x.len() > 0usize)]
+pub fn rmsnorm(o: &mut [f32], x: &[f32], weight: &[f32]) {
+    rmsnorm_epsilon(o, x, weight, 0.00001f32);
+}
+
+#[authority()]
+#[requires(weight.len() == x.len())]
+#[requires(x.len() > 0usize)]
+pub fn rmsnorm_epsilon(o: &mut [f32], x: &[f32], weight: &[f32], epsilon: f32) {
+    let size = x.len();
+    let mut ss = 0.0f32;
+    let mut j = 0usize;
+    while j < size {
+        ss = ss + x[j] * x[j];
+        j += 1;
+    }
+    ss = ss / (size as f32);
+    ss = ss + epsilon;
+    ss = 1.0f32 / ss.sqrt();
+    j = 0;
+    while j < size {
+        o[j] = weight[j] * (ss * x[j]);
+        j += 1;
+    }
+}
+
+/// In-place normalized exponentials, shifted by the maximum for range safety.
+#[authority()]
+pub fn softmax(x: &mut [f32]) {
+    let size = x.len();
+    let mut max = x[0];
+    let mut i = 1usize;
+    while i < size {
+        if x[i] > max {
+            max = x[i];
+        }
+        i += 1;
+    }
+    let mut sum = 0.0f32;
+    i = 0;
+    while i < size {
+        let e = exp(x[i] - max);
+        x[i] = e;
+        sum = sum + e;
+        i += 1;
+    }
+    i = 0;
+    while i < size {
+        x[i] = x[i] / sum;
+        i += 1;
+    }
+}
+
+/// out[i] = sum_j w[i * n + j] * x[j] for a row-major (out.len(), n) matrix;
+/// a short w traps at the first row beyond its end.
+///
+/// Four rows share each load of x[j]. Every row still accumulates in
+/// ascending j, so results match the one-row loop bit for bit.
+#[authority()]
+pub fn matmul(out: &mut [f32], x: &[f32], w: &[f32]) {
+    let n = x.len();
+    let d = out.len();
+    let mut i = 0usize;
+    while i + 4 <= d {
+        let r0 = &w[i * n..i * n + n];
+        let r1 = &w[i * n + n..i * n + 2 * n];
+        let r2 = &w[i * n + 2 * n..i * n + 3 * n];
+        let r3 = &w[i * n + 3 * n..i * n + 4 * n];
+        let mut v0 = 0.0f32;
+        let mut v1 = 0.0f32;
+        let mut v2 = 0.0f32;
+        let mut v3 = 0.0f32;
+        let mut j = 0usize;
+        while j < n {
+            let xj = x[j];
+            v0 = v0 + r0[j] * xj;
+            v1 = v1 + r1[j] * xj;
+            v2 = v2 + r2[j] * xj;
+            v3 = v3 + r3[j] * xj;
+            j += 1;
+        }
+        out[i] = v0;
+        out[i + 1] = v1;
+        out[i + 2] = v2;
+        out[i + 3] = v3;
+        i += 4;
+    }
+    while i < d {
+        let row = &w[i * n..i * n + n];
+        let mut value = 0.0f32;
+        let mut j = 0usize;
+        while j < n {
+            value = value + row[j] * x[j];
+            j += 1;
+        }
+        out[i] = value;
+        i += 1;
+    }
+}
+
+/// Index of the first maximum.
+#[authority()]
+#[requires(x.len() > 0usize)]
+#[ensures(result < x.len())]
+pub fn argmax(x: &[f32]) -> usize {
+    let mut best = 0usize;
+    let mut best_value = x[0];
+    let mut i = 1usize;
+    while i < x.len() {
+        if x[i] > best_value {
+            best = i;
+            best_value = x[i];
+        }
+        i += 1;
+    }
+    best
+}

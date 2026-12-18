@@ -1,0 +1,419 @@
+//! Replay a client-selected transition on any position of an immutable input.
+use super::{error, link_binding, owner, selected, Records, Unit};
+use super::transition::provider_surface;
+use crate::check::units::Binding;
+use crate::{ast, check, ir, meaning, store};
+use crate::check::cursor_replay::{input, invariant_position, reader_at_symbolic_cursor};
+use crate::check::cursor_replay::execute::{shared_bytes, Replay, Value, WorldState};
+use crate::check::cursor_replay::words::{initial_cursor, input_length, length_remainder, request_word, Word, WordProof};
+use std::collections::{BTreeMap, BTreeSet};
+
+// Walk checked call and address-taking edges, including implicit cleanup.
+// Replay covers each provider role's own callees under that role's path guards.
+fn imported_calls(unit: &Unit, root: usize, visited: &mut BTreeSet<usize>, imports: &mut Vec<Binding>) {
+    let program = &unit.program;
+    let owned = program.owned_dyn_witnesses();
+    let mut pending = vec![root];
+    let mut drops: BTreeSet<usize> = BTreeSet::new();
+    let mut effects: BTreeSet<String> = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) { continue; }
+        if let Some(binding) = &unit.imports[id] { imports.push(binding.clone()); continue; }
+        let f = &program.functions[id];
+        for row in &f.body {
+            match &row.op {
+                ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } => pending.push(*function),
+                ir::Op::Drop { place } | ir::Op::DropIf { place } => {
+                    let ty = check::place_type(&program.types, f, place).expect("checked drop has a type");
+                    check::units::effects::cleanup(program, &owned, ty, &mut drops, &mut effects);
+                }
+                _ => {}
+            }
+        }
+        for id in meaning::dynamic_witnesses(program, f) {
+            let witness = &program.dyn_witnesses[id];
+            pending.extend_from_slice(&witness.methods);
+            if let Some(drop) = witness.drop { pending.push(drop); }
+        }
+        for drop in &drops { pending.push(*drop); }
+        drops.clear();
+    }
+}
+
+fn reached_roles(consumer: &Unit, entry: &str, principal: &str, roles: &[String], internal: Option<&Unit>,
+    store: &mut store::Store, records: &mut Records) -> Result<BTreeSet<String>, String> {
+    let mut visited: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut imports = Vec::new();
+    let mut consumer_visited: BTreeSet<usize> = BTreeSet::new();
+    imported_calls(consumer, consumer.function(entry)?, &mut consumer_visited, &mut imports);
+    visited.insert(owner(entry).to_string(), consumer_visited);
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    let mut opened: BTreeSet<(String, String)> = BTreeSet::new();
+    while let Some(binding) = imports.pop() {
+        link_binding(records, &binding)?;
+        if binding.unit == principal && internal.is_none() {
+            if !roles.contains(&binding.name) {
+                return Err(error(&format!("entry uses an unselected Reader import {}", binding.name)));
+            }
+            reached.insert(binding.name);
+        } else if opened.insert((binding.unit.clone(), binding.name.clone())) {
+            let opened_unit = if binding.unit == principal {
+                None
+            } else {
+                Some(selected(store, records, &binding.unit)?)
+            };
+            let unit = opened_unit.as_ref().or(internal).unwrap();
+            let id = unit.function(&binding.name)?;
+            let mut seen: BTreeSet<usize> = visited.remove(&binding.unit).unwrap_or_else(|| BTreeSet::new());
+            imported_calls(unit, id, &mut seen, &mut imports);
+            visited.insert(binding.unit, seen);
+        }
+    }
+    if let Some(unit) = internal {
+        if let Some(seen) = visited.get(&principal.to_string()) {
+            for id in seen {
+                let name = &unit.program.functions[*id].name;
+                if roles.contains(name) { reached.insert(name.clone()); }
+            }
+        }
+    }
+    Ok(reached)
+}
+
+fn definition(unit: &Unit, name: &str, params: usize) -> Result<usize, String> {
+    let id = unit.function(name)?;
+    if unit.imports[id].is_some() || unit.program.functions[id].params != params {
+        return Err(error(&format!("unexpected reader law signature for {name}")));
+    }
+    Ok(id)
+}
+
+fn empty_state() -> WorldState { WorldState::new(Value::Unit) }
+
+fn representation(program: &ir::Program, repr: usize, buffer: usize) -> Result<usize, String> {
+    let ir::TypeKind::Struct { must_consume: false, fields, .. } = &program.types[repr].kind else {
+        return Err(error("reader constructor must return a product"));
+    };
+    if fields.len() != 2usize || !shared_bytes(program, buffer) {
+        return Err(error("reader must contain a shared byte slice and a cursor word"));
+    }
+    let cursor = if fields[0usize].ty == ir::U64 { 0usize } else { 1usize };
+    if fields[cursor].ty != ir::U64 || fields[1usize - cursor].ty != buffer {
+        return Err(error("reader has a different representation type"));
+    }
+    Ok(cursor)
+}
+
+fn physical(value: &Value, cursor: usize, guards: &[Word]) -> Result<Word, String> {
+    invariant_position(value, cursor, guards).map_err(|problem: String| error(&problem))
+}
+
+fn position(word: Word, remaining: bool) -> Word {
+    if remaining { input_length().minus(word) } else { word }
+}
+
+fn check_result(value: &Value, success: bool, start: Word, end: Word, width: usize,
+    guards: &[Word]) -> Result<(), String> {
+    let Value::Variant(tag, values) = value else { return Err(error("expected an optional reader result")); };
+    if !success && *tag == 0usize { return Ok(()); }
+    if !success || *tag != 1usize { return Err(error("reader success or failure differs from the client transition")); }
+    if width == 0usize {
+        let Value::Buffer(first, last) = values[0usize] else { return Err(error("reader did not return an input view")); };
+        if first.proves_equal(start, guards) && last.proves_equal(end, guards) { return Ok(()); }
+        return Err(error("reader returned different input endpoints"));
+    }
+    let Value::Octets(lanes) = &values[0usize] else { return Err(error("reader did not return the input octets")); };
+    for at in 0usize..8usize {
+        let agrees = match lanes[at] {
+            Some(index) => at < width && index.proves_equal(start.plus(Word::literal(at as u64)), guards),
+            None => at >= width,
+        };
+        if !agrees { return Err(error("reader returned a different input octet or bit position")); }
+    }
+    Ok(())
+}
+
+struct Law<'a> {
+    client: Replay<'a>,
+    provider: Replay<'a>,
+    step: usize,
+    remaining: bool,
+    cursor: usize,
+    reader: Value,
+}
+
+impl Law<'_> {
+    fn operation(&self, id: usize, width: usize, exact: bool) -> Result<usize, String> {
+        let start = position(initial_cursor(), self.remaining);
+        let request = if width == 0usize { request_word() } else { Word::literal(width as u64) };
+        let mode = Value::literal(if exact { 1u64 } else { 0u64 });
+        let args = vec![Value::Word(input_length()), Value::Word(start), Value::Word(request), mode.clone()];
+        let mut checked = 0usize;
+        for model in self.client.run(self.step, args, empty_state())? {
+            let Value::Product(model_fields) = model.value else { return Err(error("expected a client transition product")); };
+            let success = model_fields[0usize].word().map_err(|problem: String| error(&problem))?.concrete() == Some(1u64);
+            let count = model_fields[1usize].word().map_err(|problem: String| error(&problem))?;
+            let next = model_fields[2usize].word().map_err(|problem: String| error(&problem))?;
+            let guards = &model.world.guards;
+            if success {
+                if !next.proves_equal(start.plus(count), guards) || !next.minus(start).proves_nonnegative(guards)
+                    || !input_length().minus(next).proves_nonnegative(guards) || !request.minus(count).proves_nonnegative(guards)
+                    || (exact && !count.proves_equal(request, guards)) {
+                    return Err(self.client.at(self.step, model.pc, &error("client emitted an invalid successful reader interval")));
+                }
+            } else if !exact || !next.proves_equal(start, guards) || !count.proves_equal(Word::literal(0u64), guards) {
+                return Err(self.client.at(self.step, model.pc, &error("client emitted an invalid failed reader interval")));
+            }
+            let mut provider_args = vec![Value::Receiver];
+            if width == 0usize {
+                provider_args.push(Value::Word(request));
+                provider_args.push(mode.clone());
+            }
+            let state = WorldState::with_guards(self.reader.clone(), guards.clone());
+            for observed in self.provider.run(id, provider_args, state)? {
+                let guards = &observed.world.guards;
+                let word = physical(&observed.world.receiver, self.cursor, guards)
+                    .map_err(|problem: String| self.provider.at(id, observed.pc, &problem))?;
+                if !position(word, self.remaining).proves_equal(next, guards) {
+                    let name = &self.provider.program.functions[id].name;
+                    let problem = error(&format!("reader cursor differs from the client transition in {name}"));
+                    return Err(self.provider.at(id, observed.pc, &problem));
+                }
+                check_result(&observed.value, success, start, next, width, guards)
+                    .map_err(|problem: String| self.provider.at(id, observed.pc, &problem))?;
+                checked += 1usize;
+            }
+        }
+        Ok(checked)
+    }
+}
+
+fn compare_method(client: &Replay, model: usize, provider: &Replay, method: usize,
+    reader: &Value, cursor: usize) -> Result<usize, String> {
+    let mut model_args = vec![input(), Value::Word(initial_cursor())];
+    let mut method_args = vec![Value::Receiver];
+    if provider.program.functions[method].params == 2usize {
+        model_args.push(Value::Word(request_word()));
+        method_args.push(Value::Word(request_word()));
+    }
+    let mut checked = 0usize;
+    for expected in client.run(model, model_args, empty_state())? {
+        let Value::Product(fields) = expected.value else { return Err(error("reader method model did not return a pair")); };
+        let next = fields[1usize].word().map_err(|problem: String| client.at(model, expected.pc, &error(&problem)))?;
+        let mut state = expected.world;
+        state.receiver = reader.clone();
+        for observed in provider.run(method, method_args.clone(), state)? {
+            let at = |problem: &str| provider.at(method, observed.pc, &error(problem));
+            let word = physical(&observed.world.receiver, cursor, &observed.world.guards)
+                .map_err(|problem: String| provider.at(method, observed.pc, &problem))?;
+            if !word.proves_equal(next, &observed.world.guards) {
+                return Err(at("reader cursor differs from the client method model"));
+            }
+            let (Value::Variant(tag, payload), Value::Variant(wanted, expected_payload)) =
+                (&observed.value, &fields[0usize]) else { return Err(at("reader method requires an optional result")); };
+            if tag != wanted {
+                return Err(at("reader result tag differs from the client method model"));
+            }
+            if *tag == 1usize && !payload[0usize].agrees(&expected_payload[0usize], &observed.world) {
+                return Err(at("reader payload differs from the client method model"));
+            }
+            checked += 1usize;
+        }
+    }
+    Ok(checked)
+}
+
+fn method_payload_matches(provider: &ir::Program, result: usize, client: &ir::Program, model: usize) -> bool {
+    let (Some(actual), Some(expected)) =
+        (ir::package_option(&provider.types[result]), ir::package_option(&client.types[model])) else { return false; };
+    if actual == ir::U8 || actual == ir::U64 || actual == ir::BOOL { return expected == actual; }
+    shared_bytes(provider, actual) && shared_bytes(client, expected)
+}
+
+fn method_models(words: &[String], entry: &str, store: &mut store::Store, records: &mut Records) -> Result<usize, String> {
+    if words.len() < 4usize || words.len() % 2usize != 0usize {
+        return Err(error("expected cursor-v1 MAKE METHOD MODEL [METHOD MODEL ...]"));
+    }
+    let client = owner(entry);
+    let principal = owner(&words[1usize]);
+    let mut roles = vec![words[1usize].clone()];
+    let mut models: Vec<String> = Vec::new();
+    for pair in 0usize..(words.len() - 2usize) / 2usize {
+        let at = 2usize + pair * 2usize;
+        if owner(&words[at]) != principal || owner(&words[at + 1usize]) != client || roles.contains(&words[at]) {
+            return Err(error("reader method roles must be distinct provider definitions paired with client models"));
+        }
+        roles.push(words[at].clone());
+        models.push(words[at + 1usize].clone());
+    }
+    let consumer = selected(store, records, client)?;
+    let provider = selected(store, records, principal)?;
+    let c = &consumer.program;
+    let p = &provider.program;
+    let make = definition(&provider, &roles[0usize], 1usize)?;
+    let mut methods: Vec<usize> = Vec::new();
+    for name in &roles[1usize..] {
+        let id = provider.function(name)?;
+        let params = p.functions[id].params;
+        if provider.imports[id].is_some() || (params != 1usize && params != 2usize) {
+            return Err(error(&format!("unexpected reader law signature for {name}")));
+        }
+        methods.push(id);
+    }
+    let repr = p.functions[make].result;
+    let cursor = representation(p, repr, p.functions[make].locals[0usize].ty)?;
+
+    let client_replay = Replay { program: c, imports: Some(&consumer.imports),
+        reader: None, cursor: None };
+    let provider_replay = Replay { program: p, imports: Some(&provider.imports),
+        reader: Some(repr), cursor: Some(cursor) };
+    let entry_slot = consumer.function(entry)?;
+    if !p.types[repr].seal_member(make) {
+        return Err(client_replay.at(entry_slot, 0usize,
+            &error("reader constructor is missing from the nominal seal")));
+    }
+    let reached = reached_roles(&consumer, entry, principal, &roles, Some(&provider), store, records)?;
+    for role in &roles {
+        if !reached.contains(role) {
+            return Err(client_replay.at(entry_slot, 0usize,
+                &error(&format!("entry does not reach required reader role {role}"))));
+        }
+    }
+    let mut checked = 0usize;
+    for exit in provider_replay.run(make, vec![input()], empty_state())? {
+        let guards = &exit.world.guards;
+        let word = physical(&exit.value, cursor, guards)
+            .map_err(|problem: String| provider_replay.at(make, exit.pc, &problem))?;
+        if !word.proves_equal(Word::literal(0u64), guards) {
+            return Err(provider_replay.at(make, exit.pc, &error("reader constructor did not establish position zero")));
+        }
+        checked += 1usize;
+    }
+    let reader = reader_at_symbolic_cursor(cursor);
+    for (index, model_name) in models.iter().enumerate() {
+        let method = methods[index];
+        if !p.types[repr].seal_member(method) {
+            return Err(client_replay.at(entry_slot, 0usize,
+                &error(&format!("reader method {} is missing from the nominal seal", p.functions[method].name))));
+        }
+        let f = &p.functions[method];
+        let model = definition(&consumer, model_name, f.params + 1usize)?;
+        let m = &c.functions[model];
+        if !matches!(p.types[f.locals[0usize].ty].kind, ir::TypeKind::Ref { inner, mutable: true } if inner == repr)
+            || !shared_bytes(c, m.locals[0usize].ty) || m.locals[1usize].ty != ir::U64
+            || (f.params == 2usize && (f.locals[1usize].ty != ir::U64 || m.locals[2usize].ty != ir::U64))
+            || !ir::tuple_fields(&c.types[m.result]).is_some_and(|fields: &[ir::Field]| fields.len() == 2usize
+                && fields[1usize].ty == ir::U64 && method_payload_matches(p, f.result, c, fields[0usize].ty)) {
+            return Err(error(&format!("reader model {} must match {} and return the next cursor", m.name, f.name)));
+        }
+        checked += compare_method(&client_replay, model, &provider_replay, method, &reader, cursor)?;
+    }
+    Ok(checked)
+}
+
+pub(super) fn replay(claim: &str, entry: &str, store: &mut store::Store, records: &mut Records,
+    configuration: ast::BuildConfiguration) -> Result<usize, String> {
+    let words: Vec<String> = claim.split(' ').map(|word: &str| word.to_string()).collect();
+    if words.len() > 1usize && words.iter().all(|word| !word.is_empty()) && owner(&words[1usize]) != owner(entry) {
+        return method_models(&words, entry, store, records);
+    }
+    if words.len() != 8usize || words.iter().any(|word| word.is_empty()) {
+        return Err(error("expected cursor-v1 INIT STEP MAKE TAKE BYTE FIXED RELATION"));
+    }
+    let client = owner(entry);
+    let principal = owner(&words[3usize]);
+    if principal == client || owner(&words[1usize]) != client || owner(&words[2usize]) != client
+        || words[3usize..].iter().any(|name: &String| owner(name.as_str()) != principal) {
+        return Err(error("reader roles must bind client model and one distinct provider"));
+    }
+    for at in 1usize..words.len() {
+        if words[1usize..at].contains(&words[at]) { return Err(error("duplicate reader role")); }
+    }
+    let consumer = selected(store, records, client)?;
+    let roles = &words[3usize..7usize];
+    let reached = reached_roles(&consumer, entry, principal, roles, None, store, records)?;
+    provider_surface(store, records, principal, roles, configuration, true)?;
+
+    let init = definition(&consumer, &words[1usize], 0usize)?;
+    let step = definition(&consumer, &words[2usize], 4usize)?;
+    let c = &consumer.program;
+    let model = &c.functions[step];
+    if c.functions[init].result != ir::U64 || model.locals[0usize..3usize].iter().any(|local| local.ty != ir::U64)
+        || model.locals[3usize].ty != ir::BOOL
+        || !matches!(&c.types[model.result].kind, ir::TypeKind::Struct { fields, .. }
+            if fields.len() == 3usize && fields[0usize].ty == ir::BOOL &&
+                fields[1usize].ty == ir::U64 && fields[2usize].ty == ir::U64) {
+        return Err(error("reader model must return usize and (bool, usize, usize)"));
+    }
+
+    let provider = selected(store, records, principal)?;
+    let make = definition(&provider, &roles[0usize], 1usize)?;
+    let relation = definition(&provider, &words[7usize], 1usize)?;
+    let p = &provider.program;
+    let repr = p.functions[make].result;
+    let buffer = p.functions[make].locals[0usize].ty;
+    if !p.types[repr].sealed() {
+        return Err(error("reader constructor must return a sealed product"));
+    }
+    let cursor = representation(p, repr, buffer)?;
+    let abstraction = &p.functions[relation];
+    if !matches!(p.types[abstraction.locals[0usize].ty].kind, ir::TypeKind::Ref { inner, mutable: false }
+        if inner == repr) || abstraction.result != ir::U64 {
+        return Err(error(&format!("unexpected reader role signature for {}", abstraction.name)));
+    }
+
+    let client_replay = Replay { program: c, imports: Some(&consumer.imports),
+        reader: None, cursor: None };
+    let provider_replay = Replay { program: p, imports: Some(&provider.imports),
+        reader: Some(repr), cursor: Some(cursor) };
+    let zero = Word::literal(0u64);
+    for initial in client_replay.run(init, Vec::new(), empty_state())? {
+        if !initial.value.word().map_err(|problem: String| error(&problem))?.proves_equal(zero, &initial.world.guards) {
+            return Err(error("reader model must start at zero"));
+        }
+    }
+    let reader = reader_at_symbolic_cursor(cursor);
+    let world = WorldState::new(reader.clone());
+    let mut remaining = None;
+    for exit in provider_replay.run(relation, vec![Value::Receiver], world)? {
+        let word = exit.value.word().map_err(|problem: String| error(&problem))?;
+        // One global bijection is required over every feasible branch.
+        let projected = if word == initial_cursor() { false } else if word == length_remainder() { true }
+            else { return Err(error("reader abstraction must recover offset or remaining position")); };
+        if remaining.is_some_and(|prior| prior != projected) {
+            return Err(provider_replay.at(relation, exit.pc, &error("reader abstraction changes its encoding across branches")));
+        }
+        remaining = Some(projected);
+    }
+    let remaining = remaining.ok_or_else(|| error("reader abstraction has no exit"))?;
+    if reached.contains(&roles[0usize]) {
+        for exit in provider_replay.run(make, vec![input()], empty_state())? {
+            let guards = &exit.world.guards;
+            let word = physical(&exit.value, cursor, guards)
+                .map_err(|problem: String| provider_replay.at(make, exit.pc, &problem))?;
+            if !position(word, remaining).proves_equal(zero, guards) {
+                return Err(provider_replay.at(make, exit.pc, &error("reader constructor did not establish position zero")));
+            }
+        }
+    }
+    let law = Law { client: client_replay, provider: provider_replay, step, remaining, cursor, reader };
+    let mut checked = 0usize;
+    for (role, width, payload) in vec![(1usize, 0usize, buffer), (2usize, 1usize, ir::U8), (3usize, 8usize, ir::U64)] {
+        let name = &roles[role];
+        if !reached.contains(name) { continue; }
+        let id = definition(&provider, name, if width == 0usize { 3usize } else { 1usize })?;
+        let f = &p.functions[id];
+        if !matches!(p.types[f.locals[0usize].ty].kind, ir::TypeKind::Ref { inner, mutable: true }
+            if inner == repr) || ir::package_option(&p.types[f.result]) != Some(payload) {
+            return Err(error(&format!("unexpected reader role signature for {name}")));
+        }
+        if width == 0usize {
+            if f.locals[1usize].ty != ir::U64 || f.locals[2usize].ty != ir::BOOL {
+                return Err(error("reader take must select a word request and a boolean mode"));
+            }
+            checked += law.operation(id, width, false)?;
+        }
+        checked += law.operation(id, width, true)?;
+    }
+    Ok(checked)
+}

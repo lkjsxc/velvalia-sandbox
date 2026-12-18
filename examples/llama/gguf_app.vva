@@ -1,0 +1,97 @@
+use crate::gguf;
+use crate::math;
+use crate::transformer;
+
+#[authority()]
+fn text(argument: &Vec<u8>) -> String {
+    String::from_utf8(argument.clone()).unwrap_or(String::new())
+}
+
+#[authority(read_directory_open, file_read, file_close)]
+fn read(models: &mut ReadDirectory, name: &str) -> Result<Vec<u8>, String> {
+    let mut file = match models.open(name) {
+        Ok(file) => file,
+        Err(errno) => return Err(format!("cannot open {}: errno {}", name, errno)),
+    };
+    match file.read_to_end() {
+        Ok(bytes) => Ok(bytes),
+        Err(errno) => Err(format!("cannot read {}: errno {}", name, errno)),
+    }
+}
+
+#[authority(clock_read)]
+fn now(clock: &mut Clock) -> usize {
+    clock.nanoseconds().unwrap_or(0)
+}
+
+#[authority(read_directory_open, file_read, file_close, clock_read, stdout_write)]
+fn generate(models: &mut ReadDirectory, clock: &mut Clock, output: &mut Stdout, args: &Vec<Vec<u8>>) -> Result<String, String> {
+    if args.is_empty() || args.len() > 3 {
+        return Err("usage: llama-gguf MODEL.gguf [STEPS] [PROMPT]".to_string());
+    }
+    let started = now(clock);
+    let bytes = read(models, text(&args[0]).as_str())?;
+    let mut loaded = gguf::load(bytes.as_slice())?;
+    drop(bytes);
+    let loaded_at = now(clock);
+    let mut steps = if args.len() > 1 {
+        match text(&args[1]).as_str().parse::<usize>() {
+            Ok(value) => value,
+            Err(_) => return Err("STEPS must be a non-negative integer".to_string()),
+        }
+    } else {
+        256
+    };
+    if steps == 0 || steps > loaded.model.config.seq_len {
+        steps = loaded.model.config.seq_len;
+    }
+    let prompt: Vec<u8> = if args.len() > 2 { args[2].clone() } else { Vec::new() };
+    let prompt_tokens = loaded.tokenizer.encode(prompt.as_slice(), true)?;
+    if prompt_tokens.is_empty() {
+        return Err("tokenizer produced an empty prompt".to_string());
+    }
+    if prompt_tokens.len() > steps {
+        return Err("prompt is longer than STEPS; increase STEPS or shorten the prompt".to_string());
+    }
+    let mut token = prompt_tokens[0];
+    let mut position = 0usize;
+    let mut first = 0usize;
+    while position < steps {
+        if token >= loaded.tokenizer.vocab_size() {
+            return Err(format!("token {} is outside the model vocabulary", token));
+        }
+        transformer::forward(&mut loaded.model, token, position);
+        let next = if position + 1 < prompt_tokens.len() {
+            prompt_tokens[position + 1]
+        } else {
+            math::argmax(loaded.model.state.logits.as_slice())
+        };
+        position += 1;
+        if next == loaded.tokenizer.eos() {
+            break;
+        }
+        let piece = gguf::printable(loaded.tokenizer.decode(token, next)?);
+        output.write(piece.as_slice());
+        token = next;
+        if first == 0 {
+            first = now(clock);
+        }
+    }
+    output.write(b"\n");
+    let finished = now(clock);
+    let mut report = format!("load_ms {}\n", (loaded_at - started) / 1000000);
+    if position > 1 && finished > first {
+        let micros = (finished - first) / 1000;
+        report.push_str(format!("decode_tokens {} decode_us {}\n", position - 1, micros).as_str());
+    }
+    Ok(report)
+}
+
+#[authority(world_arg_count, world_arg_len, world_arg_copy, read_directory_open, file_read, file_close, directory_close, clock_read, stdout_write, stderr_write)]
+pub fn main(mut arguments: Arguments, mut models: ReadDirectory, mut clock: Clock, mut output: Stdout, mut errors: Stderr) {
+    let args = arguments.args();
+    match generate(&mut models, &mut clock, &mut output, &args) {
+        Ok(report) => errors.write(report.as_bytes()),
+        Err(problem) => errors.write(format!("llama-gguf: {}\n", problem).as_bytes()),
+    }
+}

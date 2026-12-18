@@ -1,0 +1,149 @@
+//! Embedded library roots share ordinary declaration and import resolution.
+use super::*;
+
+impl Resolver<'_> {
+    pub(super) fn core_prelude(&self, scope: ModuleId) -> bool {
+        self.program.core_prelude(module_scope(self.program, scope))
+    }
+
+    pub(super) fn library_declarations(&mut self) -> Vec<(usize, Diagnostic)> {
+        let mut problems = Vec::new();
+        for index in 0usize..self.program.uses.len() {
+            let Some(krate) = self.program.uses[index].library_crate else { continue; };
+            let import = self.program.uses[index].clone();
+            if !self.modules.contains_key(&krate.module().to_string()) {
+                problems.push((index, Diagnostic::new(import.span, "E_NAME",
+                    &format!("embedded crate {} is unavailable", import.path))));
+                continue;
+            }
+            if import.alias == "_" { continue; }
+            let module = *self.modules.get(&import.module).unwrap();
+            let owner = self.import_scopes.import_owner(&import, module);
+            let key = (owner, import.alias.clone(), Namespace::Type);
+            if self.names.contains_key(&key) {
+                problems.push((index, Diagnostic::new(import.span, "E_NAME",
+                    &format!("duplicate declaration: {}", import.alias))));
+                continue;
+            }
+            let binding = self.library_import_binding(index, module, krate.module());
+            self.names.insert(key, binding);
+        }
+        problems
+    }
+
+    pub(super) fn library_import_binding(&mut self, index: usize, module: ModuleId, target: &str) -> Binding {
+        let import = &self.program.uses[index];
+        let existing = self.library_imports.get(&index).copied();
+        let declaration = if let Some(id) = existing { id } else {
+            let id = self.declarations.len();
+            self.declarations.push(Declaration { name: qualified(&import.module, &import.alias),
+                scope: module, item: Item::Use(index), public: import.public, span: import.span });
+            self.library_imports.insert(index, id);
+            id
+        };
+        Binding { declaration, target: target.to_string(), scope: module,
+            public: if import.library_crate.is_some() { import.public } else { Visibility::Public },
+            glob: false, ambiguous: false, import: Some(index), semantic_alias: import.explicit_alias }
+    }
+
+    pub(super) fn declared_library(&self, scope: ModuleId, name: &str,
+        reads: &mut Option<Vec<LookupRead>>) -> Option<Binding> {
+        let root = self.program.scopes[module_scope(self.program, scope)].crate_root;
+        let binding = self.lookup(root, name, Namespace::Type)?;
+        let Item::Use(index) = self.declarations[binding.declaration].item else { return None; };
+        if binding.import != Some(index) || self.program.uses[index].library_crate.is_none() {
+            return None;
+        }
+        self.path_read(root, name, Namespace::Type, reads)
+    }
+
+    pub(super) fn defer_library_fallback(&self, scope: ModuleId, name: &str, span: Span) -> Result<()> {
+        if crate::syntax::macros::imports::external_shadow(self.program, scope, name, span)?.is_some() {
+            return Err(Diagnostic::new(span, "E_NAME",
+                "external crate lookup depends on an unresolved ordinary import"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn library_path_read(&self, owner: ModuleId, name: &str, namespace: Namespace,
+        core_only: bool, reads: &mut Option<Vec<LookupRead>>) -> Option<Binding> {
+        let mut binding = self.path_read(owner, name, namespace, reads)?;
+        // The source library historically shares its borrow module with core.
+        // Carry the core view through aliases so alloc-only items cannot leak
+        // through an alias or glob in a crate that opted into core-only lookup.
+        if core_only && name == "borrow" && self.program.scopes[owner].path == "$std::core"
+            && binding.target == "$std::borrow" {
+            binding.target = "$std::core::borrow".to_string();
+        }
+        Some(binding)
+    }
+
+    pub(super) fn implicit_library(&self, scope: ModuleId, name: &str) -> Option<LibraryCrate> {
+        match name {
+            "core" => Some(LibraryCrate::Core),
+            "std" if !self.core_prelude(scope) => Some(LibraryCrate::Std),
+            _ => None,
+        }
+    }
+
+    pub(super) fn binding_module(&self, binding: &Binding) -> Option<ModuleId> {
+        match self.declarations[binding.declaration].item {
+            Item::Module(index) => Some(self.program.modules[index].scope),
+            Item::Use(index) => {
+                let krate = self.program.uses[index].library_crate?;
+                self.modules.get(&krate.module().to_string()).copied()
+            }
+            _ => None,
+        }
+    }
+}
+
+// The ordinary declarations for these traits live in the shared source library.
+// Rust's allocation and other std prelude extensions are omitted.
+pub(super) fn core_prelude_name(name: &str) -> bool {
+    matches!(name, "Default" | "AsRef" | "From" | "Into" | "Option" | "Result" | "Iterator"
+        | "IntoIterator" | "FromIterator" | "DoubleEndedIterator" | "ExactSizeIterator" | "Extend")
+}
+
+pub(super) fn core_borrow_name(name: &str) -> bool {
+    matches!(name, "Borrow" | "BorrowMut")
+}
+
+pub(super) fn library_intrinsic(owner: &str, tail: &str) -> Option<Resolved> {
+    let alloc = owner == "$std::alloc";
+    let std = owner == "$std";
+    let core = owner == "$std::core";
+    let name = match tail {
+        "vec::Vec" if std || alloc => "Vec",
+        "boxed::Box" if std || alloc => "Box",
+        "fmt::__velvalia_invoke" if std => "std::fmt::__velvalia_invoke",
+        "mem::replace" if std => "std::mem::replace",
+        "mem::drop" if std => "std::mem::drop",
+        "thread::scope" if std => "std::thread::scope",
+        // The core re-export resolves to the source wrapper, which calls this intrinsic.
+        "str::from_utf8" if std => "std::str::from_utf8",
+        "char::from_u32" if std || core => "std::char::from_u32",
+        "mem::size_of" if std || core => SCALAR_SIZE_OF,
+        "marker::Sized" if std || core => "Sized",
+        "marker::Copy" if std || core => "Copy",
+        "marker::Clone" | "clone::Clone" if std || core => "Clone",
+        "marker::Send" if std || core => "Send",
+        "marker::Sync" if std || core => "Sync",
+        "cmp::PartialEq" if std || core => "PartialEq",
+        "cmp::Eq" if std || core => "Eq",
+        "cmp::PartialOrd" if std || core => "PartialOrd",
+        "cmp::Ord" if std || core => "Ord",
+        _ => {
+            if (std || alloc) && tail.starts_with("vec::Vec::") { return Some(Resolved::intrinsic(tail[5..].to_string())); }
+            if (std || alloc) && tail.starts_with("boxed::Box::") { return Some(Resolved::intrinsic(tail[7..].to_string())); }
+            if owner == "$std::alloc::vec" && (tail == "Vec" || tail.starts_with("Vec::"))
+                || owner == "$std::alloc::boxed" && (tail == "Box" || tail.starts_with("Box::")) {
+                return Some(Resolved { name: tail.to_string(), binding: None,
+                    importable_intrinsic: true, intrinsic_source: None });
+            }
+            return None;
+        }
+    };
+    Some(Resolved { name: name.to_string(), binding: None,
+        importable_intrinsic: alloc, intrinsic_source: None })
+}

@@ -1,0 +1,262 @@
+//! Interior mutation: an independent model of the sealed cell transitions.
+//! A payload is its own storage root, so loans on the enclosing owner never
+//! freeze it. An acquired guard leases that root through an ordinary loan,
+//! which keeps every derived view below the guard's lifetime.
+use super::*;
+
+impl<H: Host> Interpreter<'_, H> {
+    /// The refcell type, payload type and exclusivity declared by a guard type.
+    pub(super) fn guard_types(&self, ty: usize) -> Result<(usize, usize, bool), RunError> {
+        let TypeKind::Guard { reference, mutable } = self.kind(ty)? else {
+            return Err(self.invalid("dereference requires a guard"));
+        };
+        let TypeKind::Ref { inner: cell, mutable: false } = self.kind(*reference)? else {
+            return Err(self.invalid("guard leaf is not a shared reference"));
+        };
+        let TypeKind::RefCell { inner } = self.kind(*cell)? else {
+            return Err(self.invalid("guard does not address a refcell"));
+        };
+        Ok((*cell, *inner, *mutable))
+    }
+    fn payload_access(&self, payload: Location, ty: usize) -> Access {
+        Access {
+            callable: Slot::none(),
+            witness: Slot::none(),
+            extent: Span::none(),
+            cell: payload,
+            ty,
+            permissions: Vec::new(),
+            writable: true,
+        }
+    }
+    /// Payload storage reached through the guard held at `access`.
+    pub(super) fn guard_access(&self, access: &Access) -> Result<Access, RunError> {
+        let (cell_ty, payload_ty, exclusive) = self.guard_types(access.ty)?;
+        self.access(access, false, true)?;
+        let Value::Guard(guard) = self.value(access.cell)? else {
+            return Err(self.invalid("guard storage holds another value"));
+        };
+        let (cell, lease) = (&guard.cell, &guard.lease);
+        let owner = self.reference_access(cell)?;
+        if owner.ty != cell_ty || lease.mutable != exclusive || lease.referent != payload_ty {
+            return Err(self.invalid("guard differs from its declared type"));
+        }
+        let Value::RefCell { payload, .. } = self.value(owner.cell)? else {
+            return Err(self.invalid("guard does not address refcell storage"));
+        };
+        if *payload != lease.target {
+            return Err(self.invalid("guard lease addresses another payload"));
+        }
+        let next = self.reference_access(lease)?;
+        let mut result = access.clone();
+        // An exclusive guard lends a writable payload only through a writable
+        // path to the guard itself. The lease joins the carrier's permissions.
+        result.writable = exclusive && access.writable;
+        result.permissions.extend_from_slice(&next.permissions);
+        result.cell = next.cell;
+        result.ty = payload_ty;
+        result.extent = Span::none();
+        result.callable = Slot::none();
+        result.witness = Slot::none();
+        Ok(result)
+    }
+    /// Destroy a guard: its lease must have no surviving view, and the borrow
+    /// word must be in the state this guard's acquisition left.
+    pub(super) fn release_guard(&mut self, cell: &Reference, lease: &Reference) -> Result<(), RunError> {
+        let unshared = match self.loans.get(&lease.tag) {
+            Some(loan) => {
+                loan.identity == lease.identity
+                    && loan.target == lease.target
+                    && loan.holders == 1
+                    && loan.children == 0
+            }
+            None => false,
+        };
+        if !unshared {
+            return Err(self.error(
+                InterpreterError::ConflictingAccess,
+                "guard released while a view of its payload is live",
+            ));
+        }
+        self.release_reference(lease)?;
+        let owner = self.reference_access(cell)?;
+        let (word, payload) = match self.value(owner.cell)? {
+            Value::RefCell { word, payload } => (*word, *payload),
+            _ => return Err(self.invalid("guard does not address refcell storage")),
+        };
+        if payload != lease.target {
+            return Err(self.invalid("guard lease addresses another payload"));
+        }
+        let next = if lease.mutable {
+            if word != -1i64 {
+                return Err(self.invalid("exclusive guard released from a word that is not exclusive"));
+            }
+            0i64
+        } else {
+            if word <= 0i64 {
+                return Err(self.invalid("shared guard released from a word without readers"));
+            }
+            word - 1i64
+        };
+        self.cells[owner.cell.index].value = Some(Value::RefCell { word: next, payload });
+        self.release_reference(cell)
+    }
+    /// Shared access to the cell storage addressed by the first argument.
+    fn cell_storage(&self, values: &[(usize, Value)]) -> Result<Access, RunError> {
+        let reference = match values.first() {
+            Some((ty, Value::Reference(reference))) => {
+                if !matches!(self.kind(*ty)?, TypeKind::Ref { mutable: false, .. }) {
+                    return Err(self.invalid("cell operation requires a shared reference"));
+                }
+                reference
+            }
+            _ => return Err(self.invalid("cell operation requires a reference")),
+        };
+        let access = self.reference_access(reference)?;
+        self.access(&access, false, true)?;
+        Ok(access)
+    }
+    fn plain_cell(&self, values: &[(usize, Value)]) -> Result<(Location, usize), RunError> {
+        let access = self.cell_storage(values)?;
+        match (self.kind(access.ty)?, self.value(access.cell)?) {
+            (TypeKind::Cell { inner }, Value::Cell(payload)) => Ok((*payload, *inner)),
+            _ => Err(self.invalid("cell operation requires cell storage")),
+        }
+    }
+    fn acquisition_guard(&self, ty: usize) -> Result<usize, RunError> {
+        let TypeKind::Enum { variants, copy: false, .. } = self.kind(ty)? else {
+            return Err(self.invalid("acquisition requires an affine optional guard"));
+        };
+        if variants.len() != 2
+            || variants[0].name != "None"
+            || !variants[0].fields.is_empty()
+            || variants[1].name != "Some"
+            || variants[1].fields.len() != 1
+        {
+            return Err(self.invalid("acquisition result shape differs"));
+        }
+        Ok(variants[1].fields[0].ty)
+    }
+    pub(super) fn cell_intrinsic(
+        &mut self,
+        destination: usize,
+        name: ir::IntrinsicOp,
+        values: &mut Vec<(usize, Value)>,
+    ) -> Result<Value, RunError> {
+        match name {
+            ir::IntrinsicOp::CellNew if values.len() == 1 => {
+                let (ty, value) = values.pop().unwrap();
+                let counted = match self.kind(destination)? {
+                    TypeKind::Cell { inner } if *inner == ty => false,
+                    TypeKind::RefCell { inner } if *inner == ty => true,
+                    _ => return Err(self.invalid("cell_new result is not a cell of its argument")),
+                };
+                let payload = self.allocate(ty, Some(value), false)?;
+                if counted {
+                    Ok(Value::RefCell { word: 0i64, payload })
+                } else {
+                    Ok(Value::Cell(payload))
+                }
+            }
+            ir::IntrinsicOp::CellIntoInner if values.len() == 1 => {
+                let (ty, value) = values.pop().unwrap();
+                let inner = match self.kind(ty)? {
+                    TypeKind::Cell { inner } | TypeKind::RefCell { inner } => *inner,
+                    _ => return Err(self.invalid("cell_into_inner requires a cell")),
+                };
+                let (payload, word) = match value {
+                    Value::Cell(payload) => (payload, 0i64),
+                    Value::RefCell { word, payload } => (payload, word),
+                    _ => return Err(self.invalid("cell_into_inner requires cell storage")),
+                };
+                if inner != destination || self.cell(payload)?.ty != inner {
+                    return Err(self.invalid("cell_into_inner result type differs"));
+                }
+                if word != 0i64 {
+                    return Err(self.error(
+                        InterpreterError::ConflictingAccess,
+                        "refcell consumed while borrowed",
+                    ));
+                }
+                let access = self.payload_access(payload, inner);
+                let result = self.take(&access)?;
+                self.release(payload)?;
+                Ok(result)
+            }
+            ir::IntrinsicOp::CellGet if values.len() == 1 => {
+                let (payload, inner) = self.plain_cell(values)?;
+                if inner != destination {
+                    return Err(self.invalid("cell_get result type differs"));
+                }
+                let access = self.payload_access(payload, inner);
+                self.copy_value(&access)
+            }
+            ir::IntrinsicOp::CellReplace if values.len() == 2 => {
+                let (payload, inner) = self.plain_cell(values)?;
+                if inner != destination || values[1].0 != inner {
+                    return Err(self.invalid("cell_replace signature differs"));
+                }
+                let access = self.payload_access(payload, inner);
+                let old = self.take(&access)?;
+                let (_, replacement) = values.pop().unwrap();
+                self.put(payload, replacement)?;
+                Ok(old)
+            }
+            ir::IntrinsicOp::RefCellTryBorrow | ir::IntrinsicOp::RefCellTryBorrowMut
+                if values.len() == 1 =>
+            {
+                let exclusive = name == ir::IntrinsicOp::RefCellTryBorrowMut;
+                let guard = self.acquisition_guard(destination)?;
+                let (cell_ty, payload_ty, declared) = self.guard_types(guard)?;
+                let leaf = match self.kind(guard)? {
+                    TypeKind::Guard { reference, .. } => *reference,
+                    _ => return Err(self.invalid("acquisition result is not a guard")),
+                };
+                let owner = self.cell_storage(values)?;
+                if owner.ty != cell_ty || declared != exclusive || leaf != values[0].0 {
+                    return Err(self.invalid("acquisition signature differs"));
+                }
+                let (word, payload) = match self.value(owner.cell)? {
+                    Value::RefCell { word, payload } => (*word, *payload),
+                    _ => return Err(self.invalid("acquisition requires refcell storage")),
+                };
+                // Same transitions as the native route, including the reader
+                // count's upper bound.
+                let next = if exclusive {
+                    if word == 0i64 { Some(-1i64) } else { None }
+                } else if word >= 0i64 && word < 9223372036854775807i64 {
+                    Some(word + 1i64)
+                } else {
+                    None
+                };
+                let next = match next {
+                    Some(next) => next,
+                    None => {
+                        return Ok(Value::Aggregate {
+                            variant: Some(0),
+                            fields: Vec::new(),
+                        });
+                    }
+                };
+                let access = self.payload_access(payload, payload_ty);
+                let lease = match self.borrow(&access, payload_ty, exclusive)? {
+                    Value::Reference(lease) => lease,
+                    _ => return Err(self.invalid("payload lease is not a reference")),
+                };
+                self.cells[owner.cell.index].value = Some(Value::RefCell { word: next, payload });
+                let cell = match values.pop() {
+                    Some((_, Value::Reference(cell))) => cell,
+                    _ => return Err(self.invalid("acquisition requires a reference")),
+                };
+                let value = Value::Guard(Box::new(GuardValue { cell, lease }));
+                self.validate_value(guard, &value)?;
+                let field = self.allocate(guard, Some(value), false)?;
+                Ok(Value::Aggregate {
+                    variant: Some(1),
+                    fields: vec![field],
+                })
+            }
+            _ => Err(self.invalid("invalid cell intrinsic or signature")),
+        }
+    }
+}

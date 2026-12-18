@@ -1,0 +1,172 @@
+//! Byte-pair tokenizer for the llama2.c `tokenizer.bin` format.
+//!
+//! Layout (little-endian): u32 maximum piece length, then for each of the
+//! model's vocabulary entries an f32 merge score, an i32 byte length and the
+//! piece bytes. Token 1 is BOS; byte-fallback pieces `<0xHH>` start at id 3.
+
+use std::collections::BTreeMap;
+
+pub struct Tokenizer {
+    pub pieces: Vec<Vec<u8>>,
+    pub scores: Vec<f32>,
+    pub index: BTreeMap<Vec<u8>, usize>,
+}
+
+pub const BOS: usize = 1;
+
+#[authority()]
+fn word(bytes: &[u8], at: usize) -> Result<u32, String> {
+    if at + 4 > bytes.len() {
+        return Err(format!("tokenizer: truncated at byte {}", at));
+    }
+    Ok((bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24))
+}
+
+/// Parses `vocab_size` pieces from the tokenizer file bytes.
+#[authority()]
+pub fn parse(bytes: &[u8], vocab_size: usize) -> Result<Tokenizer, String> {
+    let mut at = 4usize;
+    word(bytes, 0)?;
+    let mut pieces: Vec<Vec<u8>> = Vec::new();
+    let mut scores: Vec<f32> = Vec::new();
+    let mut index: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut id = 0usize;
+    while id < vocab_size {
+        let score = f32::from_bits(word(bytes, at)?);
+        let length = word(bytes, at + 4)? as usize;
+        at += 8;
+        if length > bytes.len() - at {
+            return Err(format!("tokenizer: piece {} overruns the file", id));
+        }
+        let piece = bytes[at..at + length].to_vec();
+        at += length;
+        if !index.contains_key(&piece) {
+            index.insert(piece.clone(), id);
+        }
+        pieces.push(piece);
+        scores.push(score);
+        id += 1;
+    }
+    Ok(Tokenizer { pieces, scores, index })
+}
+
+#[authority()]
+fn lookup(tokenizer: &Tokenizer, piece: &Vec<u8>) -> Option<usize> {
+    match tokenizer.index.get(piece) {
+        Some(id) => Some(*id),
+        None => None,
+    }
+}
+
+/// Encodes text: optional BOS, a dummy-prefix space, one token per UTF-8
+/// character (or its bytes as fallback tokens), then greedy highest-score merges.
+#[authority()]
+pub fn encode(tokenizer: &Tokenizer, text: &[u8], bos: bool) -> Vec<usize> {
+    let mut tokens: Vec<usize> = Vec::new();
+    if bos {
+        tokens.push(BOS);
+    }
+    if !text.is_empty() {
+        let space = vec![b' '];
+        if let Some(id) = lookup(tokenizer, &space) {
+            tokens.push(id);
+        }
+    }
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut end = start + 1;
+        while end < text.len() && (text[end] & 0xc0) == 0x80 && end - start < 4 {
+            end += 1;
+        }
+        let character = text[start..end].to_vec();
+        match lookup(tokenizer, &character) {
+            Some(id) => tokens.push(id),
+            None => {
+                let mut i = start;
+                while i < end {
+                    tokens.push(text[i] as usize + 3);
+                    i += 1;
+                }
+            }
+        }
+        start = end;
+    }
+    loop {
+        let mut best_score = -1e10f32;
+        let mut best: Option<(usize, usize)> = None;
+        let mut i = 0usize;
+        while i + 1 < tokens.len() {
+            let mut pair = tokenizer.pieces[tokens[i]].clone();
+            pair.extend_from_slice(tokenizer.pieces[tokens[i + 1]].as_slice());
+            if let Some(id) = lookup(tokenizer, &pair) {
+                if tokenizer.scores[id] > best_score {
+                    best_score = tokenizer.scores[id];
+                    best = Some((i, id));
+                }
+            }
+            i += 1;
+        }
+        match best {
+            Some((at, id)) => {
+                tokens[at] = id;
+                tokens.remove(at + 1);
+            }
+            None => break,
+        }
+    }
+    tokens
+}
+
+#[authority()]
+fn hex(byte: u8) -> Option<u8> {
+    if byte >= b'0' && byte <= b'9' {
+        Some(byte - b'0')
+    } else if byte >= b'a' && byte <= b'f' {
+        Some(byte - b'a' + 10)
+    } else if byte >= b'A' && byte <= b'F' {
+        Some(byte - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+/// The bytes that `token` contributes after `previous`: a leading space is
+/// dropped right after BOS, and `<0xHH>` pieces stand for the raw byte HH.
+#[authority()]
+pub fn decode(tokenizer: &Tokenizer, previous: usize, token: usize) -> Vec<u8> {
+    let piece = tokenizer.pieces[token].as_slice();
+    let mut from = 0usize;
+    if previous == BOS && !piece.is_empty() && piece[0] == b' ' {
+        from = 1;
+    }
+    let text = &piece[from..];
+    if text.len() >= 4 && text[0] == b'<' && text[1] == b'0' && text[2] == b'x' {
+        if let Some(high) = hex(text[3]) {
+            let value = if text.len() >= 5 {
+                match hex(text[4]) {
+                    Some(low) => high * 16 + low,
+                    None => high,
+                }
+            } else {
+                high
+            };
+            return vec![value];
+        }
+    }
+    text.to_vec()
+}
+
+/// Drops a lone byte that is neither printable ASCII nor whitespace, so raw
+/// control or partial UTF-8 bytes never reach the terminal on their own.
+#[authority()]
+pub fn printable(piece: Vec<u8>) -> Vec<u8> {
+    if piece.len() == 1 {
+        let byte = piece[0];
+        let visible = byte >= 0x20 && byte < 0x7f;
+        let space = byte == b' ' || (byte >= 0x09 && byte <= 0x0d);
+        if !visible && !space {
+            return Vec::new();
+        }
+    }
+    piece
+}

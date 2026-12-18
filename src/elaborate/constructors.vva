@@ -1,0 +1,398 @@
+//! Constructors use the resolved nominal declaration, including transparent aliases.
+use super::{Builder, Result, a, err, ir};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) struct ConstructorTarget {
+    pub(super) declaration: a::DeclarationId,
+    pub(super) substitutions: BTreeMap<String, usize>,
+    expected: Option<usize>,
+    alias: Option<(usize, BTreeMap<String, usize>)>,
+}
+
+fn parameters(source: &a::Program, declaration: a::DeclarationId) -> Vec<a::GenericParam> {
+    match source.declarations[declaration].item {
+        a::Item::Struct(index) => source.structs[index].generics.clone(),
+        a::Item::Enum(index) => source.enums[index].generics.clone(),
+        a::Item::Alias(index) => source.aliases[index].generics.clone(),
+        _ => Vec::new(),
+    }
+}
+
+impl Builder<'_, '_> {
+    fn constructor_type_arguments(&self, arguments: &[a::TypeId]) -> Vec<a::TypeId> {
+        let mut types = Vec::new();
+        for id in arguments {
+            if !matches!(&self.compiler.source.types[*id].kind, a::Type::Path(path) if path.name.starts_with('\''))
+            {
+                types.push(*id);
+            }
+        }
+        types
+    }
+
+    /// Preserve the distinction between a source coercion context and a type
+    /// discovered from the operands. A generic T inferred to be &mut U still
+    /// moves its first operand; it does not grant an automatic reborrow.
+    pub(super) fn constructor_argument(
+        &mut self,
+        expression: a::ExprId,
+        declared: a::TypeId,
+        inferred: &BTreeMap<String, usize>,
+        context: &mut BTreeMap<String, usize>,
+    ) -> Result<(usize, usize)> {
+        let hint = self.compiler.resolve_if_known(declared, inferred)?;
+        let mut expected = self.compiler.resolve_if_known(declared, context)?;
+        if expected.is_none() && self.declared_reference_shape(declared, context) {
+            expected = hint;
+        }
+        let value = self.expr_with_inference(expression, expected, hint)?;
+        self.infer_type(declared, value.1, context)?;
+        Ok(value)
+    }
+
+    pub(super) fn infer_constructor_hint(
+        &mut self, declared: a::TypeId, hint: usize, substitutions: &mut BTreeMap<String, usize>,
+    ) -> Result<()> {
+        if matches!(self.compiler.types[hint].kind, ir::TypeKind::Box { .. }) {
+            if let Some(ty) = self.compiler.resolve_if_known(declared, substitutions)? {
+                if matches!(self.compiler.types[ty].kind, ir::TypeKind::Box { inner }
+                    if matches!(self.compiler.types[inner].kind, ir::TypeKind::Dyn { .. })) {
+                    // The concrete initializer is coerced at the known field type.
+                    return Ok(());
+                }
+            }
+        }
+        self.infer_type(declared, hint, substitutions)
+    }
+
+    /// Transparent aliases preserve the outer reference constructor even when
+    /// its referent is still generic. Each alias has its own lexical environment.
+    pub(super) fn declared_reference_shape(
+        &self,
+        mut ty: a::TypeId,
+        substitutions: &BTreeMap<String, usize>,
+    ) -> bool {
+        let mut environments: Vec<BTreeMap<String, (a::TypeId, usize)>> = vec![BTreeMap::new()];
+        let mut environment = 0;
+        loop {
+            match &self.compiler.source.types[ty].kind {
+                a::Type::Ref { .. } => return true,
+                a::Type::Path(path) => {
+                    if path.declaration.is_none() {
+                        if let Some((next, scope)) = environments[environment].get(&path.name) {
+                            ty = *next;
+                            environment = *scope;
+                            continue;
+                        }
+                        return substitutions.get(&path.name).is_some_and(|ty| {
+                            matches!(
+                                self.compiler.types[*ty].kind,
+                                super::ir::TypeKind::Ref { .. }
+                            )
+                        });
+                    }
+                    let a::Item::Alias(index) =
+                        self.compiler.source.declarations[path.declaration.unwrap()].item
+                    else {
+                        return false;
+                    };
+                    let alias = &self.compiler.source.aliases[index];
+                    let arguments = self.constructor_type_arguments(&path.args);
+                    let mut bindings: BTreeMap<String, (a::TypeId, usize)> = BTreeMap::new();
+                    let mut argument = 0;
+                    for parameter in &alias.generics {
+                        if !parameter.lifetime && argument < arguments.len() {
+                            bindings
+                                .insert(parameter.name.clone(), (arguments[argument], environment));
+                            argument += 1;
+                        }
+                    }
+                    environments.push(bindings);
+                    environment = environments.len() - 1;
+                    ty = alias.ty;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    pub(super) fn nominal_declaration(&self, ty: usize, span: a::Span) -> Result<a::DeclarationId> {
+        let (name, _) = self.compiler.applications.get(&ty).ok_or_else(|| {
+            err(
+                span,
+                "E_TYPE",
+                "constructor requires a nominal struct or enum",
+            )
+        })?;
+        self.compiler
+            .declaration_names
+            .get(name)
+            .copied()
+            .ok_or_else(|| err(span, "E_TYPE", "nominal declaration identity is missing"))
+    }
+
+    fn constructor_arguments(
+        &mut self,
+        declaration: a::DeclarationId,
+        arguments: &[a::TypeId],
+        environment: &BTreeMap<String, usize>,
+        infer_omitted: bool,
+        span: a::Span,
+    ) -> Result<BTreeMap<String, usize>> {
+        let mut filtered = Vec::new();
+        for parameter in parameters(self.compiler.source, declaration) {
+            if !parameter.lifetime {
+                filtered.push(parameter);
+            }
+        }
+        let parameters = filtered;
+        let arguments = self.constructor_type_arguments(arguments);
+        if infer_omitted && arguments.is_empty() { return Ok(BTreeMap::new()); }
+        let mut valid = arguments.len() <= parameters.len();
+        for index in arguments.len()..parameters.len() {
+            if parameters[index].default.is_none() { valid = false; }
+        }
+        if !valid {
+            return Err(err(
+                span,
+                "E_TYPE",
+                "wrong number of constructor type arguments",
+            ));
+        }
+        let mut bindings = BTreeMap::new();
+        for index in 0..parameters.len() {
+            let parameter = &parameters[index];
+            let value = if index < arguments.len() {
+                if parameter.constant && !matches!(self.compiler.source.types[arguments[index]].kind, a::Type::Infer) {
+                    Some(self.compiler.generic_argument(arguments[index], true, environment)?)
+                } else { self.compiler.resolve_if_known(arguments[index], environment)? }
+            } else {
+                self.compiler.resolve_if_known(parameter.default.unwrap(), &bindings)?
+            };
+            if let Some(ty) = value {
+                bindings.insert(parameter.name.clone(), ty);
+            }
+        }
+        Ok(bindings)
+    }
+
+    fn constrain_constructor(
+        &self,
+        declaration: a::DeclarationId,
+        ty: usize,
+        substitutions: &mut BTreeMap<String, usize>,
+        span: a::Span,
+    ) -> Result<()> {
+        if self.nominal_declaration(ty, span)? != declaration {
+            return Err(err(
+                span,
+                "E_TYPE",
+                "constructor names a different declaration",
+            ));
+        }
+        let (_, arguments) = self.compiler.applications.get(&ty).unwrap();
+        let mut argument_index = 0;
+        for parameter in parameters(self.compiler.source, declaration) {
+            if parameter.lifetime || argument_index >= arguments.len() {
+                continue;
+            }
+            let argument = &arguments[argument_index];
+            argument_index += 1;
+            if substitutions
+                .get(&parameter.name)
+                .is_some_and(|previous| previous != argument)
+            {
+                return Err(err(
+                    span,
+                    "E_TYPE",
+                    "constructor type arguments differ from expected type",
+                ));
+            }
+            substitutions.insert(parameter.name.clone(), *argument);
+        }
+        Ok(())
+    }
+
+    pub(super) fn constrain_constructor_from_type(
+        &mut self,
+        target: &mut ConstructorTarget,
+        ty: usize,
+        span: a::Span,
+    ) -> Result<()> {
+        self.constrain_constructor(target.declaration, ty, &mut target.substitutions, span)
+    }
+
+    pub(super) fn constructor_target(
+        &mut self,
+        path: &a::Path,
+        expected: Option<usize>,
+        span: a::Span,
+    ) -> Result<Option<ConstructorTarget>> {
+        let mut resolved = None;
+        let (mut declaration, mut substitutions) = if let Some(declaration) = path.declaration {
+            if !matches!(
+                self.compiler.source.declarations[declaration].item,
+                a::Item::Struct(_) | a::Item::Enum(_) | a::Item::Alias(_)
+            ) {
+                return Ok(None);
+            }
+            let caller = self.sub.clone();
+            let bindings =
+                self.constructor_arguments(declaration, &path.args, &caller, true, span)?;
+            (declaration, bindings)
+        } else if path.name == "Self" || path.name.starts_with("Self::") {
+            let ty = self
+                .sub
+                .get(&"Self".to_string())
+                .copied()
+                .ok_or_else(|| err(span, "E_TYPE", "Self has no concrete constructor type"))?;
+            resolved = Some(ty);
+            (self.nominal_declaration(ty, span)?, BTreeMap::new())
+        } else {
+            return Ok(None);
+        };
+        let alias =
+            if let a::Item::Alias(index) = self.compiler.source.declarations[declaration].item {
+                Some((index, substitutions.clone()))
+            } else {
+                None
+            };
+        let mut aliases = BTreeSet::new();
+        while let a::Item::Alias(index) = self.compiler.source.declarations[declaration].item {
+            if !aliases.insert(declaration) {
+                return Err(err(span, "E_RECURSION", "cyclic type alias constructor"));
+            }
+            let definition = self.compiler.source.aliases[index].clone();
+            if matches!(&self.compiler.source.types[definition.ty].kind,
+                a::Type::Path(path) if self.compiler.names.is_type_parameter(path, self.compiler.source.types[definition.ty].span))
+            {
+                if let Some(ty) = expected {
+                    if self
+                        .compiler
+                        .resolve_if_known(definition.ty, &substitutions)?
+                        .is_none()
+                    {
+                        self.infer_type(definition.ty, ty, &mut substitutions)?;
+                    }
+                }
+            }
+            if let Some(ty) = self
+                .compiler
+                .resolve_if_known(definition.ty, &substitutions)?
+            {
+                declaration = self.nominal_declaration(ty, span)?;
+                substitutions = BTreeMap::new();
+                resolved = Some(ty);
+                break;
+            }
+            let node = self.compiler.source.types[definition.ty].clone();
+            let a::Type::Path(target) = node.kind else {
+                return Err(err(
+                    span,
+                    "E_TYPE",
+                    "type alias does not name a constructible nominal type",
+                ));
+            };
+            let Some(next) = target.declaration else {
+                return Err(err(
+                    span,
+                    "E_TYPE",
+                    "type alias constructor target needs type arguments or an expected type",
+                ));
+            };
+            if !matches!(
+                self.compiler.source.declarations[next].item,
+                a::Item::Struct(_) | a::Item::Enum(_) | a::Item::Alias(_)
+            ) {
+                return Err(err(
+                    span,
+                    "E_TYPE",
+                    "type alias does not name a constructible nominal type",
+                ));
+            }
+            substitutions =
+                self.constructor_arguments(next, &target.args, &substitutions, false, node.span)?;
+            declaration = next;
+        }
+        if !self
+            .compiler
+            .names
+            .declaration_visible(self.scope, declaration)
+        {
+            return Err(err(
+                span,
+                "E_PRIVACY",
+                "type alias constructor targets a private declaration",
+            ));
+        }
+        if let Some(ty) = resolved {
+            self.constrain_constructor(declaration, ty, &mut substitutions, span)?;
+        }
+        Ok(Some(ConstructorTarget {
+            declaration,
+            substitutions,
+            expected,
+            alias,
+        }))
+    }
+
+    pub(super) fn constrain_constructor_target(
+        &self,
+        target: &mut ConstructorTarget,
+        span: a::Span,
+    ) -> Result<()> {
+        if let Some(ty) = target.expected {
+            self.constrain_constructor(target.declaration, ty, &mut target.substitutions, span)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_constructor(
+        &mut self,
+        target: ConstructorTarget,
+        span: a::Span,
+    ) -> Result<usize> {
+        let mut arguments = Vec::new();
+        for parameter in parameters(self.compiler.source, target.declaration) {
+            if parameter.lifetime { continue; }
+            let argument = target.substitutions.get(&parameter.name).copied()
+                .ok_or_else(|| err(span, "E_TYPE", "constructor type argument needs an annotation"))?;
+            arguments.push(argument);
+        }
+        let ty = self.compiler.nominal_type(target.declaration, arguments, span)?;
+        if target.expected.is_some_and(|expected| expected != ty) {
+            return Err(err(
+                span,
+                "E_TYPE",
+                "constructor result differs from expected type",
+            ));
+        }
+        if let Some((index, mut substitutions)) = target.alias {
+            let alias = self.compiler.source.aliases[index].clone();
+            self.infer_type(alias.ty, ty, &mut substitutions)?;
+            let mut missing = false;
+            for parameter in &alias.generics {
+                if !parameter.lifetime && !substitutions.contains_key(&parameter.name) {
+                    missing = true;
+                }
+            }
+            if missing {
+                return Err(err(
+                    span,
+                    "E_TYPE",
+                    "type alias argument needs an annotation",
+                ));
+            }
+            self.compiler.bounds(&alias.generics, &substitutions)?;
+            self.compiler.check_where_predicates(&alias.predicates, &substitutions)?;
+            if self.compiler.resolve(alias.ty, &substitutions)? != ty {
+                return Err(err(
+                    span,
+                    "E_TYPE",
+                    "inferred constructor fields differ from the type alias target; specify alias type arguments or annotate the field values",
+                ));
+            }
+        }
+        Ok(ty)
+    }
+}

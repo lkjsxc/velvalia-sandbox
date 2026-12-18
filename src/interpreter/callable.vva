@@ -1,0 +1,283 @@
+//! Independent validation of shared callable descriptors and authority contracts.
+use super::*;
+impl<H: Host> Interpreter<'_, H> {
+    pub(super) fn callable_target(&self, reference: &Reference) -> Result<usize, RunError> {
+        let index = reference.callable.get().ok_or_else(|| self.invalid("callable has no target"))?;
+        let TypeKind::Function { params, result, authority } = self.kind(reference.referent)? else {
+            return Err(self.invalid("callable reference has another referent"));
+        };
+        if reference.mutable || reference.extent.is_some() {
+            return Err(self.invalid("callable reference must be shared and not a sequence"));
+        }
+        let target = self.program.functions.get(index).ok_or_else(|| self.invalid("unknown callable target"))?;
+        if target.params != params.len() + 1usize || target.locals.len() < target.params || target.result != *result {
+            return Err(self.invalid("callable signature differs"));
+        }
+        let TypeKind::Ref { inner, mutable: false } = self.kind(target.locals[0].ty)? else {
+            return Err(self.invalid("callable environment is not shared"));
+        };
+        if *inner != self.cell(reference.target)?.ty || matches!(self.kind(*inner)?, TypeKind::Function { .. } | TypeKind::Dyn { .. } | TypeKind::Str | TypeKind::Slice { .. }) {
+            return Err(self.invalid("callable environment type differs or is not thin"));
+        }
+        for (at, ty) in params.iter().enumerate() {
+            if *ty != target.locals[at + 1usize].ty || matches!(self.kind(*ty)?, TypeKind::Function { .. } | TypeKind::Dyn { .. } | TypeKind::Str | TypeKind::Slice { .. }) {
+                return Err(self.invalid("callable parameter type differs or is unsized"));
+            }
+        }
+        let mut pending = vec![*result];
+        let mut seen = BTreeSet::new();
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) { continue; }
+            match self.kind(ty)? {
+                TypeKind::Ref { .. } | TypeKind::Slice { .. } | TypeKind::Guard { .. }
+                | TypeKind::Function { .. } | TypeKind::Dyn { .. } | TypeKind::Str => {
+                    return Err(self.invalid("callable result must be owned and sized"));
+                }
+                TypeKind::Struct { fields, .. } => { for field in fields { pending.push(field.ty); } }
+                TypeKind::Enum { variants, .. } => { for variant in variants { for field in &variant.fields { pending.push(field.ty); } } }
+                TypeKind::Box { inner } if matches!(self.kind(*inner)?, TypeKind::Dyn { .. }) => {}
+                TypeKind::Vec { inner } | TypeKind::Box { inner } | TypeKind::Array { inner, .. }
+                | TypeKind::Cell { inner } | TypeKind::RefCell { inner } => pending.push(*inner),
+                _ => {}
+            }
+        }
+        if self.program.destructors.iter().any(|entry| entry.1 == index) { return Err(self.invalid("destructor cannot be bound")); }
+        self.target_authority(index, authority)?;
+        Ok(index)
+    }
+    fn authority_set(&self, operations: &[String]) -> Result<(), RunError> {
+        for index in 0usize..operations.len() {
+            if !ir::authority_operation(&operations[index]) {
+                return Err(self.invalid("unknown operation in an authority contract"));
+            }
+            if index != 0usize && operations[index - 1usize].as_str() >= operations[index].as_str() {
+                return Err(self.invalid("authority contract operations are not sorted and distinct"));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn target_authority(&self, target: usize, allowed: &[String]) -> Result<(), RunError> {
+        let function = self.program.functions.get(target)
+            .ok_or_else(|| self.invalid("unknown authority target"))?;
+        let actual: &[String] = match &function.authority {
+            Some(bound) => &bound.operations,
+            None => self.authority_operations.get(target)
+                .ok_or_else(|| self.invalid("authority target has not been independently checked"))?,
+        };
+        for operation in actual {
+            if !allowed.contains(operation) {
+                return Err(self.invalid("callable target has capability effects beyond its interface authority"));
+            }
+        }
+        Ok(())
+    }
+    /// Independently collect complete owning cleanup. Borrowed references end
+    /// traversal; erased owned payloads consume their type's drop promise.
+    pub(super) fn authority_cleanup(
+        &self, first: usize, operations: &mut BTreeSet<String>, calls: &mut BTreeSet<usize>,
+    ) -> Result<(), RunError> {
+        let mut pending = vec![first];
+        let mut seen = BTreeSet::new();
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) { continue; }
+            for (owner, function) in &self.program.destructors {
+                if *owner == ty { calls.insert(*function); }
+            }
+            let operation = match self.kind(ty)? {
+                TypeKind::File | TypeKind::ReadFile => "file_close",
+                TypeKind::Directory | TypeKind::ReadDirectory => "directory_close",
+                TypeKind::Image => "image_close",
+                TypeKind::Channel => "channel_close",
+                TypeKind::Worker => "worker_kill_reap_close",
+                TypeKind::ReadRegion => "read_region_unmap_close",
+                TypeKind::ForeignCommand => "foreign_command_close",
+                TypeKind::ForeignSession => "foreign_session_kill_reap_close",
+                TypeKind::NullDevice => "null_device_close",
+                TypeKind::Listener => "listener_close",
+                TypeKind::Readiness => "readiness_close",
+                TypeKind::Stop => "stop_close",
+                TypeKind::Child => {
+                    operations.insert("child_terminate".to_string());
+                    "child_wait"
+                }
+                _ => "",
+            };
+            if !operation.is_empty() { operations.insert(operation.to_string()); }
+            match self.kind(ty)? {
+                TypeKind::Struct { fields, .. } => { for field in fields { pending.push(field.ty); } }
+                TypeKind::Enum { variants, .. } => {
+                    for variant in variants { for field in &variant.fields { pending.push(field.ty); } }
+                }
+                TypeKind::Array { inner, len } => { if *len != 0usize { pending.push(*inner); } }
+                TypeKind::Vec { inner } | TypeKind::Box { inner }
+                | TypeKind::Cell { inner } | TypeKind::RefCell { inner } => pending.push(*inner),
+                TypeKind::Dyn { drop_authority, .. } => {
+                    for operation in drop_authority { operations.insert(operation.clone()); }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn authority_place(&self, function: &ir::Function, place: &ir::Place) -> Result<usize, RunError> {
+        let mut ty = function.locals.get(place.local)
+            .ok_or_else(|| self.invalid("unknown authority cleanup local"))?.ty;
+        for projection in &place.projections {
+            ty = match (projection, self.kind(ty)?) {
+                (Projection::Deref, TypeKind::Ref { inner, .. } | TypeKind::Box { inner }) => *inner,
+                (Projection::Deref, TypeKind::Guard { reference, .. }) => {
+                    let (cell, _) = self.reference_type(*reference)?;
+                    let TypeKind::RefCell { inner } = self.kind(cell)? else {
+                        return Err(self.invalid("authority cleanup guard has no refcell"));
+                    };
+                    *inner
+                }
+                (Projection::Field(at), TypeKind::Struct { fields, .. }) =>
+                    fields.get(*at).ok_or_else(|| self.invalid("unknown authority cleanup field"))?.ty,
+                (Projection::Field(at), TypeKind::Array { inner, len }) if *at < *len => *inner,
+                (Projection::VariantField(tag, at), TypeKind::Enum { variants, .. }) =>
+                    variants.get(*tag).and_then(|variant| variant.fields.get(*at))
+                        .ok_or_else(|| self.invalid("unknown authority cleanup variant"))?.ty,
+                (Projection::Index(_), TypeKind::Array { inner, .. } | TypeKind::Slice { inner, .. }
+                    | TypeKind::Vec { inner }) => *inner,
+                _ => return Err(self.invalid("invalid authority cleanup projection")),
+            };
+        }
+        Ok(ty)
+    }
+    /// Compute host rows independently of the checker, then verify every
+    /// untrusted declaration. No broad-contract acceptance is cached.
+    pub(super) fn validate_authority(&mut self) -> Result<(), RunError> {
+        for ty in &self.program.types {
+            match &ty.kind {
+                TypeKind::Function { authority, .. } => self.authority_set(authority)?,
+                TypeKind::Dyn { slots, drop_authority } => {
+                    self.authority_set(drop_authority)?;
+                    for slot in slots { self.authority_set(&slot.authority)?; }
+                }
+                _ => {}
+            }
+        }
+        for function in &self.program.functions {
+            if let Some(bound) = &function.authority {
+                if bound.line == 0usize || bound.column == 0usize
+                    || !self.program.sources.is_empty() && bound.file >= self.program.sources.len() {
+                    return Err(self.invalid("invalid authority diagnostic location"));
+                }
+                self.authority_set(&bound.operations)?;
+            }
+        }
+        let mut operations: Vec<BTreeSet<String>> = Vec::new();
+        let mut callers: Vec<Vec<usize>> = vec![Vec::new(); self.program.functions.len()];
+        let mut pending = BTreeSet::new();
+        for (index, function) in self.program.functions.iter().enumerate() {
+            let mut direct = BTreeSet::new();
+            let mut calls = BTreeSet::new();
+            for instruction in &function.body {
+                match &instruction.op {
+                    Op::Call { function, .. } => { calls.insert(*function); }
+                    Op::Intrinsic { name, .. } => {
+                        if !name.pure() { direct.insert(name.as_str().to_string()); }
+                    }
+                    Op::Invoke { callee, .. } => {
+                        let local = function.locals.get(*callee)
+                            .ok_or_else(|| self.invalid("unknown authority invocation local"))?;
+                        let (signature, mutable) = self.reference_type(local.ty)?;
+                        let TypeKind::Function { authority, .. } = self.kind(signature)? else {
+                            return Err(self.invalid("authority invocation has no callable interface"));
+                        };
+                        if mutable { return Err(self.invalid("authority invocation requires a shared callable")); }
+                        for operation in authority { direct.insert(operation.clone()); }
+                    }
+                    Op::DynCall { callee, slot, .. } => {
+                        let local = function.locals.get(*callee)
+                            .ok_or_else(|| self.invalid("unknown authority dynamic local"))?;
+                        let (interface, mutable) = self.reference_type(local.ty)?;
+                        let TypeKind::Dyn { slots, .. } = self.kind(interface)? else {
+                            return Err(self.invalid("authority dynamic call has no interface"));
+                        };
+                        let slot = slots.get(*slot)
+                            .ok_or_else(|| self.invalid("unknown authority dynamic slot"))?;
+                        if mutable != slot.mutable { return Err(self.invalid("authority dynamic receiver mode differs")); }
+                        for operation in &slot.authority { direct.insert(operation.clone()); }
+                    }
+                    Op::Drop { place } | Op::DropIf { place } => {
+                        self.authority_cleanup(self.authority_place(function, place)?, &mut direct, &mut calls)?;
+                    }
+                    _ => {}
+                }
+            }
+            for target in calls {
+                if target >= self.program.functions.len() { return Err(self.invalid("unknown authority dependency")); }
+                callers[target].push(index);
+            }
+            operations.push(direct);
+            pending.insert(index);
+        }
+        while let Some(target) = pending.pop_first() {
+            let inherited = if let Some(bound) = &self.program.functions[target].authority {
+                let mut values: BTreeSet<String> = BTreeSet::new();
+                for operation in &bound.operations { values.insert(operation.clone()); }
+                values
+            } else { operations[target].clone() };
+            for caller in &callers[target] {
+                let mut changed = false;
+                for operation in &inherited { changed |= operations[*caller].insert(operation.clone()); }
+                if changed { pending.insert(*caller); }
+            }
+        }
+        for (index, function) in self.program.functions.iter().enumerate() {
+            if let Some(bound) = &function.authority {
+                for operation in &operations[index] {
+                    if !bound.operations.contains(operation) {
+                        let mut error = self.invalid(&format!("function {} exceeds declared authority: {}", function.name, operation));
+                        error.function = index; error.file = bound.file; error.line = bound.line;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        for operations in operations {
+            let mut row = Vec::new();
+            for operation in operations { row.push(operation); }
+            rows.push(row);
+        }
+        self.authority_operations = rows;
+        // Construction is an obligation even in an unused function. It is not
+        // an execution edge and cannot broaden a caller's authority summary.
+        for function in &self.program.functions {
+            for instruction in &function.body {
+                match instruction.op {
+                    Op::Bind { dst, function: target, .. } => {
+                        let local = function.locals.get(dst)
+                            .ok_or_else(|| self.invalid("unknown callable binding local"))?;
+                        let (signature, mutable) = self.reference_type(local.ty)?;
+                        let TypeKind::Function { authority, .. } = self.kind(signature)? else {
+                            return Err(self.invalid("callable binding has no interface"));
+                        };
+                        if mutable { return Err(self.invalid("callable binding requires a shared interface")); }
+                        self.target_authority(target, authority)?;
+                    }
+                    Op::DynBind { dst, witness, source } => {
+                        let witness = self.program.dyn_witnesses.get(witness)
+                            .ok_or_else(|| self.invalid("unknown dynamic binding witness"))?;
+                        let local = function.locals.get(dst)
+                            .ok_or_else(|| self.invalid("unknown dynamic binding local"))?;
+                        let source = function.locals.get(source)
+                            .ok_or_else(|| self.invalid("unknown dynamic binding source"))?;
+                        match (self.kind(local.ty)?, self.kind(source.ty)?) {
+                            (TypeKind::Box { inner }, TypeKind::Box { inner: payload })
+                                if witness.owned && *inner == witness.interface && *payload == witness.payload => {}
+                            (TypeKind::Ref { inner, mutable }, TypeKind::Ref { inner: payload, mutable: source_mutable })
+                                if !witness.owned && *inner == witness.interface && *payload == witness.payload && mutable == source_mutable => {}
+                            _ => return Err(self.invalid("dynamic binding mode or payload differs from its witness")),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,358 @@
+//! Independent dynamic-interface validation. No checker or native layout is used.
+use super::*;
+
+impl<H: Host> Interpreter<'_, H> {
+    fn dyn_sized(&self, first: usize) -> Result<(), RunError> {
+        let mut pending: Vec<(usize, Vec<usize>)> = vec![(first, Vec::new())];
+        while let Some((ty, mut ancestors)) = pending.pop() {
+            if ancestors.contains(&ty) { return Err(self.invalid("dynamic signature has recursive inline storage")); }
+            ancestors.push(ty);
+            match self.kind(ty)? {
+                TypeKind::Dyn { .. } | TypeKind::Function { .. } | TypeKind::Str | TypeKind::Slice { .. } =>
+                    return Err(self.invalid("dynamic signature has an unsized value")),
+                TypeKind::Struct { fields, .. } => {
+                    for field in fields { pending.push((field.ty, ancestors.clone())); }
+                }
+                TypeKind::Enum { variants, .. } => {
+                    for variant in variants { for field in &variant.fields { pending.push((field.ty, ancestors.clone())); } }
+                }
+                TypeKind::Array { inner, .. } | TypeKind::Cell { inner } | TypeKind::RefCell { inner } =>
+                    pending.push((*inner, ancestors)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn dyn_payload(&self, first: usize) -> Result<(), RunError> {
+        // Capabilities remain explicit fields/arguments. Ordinary value,
+        // ownership and returned-origin validation govern their access.
+        self.dyn_sized(first)
+    }
+    pub(super) fn dyn_leaves(&self, first: usize) -> Result<Vec<(Vec<Projection>, bool)>, RunError> {
+        let mut result: Vec<(Vec<Projection>, bool)> = Vec::new();
+        let mut pending: Vec<(usize, Vec<Projection>, Vec<usize>)> = vec![(first, Vec::new(), Vec::new())];
+        while let Some((ty, path, mut ancestors)) = pending.pop() {
+            if ancestors.contains(&ty) { return Err(self.invalid("dynamic result has recursive inline storage")); }
+            ancestors.push(ty);
+            match self.kind(ty)? {
+                TypeKind::Ref { mutable, .. } => result.push((path, *mutable)),
+                TypeKind::Guard { .. } => {
+                    self.guard_types(ty)?;
+                    let mut leaf = path;
+                    leaf.push(Projection::Field(0));
+                    result.push((leaf, false));
+                }
+                TypeKind::Struct { fields, .. } => {
+                    for (index, field) in fields.iter().enumerate() {
+                        let mut next = path.clone(); next.push(Projection::Field(index));
+                        pending.push((field.ty, next, ancestors.clone()));
+                    }
+                }
+                TypeKind::Enum { variants, .. } => {
+                    for (variant_index, variant) in variants.iter().enumerate() {
+                        for (field_index, field) in variant.fields.iter().enumerate() {
+                            let mut next = path.clone(); next.push(Projection::VariantField(variant_index, field_index));
+                            pending.push((field.ty, next, ancestors.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+    fn dyn_output(&self, mut ty: usize, path: &[Projection]) -> Result<(usize, bool), RunError> {
+        for projection in path {
+            ty = match (projection, self.kind(ty)?) {
+                (Projection::Field(index), TypeKind::Struct { fields, .. }) =>
+                    fields.get(*index).ok_or_else(|| self.invalid("dynamic returned field is absent"))?.ty,
+                (Projection::Field(0), TypeKind::Guard { reference, .. }) => *reference,
+                (Projection::VariantField(variant, index), TypeKind::Enum { variants, .. }) =>
+                    variants.get(*variant).and_then(|value| value.fields.get(*index))
+                        .ok_or_else(|| self.invalid("dynamic returned variant field is absent"))?.ty,
+                _ => return Err(self.invalid("dynamic returned leaf projection is invalid")),
+            };
+        }
+        self.reference_type(ty)
+    }
+    fn dyn_input(
+        &self, receiver: usize, receiver_mutable: bool, params: &[usize], input: &ir::InputLeaf,
+    ) -> Result<(usize, bool), RunError> {
+        let mut ty = if input.index == 0usize { None }
+            else { Some(*params.get(input.index - 1usize).ok_or_else(|| self.invalid("dynamic origin parameter is absent"))?) };
+        let mut borrowed = false;
+        for projection in &input.projections {
+            ty = Some(match ty {
+                None => {
+                    if *projection != Projection::Deref { return Err(self.invalid("dynamic receiver origin projection is invalid")); }
+                    borrowed = true; receiver
+                }
+                Some(current) => match (projection, self.kind(current)?) {
+                    (Projection::Deref, TypeKind::Ref { inner, .. }) => { borrowed = true; *inner }
+                    (Projection::Field(index), TypeKind::Struct { fields, .. }) =>
+                        fields.get(*index).ok_or_else(|| self.invalid("dynamic origin field is absent"))?.ty,
+                    (Projection::Field(0), TypeKind::Guard { reference, .. }) => *reference,
+                    (Projection::VariantField(variant, index), TypeKind::Enum { variants, .. }) =>
+                        variants.get(*variant).and_then(|value| value.fields.get(*index))
+                            .ok_or_else(|| self.invalid("dynamic origin variant field is absent"))?.ty,
+                    _ => return Err(self.invalid("dynamic origin projection is invalid")),
+                },
+            });
+        }
+        let result = match ty { None => (receiver, receiver_mutable), Some(ty) => self.reference_type(ty)? };
+        if borrowed && result.1 { return Err(self.invalid("dynamic origin cannot move an exclusive stored reference")); }
+        Ok(result)
+    }
+    fn dyn_parameter_inputs(
+        &self, receiver: usize, receiver_mutable: bool, params: &[usize], index: usize, projections: &[Projection],
+    ) -> Result<Vec<ir::InputLeaf>, RunError> {
+        let mut ty = if index == 0usize { None }
+            else { Some(*params.get(index - 1usize).ok_or_else(|| self.invalid("dynamic origin parameter is absent"))?) };
+        for projection in projections {
+            if *projection != Projection::Deref { return Err(self.invalid("dynamic parameter origin must use dereferences")); }
+            ty = Some(match ty {
+                None => receiver,
+                Some(ty) => self.reference_type(ty)?.0,
+            });
+        }
+        let leaves = match ty {
+            Some(ty) => self.dyn_leaves(ty)?,
+            None => vec![(Vec::new(), receiver_mutable)],
+        };
+        if leaves.is_empty() { return Err(self.invalid("dynamic parameter origin has no reference leaves")); }
+        let mut inputs = Vec::new();
+        for (path, mutable) in leaves {
+            if !projections.is_empty() && mutable {
+                return Err(self.invalid("dynamic projected parameter origin must be shared"));
+            }
+            let mut selected = projections.to_vec(); selected.extend_from_slice(&path);
+            inputs.push(ir::InputLeaf { index, projections: selected });
+        }
+        Ok(inputs)
+    }
+    fn dyn_contract(
+        &self, receiver: usize, receiver_mutable: bool, params: &[usize], result: usize,
+        source: &Option<ir::ReturnSource>, interface: bool,
+    ) -> Result<Vec<ir::ReturnLeaf>, RunError> {
+        let outputs = self.dyn_leaves(result)?;
+        let mut leaves = match source {
+            None => {
+                if !outputs.is_empty() { return Err(self.invalid("dynamic returned views lack an origin contract")); }
+                return Ok(Vec::new());
+            }
+            Some(ir::ReturnSource::Leaves(leaves)) => leaves.clone(),
+            Some(ir::ReturnSource::Static) => {
+                let mut leaves = Vec::new();
+                for (path, _) in &outputs { leaves.push(ir::ReturnLeaf { separated: false, projections: path.clone(), origin: ir::LeafOrigin::Static }); }
+                leaves
+            }
+            Some(ir::ReturnSource::Parameter { index, projections }) => {
+                let inputs = self.dyn_parameter_inputs(receiver, receiver_mutable, params, *index, projections)?;
+                let mut leaves = Vec::new();
+                for (path, _) in &outputs {
+                    leaves.push(ir::ReturnLeaf { separated: false, projections: path.clone(), origin: ir::LeafOrigin::Inputs { inputs: inputs.clone(), exact: false } });
+                }
+                leaves
+            }
+        };
+        if outputs.is_empty() || leaves.len() != outputs.len() {
+            return Err(self.invalid("dynamic returned origin contract has the wrong leaves"));
+        }
+        let mut seen: BTreeSet<Vec<Projection>> = BTreeSet::new();
+        for at in 0usize..leaves.len() {
+            let leaf = &mut leaves[at];
+            if !seen.insert(leaf.projections.clone()) { return Err(self.invalid("dynamic returned origin repeats a leaf")); }
+            let (output_inner, output_mutable) = self.dyn_output(result, &leaf.projections)?;
+            if !outputs.iter().any(|(path, _)| *path == leaf.projections) {
+                return Err(self.invalid("dynamic returned origin names an unknown leaf"));
+            }
+            match &mut leaf.origin {
+                ir::LeafOrigin::Static => {
+                    if output_mutable { return Err(self.invalid("dynamic static origin cannot supply an exclusive view")); }
+                }
+                ir::LeafOrigin::Inputs { inputs, exact } => {
+                    if inputs.is_empty() { return Err(self.invalid("dynamic returned origin has no inputs")); }
+                    let mut selected: BTreeSet<ir::InputLeaf> = BTreeSet::new();
+                    let mut erased = Vec::new();
+                    let mut receiver_origin = false;
+                    for input in inputs.iter() {
+                        if !selected.insert(input.clone()) { return Err(self.invalid("dynamic returned origin repeats an input")); }
+                        if interface && input.index == 0usize && (!input.projections.is_empty() || *exact) {
+                            return Err(self.invalid("dynamic interface cannot inspect or identify its concrete receiver"));
+                        }
+                        let (inner, mutable) = self.dyn_input(receiver, receiver_mutable, params, input)?;
+                        if (output_mutable && !mutable) || (*exact && inner != output_inner) {
+                            return Err(self.invalid("dynamic returned origin has incompatible reference types"));
+                        }
+                        let mut normalized = input.clone();
+                        if normalized.index == 0usize { normalized.projections.clear(); receiver_origin = true; }
+                        if !erased.contains(&normalized) { erased.push(normalized); }
+                    }
+                    *inputs = erased;
+                    if receiver_origin { *exact = false; }
+                }
+            }
+        }
+        Ok(leaves)
+    }
+    fn dyn_contract_matches(&self, expected: &[ir::ReturnLeaf], actual: &[ir::ReturnLeaf]) -> bool {
+        if expected.len() != actual.len() { return false; }
+        for actual in actual {
+            let Some(expected) = expected.iter().find(|leaf| leaf.projections == actual.projections) else { return false; };
+            let valid = match (&expected.origin, &actual.origin) {
+                (ir::LeafOrigin::Static, ir::LeafOrigin::Static) => true,
+                (ir::LeafOrigin::Inputs { exact: false, .. }, ir::LeafOrigin::Static) => true,
+                (ir::LeafOrigin::Inputs { inputs: allowed, exact: require_exact },
+                    ir::LeafOrigin::Inputs { inputs, exact }) =>
+                    (!*require_exact || *exact) && inputs.iter().all(|input| allowed.contains(input)),
+                _ => false,
+            };
+            if !valid { return false; }
+        }
+        true
+    }
+    pub(super) fn validate_dyn_objects(&mut self) -> Result<(), RunError> {
+        for (interface, ty) in self.program.types.iter().enumerate() {
+            if let TypeKind::Dyn { slots, .. } = &ty.kind {
+                let mut names: BTreeSet<String> = BTreeSet::new();
+                for slot in slots {
+                    if slot.name.is_empty() || !names.insert(slot.name.clone()) {
+                        return Err(self.invalid("dynamic interface has an empty or repeated method name"));
+                    }
+                    self.dyn_payload(slot.result)?;
+                    for parameter in &slot.params { self.dyn_payload(*parameter)?; }
+                    let mut locals = vec![ir::Local { name: String::new(), ty: interface, mutable: false }];
+                    for parameter in &slot.params {
+                        locals.push(ir::Local { name: String::new(), ty: *parameter, mutable: false });
+                    }
+                    let formal = ir::Function { requires: Vec::new(), ensures: Vec::new(), authority: None,
+                        file: 0, name: slot.name.clone(), params: locals.len(), result: slot.result,
+                        return_source: None, locals, body: Vec::new(), test: false };
+                    for clause in &slot.requires {
+                        if clause.file != 0 || clause.line != 1 || clause.column != 1 {
+                            return Err(self.invalid("dynamic slot specification coordinates must be canonical"));
+                        }
+                    }
+                    for clause in &slot.ensures {
+                        if clause.file != 0 || clause.line != 1 || clause.column != 1 {
+                            return Err(self.invalid("dynamic slot specification coordinates must be canonical"));
+                        }
+                    }
+                    for clause in &slot.requires { self.spec_clause(&formal, clause, false)?; }
+                    for clause in &slot.ensures { self.spec_clause(&formal, clause, true)?; }
+                    self.dyn_contract(interface, slot.mutable, &slot.params, slot.result, &slot.return_source, true)?;
+                }
+            }
+        }
+        for witness in &self.program.dyn_witnesses {
+            let TypeKind::Dyn { slots, .. } = self.kind(witness.interface)? else {
+                return Err(self.invalid("dynamic witness does not name an interface"));
+            };
+            self.dyn_payload(witness.payload)?;
+            if witness.methods.len() != slots.len() { return Err(self.invalid("dynamic witness has the wrong slot count")); }
+            let mut drop: Option<usize> = None;
+            for (ty, function) in &self.program.destructors {
+                if *ty == witness.payload {
+                    if drop.is_some() { return Err(self.invalid("dynamic payload has repeated drop registrations")); }
+                    drop = Some(*function);
+                }
+            }
+            if drop != witness.drop { return Err(self.invalid("dynamic witness drop identity differs")); }
+            if let Some(drop) = drop {
+                let function = self.program.functions.get(drop).ok_or_else(|| self.invalid("dynamic witness drop is absent"))?;
+                if function.params != 1usize || function.locals.is_empty() || function.result != ir::UNIT
+                    || self.reference_type(function.locals[0].ty)? != (witness.payload, true) {
+                    return Err(self.invalid("dynamic witness drop signature differs"));
+                }
+            }
+            for (index, slot) in slots.iter().enumerate() {
+                let target = witness.methods[index];
+                if self.program.destructors.iter().any(|(_, function)| *function == target) {
+                    return Err(self.invalid("dynamic witness cannot use a destructor as a method"));
+                }
+                let function = self.program.functions.get(target).ok_or_else(|| self.invalid("dynamic witness method is absent"))?;
+                if function.params != slot.params.len() + 1usize || function.locals.len() < function.params
+                    || function.result != slot.result || self.reference_type(function.locals[0].ty)? != (witness.payload, slot.mutable) {
+                    return Err(self.invalid("dynamic witness method signature differs"));
+                }
+                for (argument, parameter) in slot.params.iter().enumerate() {
+                    if function.locals[argument + 1usize].ty != *parameter {
+                        return Err(self.invalid("dynamic witness method parameter differs"));
+                    }
+                }
+                if !ir::same_spec_clauses(&slot.requires, &function.requires)
+                    || !ir::same_spec_clauses(&slot.ensures, &function.ensures) {
+                    return Err(self.invalid("dynamic witness specifications differ from the declared slot"));
+                }
+                let expected = self.dyn_contract(witness.interface, slot.mutable, &slot.params, slot.result, &slot.return_source, true)?;
+                let actual = self.dyn_contract(witness.payload, slot.mutable, &slot.params, function.result, &function.return_source, false)?;
+                if !self.dyn_contract_matches(&expected, &actual) {
+                    return Err(self.invalid("dynamic witness returned origins exceed its interface"));
+                }
+            }
+        }
+        self.validate_authority()?;
+        for witness in &self.program.dyn_witnesses {
+            let TypeKind::Dyn { slots, drop_authority } = self.kind(witness.interface)? else { unreachable!() };
+            for (index, slot) in slots.iter().enumerate() {
+                self.target_authority(witness.methods[index], &slot.authority)?;
+            }
+            if witness.owned {
+                let mut operations = BTreeSet::new();
+                let mut calls = BTreeSet::new();
+                self.authority_cleanup(witness.payload, &mut operations, &mut calls)?;
+                for operation in operations {
+                    if !drop_authority.contains(&operation) {
+                        return Err(self.invalid("dynamic payload cleanup exceeds its drop authority"));
+                    }
+                }
+                for target in calls { self.target_authority(target, drop_authority)?; }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn dyn_box(&self, interface: usize, child: Location, index: usize) -> Result<(), RunError> {
+        let witness = self.program.dyn_witnesses.get(index)
+            .ok_or_else(|| self.invalid("dynamic binding has an unknown witness"))?;
+        if !witness.owned || witness.interface != interface || !matches!(self.kind(interface)?, TypeKind::Dyn { .. })
+            || self.cell(child)?.ty != witness.payload {
+            return Err(self.invalid("dynamic box differs from witness payload or interface"));
+        }
+        Ok(())
+    }
+    pub(super) fn bind_dyn_box(&mut self, frame: &Frame, dst: usize, witness: usize, source: usize) -> Result<(), RunError> {
+        let interface = match self.kind(self.local(frame, dst)?.ty)? {
+            TypeKind::Box { inner } => *inner,
+            _ => return Err(self.invalid("dynamic box binding requires an owning destination")),
+        };
+        let source = self.local(frame, source)?;
+        let child = match self.value(source.cell)? {
+            Value::Box(child) => *child,
+            _ => return Err(self.invalid("dynamic box binding requires a concrete owning box")),
+        };
+        self.dyn_box(interface, child, witness)?;
+        let mut pending = vec![child];
+        while let Some(cell) = pending.pop() { pending.extend_from_slice(&Self::children(self.value(cell)?)); }
+        self.take(&source)?;
+        self.put_local(frame, dst, Value::DynBox { child, witness })
+    }
+    pub(super) fn dyn_reference(&self, reference: &Reference) -> Result<usize, RunError> {
+        let index = reference.witness.get().ok_or_else(|| self.invalid("dynamic reference has no witness"))?;
+        let witness = self.program.dyn_witnesses.get(index).ok_or_else(|| self.invalid("dynamic reference witness is absent"))?;
+        if witness.interface != reference.referent || !matches!(self.kind(reference.referent)?, TypeKind::Dyn { .. })
+            || reference.callable.is_some() || reference.extent.is_some() {
+            return Err(self.invalid("dynamic reference metadata differs from its interface"));
+        }
+        if self.cell(reference.target)?.ty != witness.payload {
+            return Err(self.invalid("dynamic reference payload differs from its witness"));
+        }
+        Ok(index)
+    }
+    pub(super) fn dyn_target(&self, reference: &Reference, slot: usize) -> Result<usize, RunError> {
+        let witness = &self.program.dyn_witnesses[self.dyn_reference(reference)?];
+        let TypeKind::Dyn { slots, .. } = self.kind(witness.interface)? else { unreachable!() };
+        let declaration = slots.get(slot).ok_or_else(|| self.invalid("dynamic invocation slot is absent"))?;
+        if declaration.mutable != reference.mutable { return Err(self.invalid("dynamic invocation receiver mode differs")); }
+        witness.methods.get(slot).copied().ok_or_else(|| self.invalid("dynamic invocation witness slot is absent"))
+    }
+}

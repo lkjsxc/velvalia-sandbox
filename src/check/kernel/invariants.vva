@@ -1,0 +1,326 @@
+//! Recover sealed predicates from the checked borrowed implementation records.
+use super::*;
+use crate::facts::scalar::{self, Integer, Interval, Term, Test};
+mod access;
+mod flow;
+mod placement;
+pub(super) use placement::Bound;
+
+pub(super) struct Findings {
+    pub(super) guards: Vec<GuardSite>,
+    pub(super) bounds: BTreeSet<(usize, usize, Bound)>,
+}
+use super::GuardSite;
+
+const INTERFACE: &str = "dyn $std::marker::Invariant";
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Operand {
+    Literal(i128),
+    Scalar(Vec<Projection>),
+    Length(Vec<Projection>),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Predicate {
+    Boolean(bool),
+    Compare { op: BinaryOp, ty: usize, left: Operand, right: Operand },
+    Imported,
+}
+
+#[derive(Clone)]
+enum Value { Number(Operand), Predicate(Predicate), Slice(Vec<Projection>) }
+
+pub(super) struct Declaration {
+    pub(super) method: Option<usize>,
+    pub(super) predicate: Predicate,
+}
+
+pub(super) struct Observation<'a> {
+    summaries: &'a [mutations::Summary],
+    rows: BTreeMap<usize, access::Access>,
+}
+
+impl<'a> Observation<'a> {
+    fn new(summaries: &'a [mutations::Summary]) -> Self {
+        Self { summaries, rows: BTreeMap::new() }
+    }
+
+    pub(super) fn before(&mut self, program: &Program, function: &Function, state: &State, site: usize) {
+        let row = access::observe(program, function, state, &function.body[site].op, self.summaries);
+        if self.rows.contains_key(&site) { self.rows.get_mut(&site).unwrap().join(row); }
+        else { self.rows.insert(site, row); }
+    }
+}
+
+impl Operand {
+    fn value(&self, owner: &Origin) -> scalar::Value {
+        match self {
+            Self::Literal(value) => scalar::Value::Number(Interval::literal(*value)),
+            Self::Scalar(path) => scalar::Value::Origin(Term::Value(owner.project(path))),
+            Self::Length(path) => scalar::Value::Origin(Term::Length(owner.project(path))),
+        }
+    }
+
+    fn overlaps(&self, owner: &Origin, target: &Origin) -> bool {
+        match self {
+            Self::Literal(_) => false,
+            Self::Scalar(path) | Self::Length(path) => owner.project(path).overlaps(target),
+        }
+    }
+
+    fn identity(&self) -> String {
+        match self {
+            Self::Literal(value) => format!("literal {value}"),
+            Self::Scalar(path) => selector("value", path),
+            Self::Length(path) => selector("length", path),
+        }
+    }
+}
+
+fn selector(kind: &str, path: &[Projection]) -> String {
+    let mut result = kind.to_string();
+    for step in path {
+        let Projection::Field(index) = step else { unreachable!(); };
+        result.push_str(&format!(" {index}"));
+    }
+    result
+}
+
+impl Predicate {
+    fn value(&self, program: &Program, owner: &Origin) -> scalar::Value {
+        match self {
+            Self::Boolean(truth) => scalar::Value::Number(Interval::literal(*truth as i128)),
+            Self::Compare { op, ty, left, right } => {
+                let bounds = Integer::of(&program.types[*ty].kind).expect("checked predicate scalar type").bounds();
+                scalar::Value::Test(Box::new(Test { op: *op, left: left.value(owner), right: right.value(owner), bounds }))
+            }
+            Self::Imported => unreachable!(),
+        }
+    }
+
+    pub(super) fn truth(&self, program: &Program, facts: &scalar::State, owner: &Origin) -> Option<bool> {
+        match self {
+            Self::Boolean(truth) => Some(*truth),
+            Self::Compare { op, ty, left, right } => {
+                let bounds = Integer::of(&program.types[*ty].kind)?.bounds();
+                facts.comparison(*op, &left.value(owner), &right.value(owner), bounds)
+            }
+            Self::Imported => None,
+        }
+    }
+
+    pub(super) fn assume(&self, program: &Program, facts: &mut scalar::State, owner: &Origin) -> bool {
+        match self {
+            Self::Boolean(truth) => *truth,
+            Self::Compare { op, ty, left, right } => {
+                let bounds = Integer::of(&program.types[*ty].kind).expect("checked predicate scalar type").bounds();
+                facts.assume_comparison(*op, &left.value(owner), &right.value(owner), bounds)
+            }
+            Self::Imported => true,
+        }
+    }
+
+    pub(super) fn overlaps(&self, owner: &Origin, target: &Origin) -> bool {
+        match self {
+            Self::Compare { left, right, .. } => left.overlaps(owner, target) || right.overlaps(owner, target),
+            Self::Imported => owner.overlaps(target),
+            Self::Boolean(_) => false,
+        }
+    }
+
+    fn digest(&self, program: &Program) -> String {
+        let identity = match self {
+            Self::Boolean(value) => format!("boolean {value}"),
+            Self::Compare { op, ty, left, right } => {
+                let TypeKind::Int { bits, signed } = program.types[*ty].kind else { unreachable!(); };
+                format!("{} {bits} {signed} [{}] [{}]", op.as_str(), left.identity(), right.identity())
+            }
+            Self::Imported => unreachable!(),
+        };
+        crate::sha256::hex_digest(identity.as_bytes())
+    }
+}
+
+fn failure(function: &Function, site: usize, message: &str) -> Diagnostic {
+    let mut problem = error(1, "E_CONTRACT", message);
+    problem.file = function.file;
+    if let Some(row) = function.body.get(site) {
+        problem.file = row.file.unwrap_or(function.file);
+        problem.line = row.line;
+        problem.column = row.column;
+    }
+    problem
+}
+
+fn receiver_fields(place: &Place) -> Option<&[Projection]> {
+    if place.local != 0usize || place.projections.first() != Some(&Projection::Deref) { return None; }
+    Some(&place.projections[1usize..])
+}
+
+fn scalar_read(program: &Program, function: &Function, place: &Place) -> Option<Value> {
+    let path = receiver_fields(place)?;
+    if path.is_empty() || path.iter().any(|step| !matches!(step, Projection::Field(_))) { return None; }
+    let ty = place_type(&program.types, function, place)?;
+    Integer::of(&program.types[ty].kind)?;
+    Some(Value::Number(Operand::Scalar(path.to_vec())))
+}
+
+fn shared_slice(program: &Program, function: &Function, place: &Place) -> Option<Value> {
+    let path = receiver_fields(place)?;
+    if path.len() < 2usize || path.last() != Some(&Projection::Deref) { return None; }
+    let fields = &path[..path.len() - 1usize];
+    if fields.iter().any(|step| !matches!(step, Projection::Field(_))) { return None; }
+    let mut descriptor = place.clone();
+    descriptor.projections.pop();
+    let ty = place_type(&program.types, function, &descriptor)?;
+    let TypeKind::Ref { inner, mutable: false } = program.types[ty].kind else { return None; };
+    if !matches!(program.types[inner].kind, TypeKind::Slice { mutable: false, .. }) { return None; }
+    Some(Value::Slice(fields.to_vec()))
+}
+
+fn transfer(program: &Program, function: &Function, state: &mut BTreeMap<usize, Value>, op: &Op) -> Option<()> {
+    let (dst, value) = match op {
+        Op::Int { dst, value } => {
+            let ty = function.locals[*dst].ty;
+            let atom = if ty == BOOL { Value::Predicate(Predicate::Boolean(*value != 0i64)) } else {
+                let number = Integer::of(&program.types[ty].kind)?.cast(Interval::literal(*value as i128))?.exact()?;
+                Value::Number(Operand::Literal(number))
+            };
+            (*dst, atom)
+        }
+        Op::Read { dst, place, moving } if place.projections.is_empty() => {
+            let value = if *moving { state.remove(&place.local)? } else { state.get(&place.local)?.clone() };
+            (*dst, value)
+        }
+        Op::Read { dst, place, moving: false } => (*dst, scalar_read(program, function, place)?),
+        Op::Borrow { dst, place, mutable: false } => (*dst, shared_slice(program, function, place)?),
+        Op::Intrinsic { dst, name: IntrinsicOp::VecLen, args } if args.len() == 1usize => {
+            let Value::Slice(path) = state.remove(&args[0])? else { return None; };
+            (*dst, Value::Number(Operand::Length(path)))
+        }
+        Op::Binary { dst, op, left, right } if scalar::comparison(*op) => {
+            let ty = function.locals[*left].ty;
+            let Value::Number(left) = state.remove(left)? else { return None; };
+            let Value::Number(right) = state.remove(right)? else { return None; };
+            (*dst, Value::Predicate(Predicate::Compare { op: *op, ty, left, right }))
+        }
+        Op::Assign { place, src } if place.projections.is_empty() => (place.local, state.remove(src)?),
+        Op::Drop { place } | Op::DropIf { place } if place.projections.is_empty() => {
+            if place.local != 0usize { state.remove(&place.local)?; }
+            return Some(());
+        }
+        _ => return None,
+    };
+    if dst == 0usize { return None; }
+    state.insert(dst, value);
+    Some(())
+}
+
+fn predicate(program: &Program, function: &Function) -> Result<Predicate, Diagnostic> {
+    let Some(last) = function.body.last() else {
+        return Err(failure(function, 0usize, "Invariant::holds requires a checked predicate body"));
+    };
+    let body = &function.body[..function.body.len() - 1usize];
+    let mut state = BTreeMap::new();
+    for (site, row) in body.iter().enumerate() {
+        if transfer(program, function, &mut state, &row.op).is_none() {
+            return Err(failure(function, site, "Invariant::holds must be a total comparison over scalar fields or immutable slice lengths"));
+        }
+    }
+    if let Op::Return { src } = &last.op {
+        if let Some(Value::Predicate(predicate)) = state.remove(src) { return Ok(predicate); }
+    }
+    Err(failure(function, body.len(), "Invariant::holds must return its checked predicate"))
+}
+
+// Body and witness signatures have already passed ordinary IR checks.
+pub(super) fn declarations(program: &Program) -> Result<BTreeMap<usize, Declaration>, Diagnostic> {
+    let mut definitions = BTreeMap::new();
+    for witness in &program.dyn_witnesses {
+        let interface = &program.types[witness.interface];
+        if interface.name != INTERFACE { continue; }
+        let TypeKind::Dyn { slots, drop_authority } = &interface.kind else { unreachable!() };
+        if slots.len() != 1usize { return Err(error(1, "E_CONTRACT", "Invariant requires one shared holds slot")); }
+        let slot = &slots[0];
+        if slot.name != "holds" || slot.mutable || slot.result != BOOL || !slot.params.is_empty()
+            || !slot.requires.is_empty() || !slot.ensures.is_empty() || !slot.authority.is_empty()
+            || !drop_authority.is_empty() {
+            return Err(error(1, "E_CONTRACT", "Invariant requires a plain shared holds predicate"));
+        }
+        let method = witness.methods[0];
+        let function = &program.functions[method];
+        if !program.types[witness.payload].seal_member(method) {
+            return Err(failure(function, 0usize, "Invariant::holds must be a declared member of its sealed payload"));
+        }
+        if witness.owned { continue; }
+        let predicate = predicate(program, function)?;
+        if definitions.insert(witness.payload, Declaration { method: Some(method), predicate }).is_some() {
+            return Err(failure(function, 0usize, "Invariant requires a unique borrowed witness for its sealed payload"));
+        }
+    }
+    for witness in &program.dyn_witnesses {
+        if witness.owned && program.types[witness.interface].name == INTERFACE {
+            let method = witness.methods[0];
+            if !definitions.get(&witness.payload).is_some_and(|definition: &Declaration| definition.method == Some(method)) {
+                return Err(failure(&program.functions[method], 0usize, "owning Invariant witness must use the same checked predicate as its borrowed witness"));
+            }
+        }
+    }
+    Ok(definitions)
+}
+
+pub(super) fn present(program: &Program) -> bool {
+    program.dyn_witnesses.iter().any(|witness| program.types.get(witness.interface).is_some_and(|ty| ty.name == INTERFACE))
+}
+
+pub(super) fn check(program: &Program, facts: &TypeFacts, summaries: &[mutations::Summary], plan: bool)
+    -> Result<Findings, Diagnostic> {
+    let declarations = declarations(program)?;
+    check_placements(program, facts, summaries, &declarations, &[false; 0], plan)
+}
+
+pub(super) fn check_unit(name: &str, program: &Program, facts: &TypeFacts, summaries: &[mutations::Summary],
+    imported: &[bool], seals: &mut [Option<units::Seal>]) -> Result<(), Diagnostic> {
+    let mut declarations = declarations(program)?;
+    for (ty, declaration) in &declarations {
+        let method = declaration.method.unwrap();
+        let seal = seals[*ty].as_mut().expect("checked sealed declaration has a unit owner");
+        if seal.unit != name || imported[method] {
+            return Err(failure(&program.functions[method], 0usize, "Invariant::holds requires its defining unit"));
+        }
+        seal.invariant = Some(units::Invariant { member: program.functions[method].name.clone(),
+            digest: declaration.predicate.digest(program) });
+    }
+    for (ty, seal) in seals.iter().enumerate() {
+        if seal.as_ref().is_some_and(|seal| seal.unit != name && seal.invariant.is_some()) {
+            declarations.insert(ty, Declaration { method: None, predicate: Predicate::Imported });
+        }
+    }
+    check_placements(program, facts, summaries, &declarations, imported, false)?;
+    Ok(())
+}
+
+fn check_placements(program: &Program, facts: &TypeFacts, summaries: &[mutations::Summary],
+    declarations: &BTreeMap<usize, Declaration>, imported: &[bool], plan: bool)
+    -> Result<Findings, Diagnostic> {
+    let mut findings = Findings { guards: Vec::new(), bounds: BTreeSet::new() };
+    if declarations.is_empty() { return Ok(findings); }
+    let mut methods = BTreeMap::new();
+    for (_, declaration) in declarations {
+        if let Some(method) = declaration.method { methods.insert(method, declaration.predicate.clone()); }
+    }
+    let mut guards = BTreeSet::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        if imported.get(index).copied().unwrap_or(false) { continue; }
+        let mut trace = Observation::new(summaries);
+        let mut location = None;
+        check_function_body(program, function, facts, &mut location, None, None, None, None, Some(&mut trace))?;
+        for (site, bound) in placement::check(program, index, declarations, trace, &methods,
+            if plan { Some(&mut guards) } else { None })? {
+            findings.bounds.insert((index, site, bound));
+        }
+    }
+    findings.guards = guards.into_iter().collect();
+    Ok(findings)
+}

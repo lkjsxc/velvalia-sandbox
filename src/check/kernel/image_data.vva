@@ -1,0 +1,127 @@
+//! Independently admit closed image values without running producer code.
+use super::{Diagnostic, Program, TypeKind, Op, U8, error};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn is_text_ref(program: &Program, ty: usize) -> bool {
+    matches!(program.types[ty].kind, TypeKind::Ref { inner, mutable: false }
+        if matches!(program.types[inner].kind, TypeKind::Str))
+}
+
+fn allowed(program: &Program, root: usize) -> bool {
+    let mut pending = vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        if program.destructors.iter().any(|(owner, _)| *owner == ty) { return false; }
+        match &program.types[ty].kind {
+            TypeKind::Unit | TypeKind::Bool | TypeKind::Char | TypeKind::Int { .. }
+            | TypeKind::F32 | TypeKind::F64 => {}
+            TypeKind::Struct { fields, .. } => {
+                for field in fields { pending.push(field.ty); }
+            }
+            TypeKind::Array { inner, .. } => pending.push(*inner),
+            TypeKind::Ref { inner, mutable: false } => match program.types[*inner].kind {
+                TypeKind::Str => {}
+                TypeKind::Array { inner, .. } if inner == U8 => {}
+                TypeKind::Slice { inner, mutable: false } if inner == U8 || is_text_ref(program, inner) => {}
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn initializer(program: &Program, ty: usize, bytes: &[u8]) -> Option<()> {
+    let mut pending = vec![(ty, 1usize)];
+    let mut at = 0usize;
+    while let Some((ty, count)) = pending.pop() {
+        if count == 0usize { continue; }
+        if count > bytes.len() - at { return None; }
+        if count > 1usize { pending.push((ty, count - 1usize)); }
+        match &program.types[ty].kind {
+            TypeKind::Unit => {
+                if !crate::ir::image_marker(bytes, &mut at) { return None; }
+            }
+            TypeKind::Struct { fields, .. } => {
+                if !crate::ir::image_marker(bytes, &mut at) { return None; }
+                let mut field = fields.len();
+                while field != 0usize {
+                    field -= 1usize;
+                    pending.push((fields[field].ty, 1usize));
+                }
+            }
+            TypeKind::Array { inner, len } => {
+                if !crate::ir::image_marker(bytes, &mut at) { return None; }
+                pending.push((*inner, *len));
+            }
+            TypeKind::Ref { inner, .. } => match program.types[*inner].kind {
+                TypeKind::Str => {
+                    let length = crate::ir::image_word(bytes, &mut at)? as usize;
+                    if length > bytes.len() - at || std::str::from_utf8(&bytes[at..at + length]).is_err() { return None; }
+                    at += length;
+                }
+                TypeKind::Slice { inner, .. } => {
+                    let length = crate::ir::image_word(bytes, &mut at)? as usize;
+                    pending.push((inner, length));
+                }
+                TypeKind::Array { .. } => pending.push((*inner, 1usize)),
+                _ => return None,
+            },
+            kind => {
+                let bits = crate::ir::image_word(bytes, &mut at)?;
+                match kind {
+                    TypeKind::Bool if bits <= 1u64 => {}
+                    TypeKind::Char if bits <= 0x10ffffu64 && (bits < 0xd800u64 || bits > 0xdfffu64) => {}
+                    TypeKind::Int { bits: 128, .. } => { crate::ir::image_word(bytes, &mut at)?; }
+                    TypeKind::Int { bits: 64, .. } => {}
+                    TypeKind::Int { bits: width, signed } => {
+                        let shift = 64u8 - *width;
+                        let low = bits << shift;
+                        let canonical = if *signed { ((low as i64) >> shift) as u64 } else { low >> shift };
+                        if bits != canonical { return None; }
+                    }
+                    TypeKind::F32 if bits <= 0xffff_ffffu64 && (bits & 0x7fff_ffffu64 <= 0x7f80_0000u64
+                        || bits == 0x7fc0_0000u64) => {}
+                    TypeKind::F64 if bits & 0x7fff_ffff_ffff_ffffu64 <= 0x7ff0_0000_0000_0000u64
+                        || bits == 0x7ff8_0000_0000_0000u64 => {}
+                    _ => return None,
+                }
+            }
+        }
+    }
+    if at == bytes.len() { Some(()) } else { None }
+}
+
+pub(super) fn check(program: &Program) -> Result<(), Diagnostic> {
+    let mut objects = BTreeMap::new();
+    for function in &program.functions {
+        for instruction in &function.body {
+            let Op::ImageRef { dst, name, bytes } = &instruction.op else { continue; };
+            let problem = |message: &str| {
+                let mut problem = error(instruction.line, "E_IMAGE_DATA", message);
+                problem.file = instruction.file.unwrap_or(function.file);
+                problem.column = instruction.column;
+                problem
+            };
+            let Some(local) = function.locals.get(*dst) else {
+                return Err(problem("image reference destination is not a local"));
+            };
+            let TypeKind::Ref { inner, mutable: false } = program.types[local.ty].kind else {
+                return Err(problem("image reference requires a shared reference"));
+            };
+            if name.is_empty() { return Err(problem("image object name is empty")); }
+            if let Some((ty, value)) = objects.get(name) {
+                if *ty != inner || value != bytes { return Err(problem("conflicting definitions of an image object")); }
+                continue;
+            }
+            if !allowed(program, inner) { return Err(problem("type requires storage outside immutable image data")); }
+            if initializer(program, inner, bytes).is_none() {
+                return Err(problem("image initializer does not match its declared type"));
+            }
+            objects.insert(name.clone(), (inner, bytes.clone()));
+        }
+    }
+    if !objects.is_empty() { super::units::layout::derive(program)?; }
+    Ok(())
+}

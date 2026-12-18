@@ -1,0 +1,3311 @@
+//! Non-authorizing item facts for a source closure which already refused.
+//! A recovered arena is never admitted. Independently complete item closures
+//! are replayed from the exact loaded text and checked normally.
+mod blockers;
+mod coherence;
+mod derives;
+use crate::ast as a;
+use crate::diagnostics::Recovery;
+use crate::generics::TraitIdentity;
+use crate::resolve::{LookupRead, LookupTrace, Namespace, Resolver};
+use crate::source::SourceReport;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Report {
+    pub text: String,
+    pub checked: usize,
+    pub blocked: usize,
+    pub rejected: usize,
+    pub problems: Vec<a::Diagnostic>,
+}
+#[derive(Clone)]
+struct Failure { cause: a::Diagnostic, reason: String, nominal: bool }
+#[derive(Clone)]
+struct Lookup {
+    span: a::Span,
+    namespace: Namespace,
+    written: String,
+    result: Option<(String, Option<a::Item>)>,
+    reads: Vec<LookupRead>,
+    import_site: Option<usize>,
+    pattern_site: bool,
+    block_site: Option<usize>,
+    declaration_site: Option<a::Item>,
+}
+enum Receiver {
+    Struct(usize),
+    Scalar(String),
+}
+// Receiver evidence belongs to the lexical binding, not its spelling. A let,
+// pattern or hoisted import clears it; nested blocks restore the inherited map.
+#[derive(Clone, Default)]
+struct Locals {
+    names: BTreeSet<String>,
+    receivers: BTreeMap<String, String>,
+    nominals: BTreeMap<String, a::Item>,
+}
+impl Locals {
+    fn contains(&self, name: &String) -> bool { self.names.contains(name) }
+    fn insert(&mut self, name: String) {
+        self.receivers.remove(&name);
+        self.nominals.remove(&name);
+        self.names.insert(name);
+    }
+    fn remove(&mut self, name: &String) {
+        self.receivers.remove(name);
+        self.nominals.remove(name);
+        self.names.remove(name);
+    }
+}
+#[derive(Clone, Default)]
+struct Plan {
+    dependencies: Vec<usize>,
+    declarations: Vec<a::Item>,
+    lookups: Vec<Lookup>,
+    imports: BTreeSet<(usize, Namespace, String)>,
+    parameters: Vec<String>,
+    expansions: Vec<usize>,
+    implementation: Option<usize>,
+    trait_owner: Option<usize>,
+    // A complete source contract is separate from a selected unused-Self body.
+    contracts: BTreeSet<usize>,
+    applied_contracts: bool,
+    bound_traits: BTreeMap<String, Vec<usize>>,
+    contract_root: Option<usize>,
+    receiver: Option<usize>,
+    structural: bool,
+    // A second selection attempt never expands an already checked legacy fact.
+    nominal_mode: bool,
+    nominal_attempt: bool,
+    nominals: Vec<a::Item>,
+    complete_impls: BTreeSet<usize>,
+    derived_impls: BTreeSet<usize>,
+    // Exact loaded library source is replayed, never treated as a semantic proof.
+    library_support: bool,
+    // An open provider population requires ordinary fixed-call/cleanup evidence.
+    provider_audit: bool,
+    // Original implicit trait availability at concrete library member sites.
+    library_traits: Vec<(usize, a::Span, usize, bool)>,
+    nominal_self: Option<a::Item>,
+}
+struct Record {
+    function: usize,
+    status: String,
+    failure: Option<Failure>,
+    dependencies: Vec<usize>,
+}
+fn located(program: &a::Program, mut problem: a::Diagnostic) -> a::Diagnostic {
+    if problem.path.is_empty() {
+        if let Some(file) = program.files.get(problem.file) { problem.path = file.path.clone(); }
+    }
+    problem
+}
+fn id(program: &a::Program, index: usize) -> String {
+    let f = &program.functions[index];
+    let path = &program.files[f.span.file].path;
+    let library = library_scope(program, f.span.file);
+    let mut same = 0usize;
+    let mut ordinal = 0usize;
+    // Only definitions at this exact source anchor share an ordinal. Library
+    // loads are a separate namespace even when they mount the same file path.
+    // Keep arena indices internal: unrelated functions cannot rename a fact.
+    for (other_index, other) in program.functions.iter().enumerate() {
+        if other.span.line == f.span.line && other.span.column == f.span.column
+            && program.files[other.span.file].path == *path
+            && library_scope(program, other.span.file) == library {
+            same += 1usize;
+            if other_index < index { ordinal += 1usize; }
+        }
+    }
+    if same > 1usize { format!("{path}@{}:{}#item={ordinal}", f.span.line, f.span.column) }
+    else { format!("{path}@{}:{}", f.span.line, f.span.column) }
+}
+fn name(program: &a::Program, index: usize) -> String {
+    let f = &program.functions[index];
+    crate::names::qualified(&f.module, &f.name)
+}
+fn contains(outer: a::Span, inner: a::Span) -> bool {
+    outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
+        && outer.start < outer.end
+}
+fn intersects(left: a::Span, right: a::Span) -> bool {
+    left.file == right.file && left.start < right.end && right.start < left.end
+}
+fn module_scope(program: &a::Program, scope: usize) -> usize {
+    if scope < program.scopes.len() { scope } else { program.blocks[scope - program.scopes.len()].scope }
+}
+fn block_within(program: &a::Program, scope: usize, owner: usize) -> bool {
+    if scope < program.scopes.len() { return false; }
+    let mut current = Some(scope - program.scopes.len());
+    while let Some(block) = current {
+        if block == owner { return true; }
+        current = program.blocks[block].parent;
+    }
+    false
+}
+fn global(recovery: &Recovery) -> bool {
+    matches!(recovery.kind.as_str(), "source input" | "source bundle" | "file")
+}
+fn poisoned(program: &a::Program, failures: &[Recovery], scope: usize, written: &str) -> Option<Failure> {
+    let module = module_scope(program, scope);
+    let qualified = written.contains("::");
+    let mut lexical = None;
+    let mut distant = None;
+    for (index, failure) in failures.iter().enumerate() {
+        if !failure.namespace { continue; }
+        // Qualified paths can cross a poisoned intermediate alias. Until each
+        // segment has a dependency record, conservatively include every nonlocal
+        // poison whose spelling intersects that path.
+        let local = if failure.scope >= program.scopes.len() { false }
+            else if let Some(block) = failure.block { block_within(program, scope, block) }
+            // Unqualified ordinary lookup stops at its own module. An
+            // ancestor's imports enter only through a separate path or glob.
+            else { module == failure.scope
+                || program.scopes[failure.scope].path == "$std::prelude" };
+        if !local && !global(failure) && failure.scope < program.scopes.len()
+            && !(qualified && failure.block.is_none()) { continue; }
+        let mut matches = failure.names.is_empty();
+        for part in written.split("::") {
+            if failure.names.iter().any(|name| name.as_str() == part) { matches = true; }
+        }
+        if !matches { continue; }
+        if local {
+            // Prefer an identified lexical binding over the fallback for a
+            // wildcard or a potentially traversed alias in another module.
+            if !failure.names.is_empty() { lexical = Some(index); break; }
+            if lexical.is_none() { lexical = Some(index); }
+        } else if distant.is_none() {
+            distant = Some(index);
+        }
+    }
+    let selected = lexical.or(distant)?;
+    Some(Failure { nominal: false, cause: located(program, failures[selected].diagnostic.clone()),
+        reason: format!("blocked name lookup {written}; refused source may change its binding") })
+}
+fn traced_poison(program: &a::Program, failures: &[Recovery], scope: usize, written: &str,
+    reads: &[LookupRead]) -> Option<Failure> {
+    if reads.is_empty() { return poisoned(program, failures, scope, written); }
+    let mut wildcard = None;
+    for read in reads {
+        for (index, failure) in failures.iter().enumerate() {
+            if !failure.namespace { continue; }
+            let owner = failure.block.map(|id| program.scopes.len() + id).unwrap_or(failure.scope);
+            if owner != read.owner && !global(failure) && failure.scope < program.scopes.len()
+                && failure.block.is_none_or(|block| block < program.blocks.len()) { continue; }
+            if failure.names.iter().any(|name| name == &read.spelling) {
+                return Some(Failure { nominal: false, cause: located(program, failure.diagnostic.clone()),
+                    reason: format!("blocked name lookup {written}; refused source may change its binding") });
+            }
+            if failure.names.is_empty() && wildcard.is_none() { wildcard = Some(index); }
+        }
+    }
+    let failure = &failures[wildcard?];
+    Some(Failure { nominal: false, cause: located(program, failure.diagnostic.clone()),
+        reason: format!("blocked name lookup {written}; refused source may change its binding") })
+}
+fn complete_context(first: &a::Diagnostic, detail: &str) -> Failure {
+    Failure { nominal: false, cause: first.clone(), reason: format!("complete context required: {detail}") }
+}
+fn scalar(name: &str) -> bool {
+    matches!(name, "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
+}
+fn attributed_span(span: a::Span, attrs: &[a::Attribute]) -> a::Span {
+    if let Some(first) = attrs.first() {
+        let mut extent = first.span;
+        extent.end = span.end;
+        extent
+    } else { span }
+}
+fn plain_path(path: &a::Path) -> bool {
+    path.qualification.is_none() && path.bindings.is_empty()
+}
+struct Inspector<'a> {
+    program: &'a a::Program,
+    resolver: &'a Resolver<'a>,
+    failures: &'a [Recovery],
+    first: &'a a::Diagnostic,
+    ambiguous_modules: &'a BTreeSet<String>,
+    recovery_owners: &'a BTreeMap<(usize, usize, usize), Option<usize>>,
+}
+impl<'a> Inspector<'a> {
+    fn boundary(&self, detail: &str) -> Failure { complete_context(self.first, detail) }
+    fn declaration_scope(&self, path: &str) -> Result<usize, Failure> {
+        let scope = crate::resolve::module(self.program, path);
+        if self.program.scopes[scope].path != path { return Err(self.boundary("missing declaration scope")); }
+        let mut ancestor = Some(scope);
+        while let Some(current) = ancestor {
+            let owner = &self.program.scopes[current];
+            if self.ambiguous_modules.contains(&owner.path) {
+                if let Some(parent) = owner.parent {
+                    let start = owner.path.rfind("::").map(|at: usize| at + 2usize).unwrap_or(0usize);
+                    if let Some(failure) = poisoned(self.program, self.failures, parent, &owner.path[start..]) {
+                        return Err(failure);
+                    }
+                }
+                return Err(self.boundary("declaration scope has more than one source owner"));
+            }
+            ancestor = owner.parent;
+        }
+        Ok(scope)
+    }
+    fn observe(&self, scope: usize, written: &str, span: a::Span, namespace: Namespace,
+        prelude: bool) -> Result<LookupTrace, Failure> {
+        let trace = self.resolver.diagnostic_trace(scope, written, namespace, span, prelude)
+            .map_err(|cause| Failure { nominal: false, cause: located(self.program, cause),
+                reason: "original source lookup refused".to_string() })?;
+        self.observed(scope, written, trace)
+    }
+    fn observed(&self, scope: usize, written: &str, trace: LookupTrace) -> Result<LookupTrace, Failure> {
+        if let Some(failure) = traced_poison(self.program, self.failures, scope, written, &trace.reads) {
+            return Err(failure);
+        }
+        for read in &trace.reads {
+            let owner = module_scope(self.program, read.owner);
+            self.declaration_scope(&self.program.scopes[owner].path)?;
+            if let Some((_, a::Item::Module(index))) = &read.binding {
+                let destination = self.program.modules[*index].scope;
+                self.declaration_scope(&self.program.scopes[destination].path)?;
+            }
+        }
+        Ok(trace)
+    }
+    fn path_trace(&self, scope: usize, path: &a::Path, span: a::Span,
+        namespace: Namespace) -> Result<LookupTrace, Failure> {
+        if !plain_path(path) {
+            return Err(self.boundary("generic or qualified selection"));
+        }
+        // Macro marks identify locals; declaration lookup uses the authored
+        // spelling after an inner import wins over an inherited local.
+        let written = if namespace == Namespace::Value { a::macros::source_name(&path.name) }
+            else { path.name.as_str() };
+        self.observe(scope, written, span, namespace, true)
+    }
+    fn lookup(&self, scope: usize, path: &a::Path, span: a::Span,
+        namespace: Namespace) -> Result<(String, Option<a::Item>), Failure> {
+        self.path_trace(scope, path, span, namespace)?.result
+            .ok_or_else(|| self.boundary(&format!("unresolved input {}", path.name)))
+    }
+    fn record_imports(&self, reads: &[LookupRead], plan: &mut Plan) -> Result<(), Failure> {
+        for read in reads {
+            let Some(index) = read.import else { continue; };
+            // A glob leaf can supply several independent slots in one namespace.
+            if !plan.imports.insert((index, read.namespace, read.spelling.clone())) { continue; }
+            let value = &self.program.uses[index];
+            if value.statement.is_none() {
+                return Err(self.boundary("import statement has no authored extent"));
+            }
+            // The crate declaration is itself the antecedent. Its exact
+            // statement and the subsequent module slot reads replay below.
+            if value.library_crate.is_some() { continue; }
+            let module = self.declaration_scope(&value.module)?;
+            let scope = value.block.map(|block| self.program.scopes.len() + block).unwrap_or(module);
+            let written = if value.glob {
+                let target = self.resolver.diagnostic_glob_scope(scope, &value.path, value.span)
+                    .map_err(|cause| Failure { nominal: false, cause: located(self.program, cause),
+                        reason: "original glob target refused".to_string() })?;
+                if target.is_none() { return Err(self.boundary("glob target needs an exact module")); }
+                // Trace the exported slot, including any reexport, rather than
+                // looking up a module in the member's value namespace.
+                format!("{}::{}", value.path, read.spelling)
+            } else { value.path.clone() };
+            let trace = self.observe(scope, &written, value.span, read.namespace, false)?;
+            let Some((target, item)) = trace.result else {
+                return Err(self.boundary("import antecedent is unresolved"));
+            };
+            let intrinsic_alias = item.is_none() && matches!(target.as_str(), "Vec" | "Box")
+                && matches!(&read.binding, Some((name, a::Item::Use(_))) if name == &target);
+            if !intrinsic_alias && !matches!(&read.binding, Some((name, expected)) if name == &target && Some(*expected) == item) {
+                return Err(self.boundary("import antecedent differs from its selected slot"));
+            }
+            self.record_imports(&trace.reads, plan)?;
+            plan.lookups.push(Lookup { span: value.span, namespace: read.namespace,
+                written, result: Some((target, item)), reads: trace.reads,
+                import_site: Some(index), pattern_site: false, block_site: None, declaration_site: None });
+        }
+        Ok(())
+    }
+    fn binding(&self, scope: usize, path: &a::Path, span: a::Span,
+        namespace: Namespace, plan: &mut Plan) -> Result<Option<a::Item>, Failure> {
+        let trace = self.path_trace(scope, path, span, namespace)?;
+        let Some((target, item)) = trace.result else {
+            return Err(self.boundary(&format!("unresolved input {}", path.name)));
+        };
+        let function = match item { Some(a::Item::Function(index)) => Some(index), _ => None };
+        if let Some(index) = function {
+            let scope = crate::resolve::module(self.program, &self.program.functions[index].module);
+            if let Some(failure) = poisoned(self.program, self.failures, scope, &self.program.functions[index].name) {
+                return Err(failure);
+            }
+        }
+        self.record_imports(&trace.reads, plan)?;
+        let written = if namespace == Namespace::Value { a::macros::source_name(&path.name) }
+            else { path.name.as_str() };
+        plan.lookups.push(Lookup { span, namespace, written: written.to_string(), result: Some((target, item)),
+            reads: trace.reads, import_site: None, pattern_site: false, block_site: None, declaration_site: None });
+        Ok(item)
+    }
+    fn ty(&self, id: usize, plan: &mut Plan) -> Result<(), Failure> {
+        let node = &self.program.types[id];
+        match &node.kind {
+            a::Type::Infer => { plan.structural = true; Ok(()) },
+            a::Type::Never => Ok(()),
+            a::Type::Dyn(_) => Err(self.boundary("dynamic interface declaration dependency")),
+            a::Type::Tuple(parts) => {
+                plan.structural = true;
+                for part in parts { self.ty(*part, plan)?; } Ok(())
+            }
+            a::Type::Ref { inner, .. } | a::Type::Slice(inner) => {
+                plan.structural = true; self.ty(*inner, plan)
+            },
+            a::Type::Array { inner, len } => {
+                plan.structural = true;
+                if len.is_empty() || !len.as_bytes().iter().all(|b| *b >= b'0' && *b <= b'9' || *b == b'_') {
+                    return Err(self.boundary("array length declaration dependency"));
+                }
+                self.ty(*inner, plan)
+            }
+            a::Type::Path(path) if path.args.is_empty()
+                && (scalar(&path.name) || plan.parameters.contains(&path.name)) => {
+                if path.name == "str" { plan.structural = true; }
+                if self.binding(node.scope, path, node.span, Namespace::Type, plan)?.is_some() {
+                    return Err(self.boundary("a scalar spelling has a source declaration"));
+                }
+                Ok(())
+            }
+            a::Type::Path(path) if plain_path(path) && path.args.is_empty()
+                && self.associated_type(&path.name, plan) => {
+                plan.structural = true;
+                if self.binding(node.scope, path, node.span, Namespace::Type, plan)?.is_some() {
+                    return Err(self.boundary("associated input selects an additional declaration"));
+                }
+                Ok(())
+            }
+            a::Type::Path(path) if plan.nominal_mode && plain_path(path)
+                && path.name.starts_with('\'') && path.args.is_empty() => {
+                // Lifetime arguments are lexical source binders, not nominal
+                // type declarations. Ordinary region checking validates them.
+                plan.structural = true;
+                if self.binding(node.scope, path, node.span, Namespace::Type, plan)?.is_some() {
+                    return Err(self.boundary("lifetime argument selects a source declaration"));
+                }
+                Ok(())
+            }
+            a::Type::Path(path) if plan.nominal_mode => {
+                let item = self.binding(node.scope, path, node.span, Namespace::Type, plan)?;
+                let Some(item) = item else {
+                    if plain_path(path) && matches!(&plan.lookups.last().unwrap().result,
+                        Some((target, None)) if target == "Vec" || target == "Box") {
+                        plan.nominal_attempt = true;
+                        if path.args.len() != 1usize || self.nominal_argument_count(&path.args) != 1usize {
+                            return Err(self.boundary("container application needs one explicit element type"));
+                        }
+                        self.ty(path.args[0usize], plan)?;
+                        self.container_library(plan)?;
+                        return Ok(());
+                    }
+                    return Err(self.boundary("nominal type needs a complete source declaration"));
+                };
+                let (module, name, _, generics, _, _) = self.nominal_parts(item)?;
+                if !matches!(&plan.lookups.last().unwrap().result,
+                    Some((target, _)) if target == &crate::names::qualified(&module, &name)) {
+                    return Err(self.boundary("nominal type path has an unexpected suffix"));
+                }
+                self.nominal(item, plan)?;
+                if generics.iter().filter(|parameter| !parameter.lifetime).count() != self.nominal_argument_count(&path.args) {
+                    return Err(self.boundary("nominal application needs all explicit type arguments"));
+                }
+                for argument in &path.args { self.ty(*argument, plan)?; }
+                Ok(())
+            }
+            _ => Err(self.boundary("nominal, generic or callable type inputs")),
+        }
+    }
+    fn pattern(&self, id: usize, locals: &mut Locals, plan: &mut Plan) -> Result<(), Failure> {
+        let node = &self.program.patterns[id];
+        match &node.kind {
+            a::Pattern::Wild | a::Pattern::Rest => Ok(()),
+            a::Pattern::Bind { name, mutable, by_ref, ref_mut } => {
+                if *by_ref || *ref_mut { plan.structural = true; }
+                let written = a::macros::source_name(name);
+                if let Some(failure) = poisoned(self.program, self.failures, node.scope, written) { return Err(failure); }
+                // Explicit binding modes cannot select a constant or constructor.
+                // Only a bare binding needs the conservative source lookup.
+                if !*mutable && !*by_ref && !*ref_mut {
+                    let trace = self.resolver.diagnostic_trace(node.scope, written, Namespace::Value, node.span, true)
+                        .map_err(|_| self.boundary("pattern binding lookup needs complete source context"))?;
+                    let trace = self.observed(node.scope, written, trace)?;
+                    match &trace.result {
+                        Some((_, Some(a::Item::Function(index)))) => {
+                            if !plan.dependencies.contains(index) { plan.dependencies.push(*index); }
+                        }
+                        Some(_) => return Err(self.boundary("a binding pattern may select a source constant or constructor")),
+                        None => (),
+                    }
+                    self.record_imports(&trace.reads, plan)?;
+                    // A reduced glob can expose a previously hidden constant. The
+                    // absence of a pattern binding is a dependency too.
+                    plan.lookups.push(Lookup { span: node.span, namespace: Namespace::Value,
+                        written: written.to_string(), result: trace.result, reads: trace.reads,
+                        import_site: None, pattern_site: true, block_site: None, declaration_site: None });
+                }
+                locals.insert(name.clone()); Ok(())
+            }
+            a::Pattern::Tuple(parts) | a::Pattern::Slice(parts) => {
+                plan.structural = true;
+                for part in parts { self.pattern(*part, locals, plan)?; } Ok(())
+            }
+            a::Pattern::At { binding, inner } => {
+                self.pattern(*binding, locals, plan)?; self.pattern(*inner, locals, plan)
+            }
+            a::Pattern::Or(parts) => {
+                for part in parts { self.pattern(*part, locals, plan)?; } Ok(())
+            }
+            a::Pattern::Ref { inner, .. } => {
+                plan.structural = true; self.pattern(*inner, locals, plan)
+            },
+            a::Pattern::Literal(value) => self.expression(*value, locals, plan),
+            a::Pattern::Range { start, end, .. } => {
+                if let Some(value) = start { self.expression(*value, locals, plan)?; }
+                if let Some(value) = end { self.expression(*value, locals, plan)?; }
+                Ok(())
+            }
+            a::Pattern::Path(path) if plan.nominal_mode => {
+                self.nominal_value_path(node.scope, path, node.span, Namespace::Value, plan)?;
+                Ok(())
+            }
+            a::Pattern::Variant { path, fields } if plan.nominal_mode => {
+                self.nominal_value_path(node.scope, path, node.span, Namespace::Value, plan)?;
+                for field in fields { self.pattern(*field, locals, plan)?; }
+                Ok(())
+            }
+            a::Pattern::Struct { path, fields, .. } if plan.nominal_mode => {
+                self.nominal_value_path(node.scope, path, node.span, Namespace::Type, plan)?;
+                for (_, field) in fields { self.pattern(*field, locals, plan)?; }
+                Ok(())
+            }
+            _ => Err(self.boundary("pattern declaration or variant inputs")),
+        }
+    }
+    fn block(&self, id: usize, inherited: &Locals, plan: &mut Plan) -> Result<(), Failure> {
+        let mut locals = inherited.clone();
+        let block = &self.program.blocks[id];
+        if self.program.uses.iter().any(|input| input.block == Some(id)) {
+            // A block's hoisted imports hide inherited locals. Its own let
+            // bindings become visible only after their initializers and restore
+            // local precedence for later statements. Cloning keeps sibling and
+            // enclosing blocks' active bindings unchanged.
+            let scope = self.program.scopes.len() + id;
+            for name in &inherited.names {
+                let written = a::macros::source_name(name);
+                // This is a synthetic guard, not a source name use. Inspect
+                // only this block and retain genuine poison without inventing
+                // an ambiguity diagnostic or consulting an enclosing import.
+                let read = self.resolver.diagnostic_scope_read(scope, written, Namespace::Value);
+                if let Some(failure) = traced_poison(self.program, self.failures, scope, written, &[read.clone()]) {
+                    return Err(failure);
+                }
+                if read.binding.is_some() {
+                    locals.remove(name);
+                    // Do not select an unused import or diagnose its ambiguity.
+                    // An actual source use records the full lookup and import
+                    // antecedent through binding(), including genuine failures.
+                    continue;
+                }
+                // A retained glob can expose a formerly hidden member when
+                // its source module is reduced. Preserve this absent slot too.
+                plan.lookups.push(Lookup { span: block.span, namespace: Namespace::Value,
+                    written: written.to_string(), result: None, reads: vec![read],
+                    import_site: None, pattern_site: false, block_site: Some(id), declaration_site: None });
+            }
+        }
+        if block.tail.is_none() { plan.structural = true; }
+        let mut import_statements = BTreeSet::new();
+        for statement in &block.statements {
+            match statement {
+                a::Stmt::Let { pattern, ty, value, .. } => {
+                    if ty.is_none() && value.is_none() { plan.structural = true; }
+                    if let Some(ty) = ty { self.ty(*ty, plan)?; }
+                    if let Some(value) = value { self.expression(*value, &locals, plan)?; }
+                    let nominal = if plan.nominal_mode {
+                        if let Some(ty) = ty { self.nominal_type_item(*ty, plan, &mut Vec::new()) }
+                        else if let Some(value) = value { self.nominal_value(*value, &locals, plan) } else { None }
+                    } else { None };
+                    self.pattern(*pattern, &mut locals, plan)?;
+                    if let (Some(item), a::Pattern::Bind { name, .. }) = (nominal, &self.program.patterns[*pattern].kind) {
+                        locals.nominals.insert(name.clone(), item);
+                    }
+                }
+                a::Stmt::Expr { value, .. } => self.expression(*value, &locals, plan)?,
+                // Exact function replay reparses these statements. Only leaves
+                // observed by a lookup survive the isolated import projection.
+                a::Stmt::Item(a::Item::Use(index)) => {
+                    if !import_statements.insert(*index) || !self.program.uses.get(*index)
+                        .is_some_and(|input| input.block == Some(id) && input.statement.is_some()) {
+                        return Err(self.boundary("local import statement needs a distinct authored leaf"));
+                    }
+                }
+                _ => return Err(self.boundary("local declarations or incomplete statement expansion")),
+            }
+        }
+        if let Some(value) = block.tail { self.expression(value, &locals, plan)?; }
+        Ok(())
+    }
+    fn expression(&self, id: usize, locals: &Locals, plan: &mut Plan) -> Result<(), Failure> {
+        let node = &self.program.exprs[id];
+        if plan.trait_owner.is_some() {
+            if let a::Expr::Path(path) = &node.kind {
+                if path.name == "self" || path.name == "Self" || path.name.starts_with("Self::") {
+                    return Err(self.boundary("trait default uses its abstract receiver"));
+                }
+            }
+        }
+        match &node.kind {
+            a::Expr::Int(_) | a::Expr::Float(_) | a::Expr::Bool(_) | a::Expr::Char(_)
+            | a::Expr::Continue => Ok(()),
+            a::Expr::String(_) | a::Expr::Bytes(_) => { plan.structural = true; Ok(()) },
+            a::Expr::FilePath => { plan.structural = true; Ok(()) },
+            a::Expr::Tuple(parts) | a::Expr::Array(parts) => {
+                plan.structural = true;
+                for part in parts { self.expression(*part, locals, plan)?; } Ok(())
+            }
+            a::Expr::Path(path) if path.qualification.is_none() && path.args.is_empty()
+                && path.bindings.is_empty() && locals.contains(&path.name) => {
+                if !plan.nominal_mode && path.name == "self" && plan.receiver.is_some_and(|index| !self.program.structs[index].unit) {
+                    return Err(self.boundary("receiver use outside a direct field"));
+                }
+                Ok(())
+            }
+            a::Expr::Path(path) => {
+                if !path.args.is_empty() { return Err(self.boundary("applied nonlocal value")); }
+                if plan.nominal_mode {
+                    let item = self.lookup(node.scope, path, node.span, Namespace::Value)?.1;
+                    if matches!(item, Some(a::Item::Struct(_)) | Some(a::Item::Enum(_))) {
+                        self.nominal_value_path(node.scope, path, node.span, Namespace::Value, plan)?;
+                        return Ok(());
+                    }
+                }
+                let Some(a::Item::Constant(index)) = self.binding(node.scope, path, node.span, Namespace::Value, plan)? else {
+                    return Err(self.boundary("nonlocal value is not an independent constant"));
+                };
+                let value = &self.program.constants[index];
+                if value.owner.is_some() {
+                    return Err(self.boundary("constant initializer requires additional dependencies"));
+                }
+                let item = a::Item::Constant(index);
+                let visited = plan.declarations.contains(&item);
+                self.declaration(item, &value.module, &value.name, value.span, plan)?;
+                // Source selection follows inert initializer dependencies too.
+                // Cycles are only deduplicated here; ordinary constant checking
+                // decides validity after exact declaration replay.
+                if !visited {
+                    let parameters = plan.parameters.clone();
+                    let bounds = plan.bound_traits.clone();
+                    let receiver = plan.receiver;
+                    let trait_owner = plan.trait_owner;
+                    let nominal_self = plan.nominal_self;
+                    plan.nominal_self = None;
+                    plan.parameters.clear(); plan.bound_traits.clear();
+                    plan.receiver = None; plan.trait_owner = None;
+                    self.ty(value.ty, plan)?;
+                    self.expression(value.value, &Locals::default(), plan)?;
+                    plan.parameters = parameters; plan.bound_traits = bounds;
+                    plan.receiver = receiver; plan.trait_owner = trait_owner;
+                    plan.nominal_self = nominal_self;
+                }
+                Ok(())
+            }
+            a::Expr::Unary { op, value } => {
+                if op == "*" { plan.structural = true; }
+                self.expression(*value, locals, plan)
+            }
+            a::Expr::Diverge(value) => self.expression(*value, locals, plan),
+            a::Expr::Borrow { value, .. } => { plan.structural = true; self.expression(*value, locals, plan) },
+            a::Expr::Cast { value, ty } => {
+                self.expression(*value, locals, plan)?; self.ty(*ty, plan)
+            }
+            a::Expr::Binary { op, left, right } => {
+                if plan.nominal_mode && matches!(op.as_str(), "/" | "<<" | ">>")
+                    && (self.nominal_value(*left, locals, plan).is_some() || self.nominal_value(*right, locals, plan).is_some()) {
+                    return Err(self.boundary("nominal operator needs its declared trait contract"));
+                }
+                self.expression(*left, locals, plan)?; self.expression(*right, locals, plan)
+            }
+            a::Expr::Assign { op, place, value } => {
+                if plan.nominal_mode && op == "+=" && self.nominal_value(*place, locals, plan).is_some() {
+                    return Err(self.boundary("nominal assignment needs its declared trait contract"));
+                }
+                plan.structural = true;
+                self.expression(*place, locals, plan)?; self.expression(*value, locals, plan)
+            }
+            a::Expr::Index { value, index } => {
+                if plan.nominal_mode && self.nominal_value(*value, locals, plan).is_some() {
+                    return Err(self.boundary("nominal indexing needs its declared trait contract"));
+                }
+                plan.structural = true;
+                self.expression(*value, locals, plan)?; self.expression(*index, locals, plan)
+            }
+            a::Expr::Field { value, name } => {
+                plan.structural = true;
+                if let Some(receiver) = plan.receiver {
+                    if matches!(&self.program.exprs[*value].kind, a::Expr::Path(path)
+                        if plain_path(path) && path.args.is_empty() && path.name == "self") {
+                        if self.program.structs[receiver].fields.iter().any(|field| &field.name == name) {
+                            return Ok(());
+                        }
+                        return Err(self.boundary("field is outside the certified receiver"));
+                    }
+                }
+                if plan.nominal_mode {
+                    self.expression(*value, locals, plan)?;
+                    if let Some(item) = self.nominal_value(*value, locals, plan) {
+                        self.nominal(item, plan)?;
+                        return Ok(());
+                    }
+                }
+                if name.is_empty() || !name.as_bytes().iter().all(|b| *b >= b'0' && *b <= b'9') {
+                    return Err(self.boundary("nominal field selection"));
+                }
+                self.expression(*value, locals, plan)
+            }
+            a::Expr::Repeat { value, count } => {
+                plan.structural = true;
+                self.expression(*value, locals, plan)?; self.expression(*count, locals, plan)
+            }
+            a::Expr::Call { callee, args } => {
+                let target = &self.program.exprs[*callee];
+                let a::Expr::Path(path) = &target.kind else {
+                    return Err(self.boundary("indirect callable selection"));
+                };
+                if locals.contains(&path.name) { return Err(self.boundary("local callable selection")); }
+                if let Some(at) = path.name.find("::") {
+                    let parameter = &path.name[..at];
+                    let member = &path.name[at + 2usize..];
+                    if self.bound_member(parameter, member, false, plan) {
+                        self.bound_dispatch(member)?;
+                        if self.binding(target.scope, path, target.span, Namespace::Value, plan)?.is_some() {
+                            return Err(self.boundary("abstract member selects an additional declaration"));
+                        }
+                        for argument in &path.args { self.ty(*argument, plan)?; }
+                        for argument in args { self.expression(*argument, locals, plan)?; }
+                        plan.structural = true;
+                        return Ok(());
+                    }
+                }
+                if plan.trait_owner.is_some() && (path.name == "Self" || path.name.starts_with("Self::")) {
+                    return Err(self.boundary("trait default selects an abstract receiver member"));
+                }
+                for argument in &path.args { self.ty(*argument, plan)?; }
+                match self.binding(target.scope, path, target.span, Namespace::Value, plan)? {
+                    Some(a::Item::Function(function)) => {
+                        if !plan.dependencies.contains(&function) { plan.dependencies.push(function); }
+                        self.call_implementations(function, &path.args, plan)?;
+                    }
+                    None if plan.nominal_mode && plain_path(path) && matches!(&plan.lookups.last().unwrap().result,
+                        Some((target, None)) if matches!(target.as_str(), "Vec::new" | "Vec::with_capacity" | "Box::new")) => {
+                        plan.nominal_attempt = true;
+                        self.container_library(plan)?;
+                    }
+                    None if matches!(&plan.lookups.last().unwrap().result,
+                        Some((target, _)) if target == crate::resolve::SCALAR_SIZE_OF) => {
+                        plan.structural = true;
+                    }
+                    Some(item) if plan.nominal_mode && matches!(item, a::Item::Struct(_) | a::Item::Enum(_)) => {
+                        self.nominal_value_path(target.scope, path, target.span, Namespace::Value, plan)?;
+                    }
+                    _ => return Err(self.boundary("call target is not a declared free function")),
+                }
+                for argument in args { self.expression(*argument, locals, plan)?; }
+                Ok(())
+            }
+            a::Expr::Method { receiver, name, types, args } => {
+                if plan.nominal_mode {
+                    if let Some(item) = self.nominal_value(*receiver, locals, plan) {
+                        self.expression(*receiver, locals, plan)?;
+                        self.nominal(item, plan)?;
+                        self.nominal_method(item, name, node.scope, node.span, plan)?;
+                        for ty in types { self.ty(*ty, plan)?; }
+                        for argument in args { self.expression(*argument, locals, plan)?; }
+                        plan.structural = true;
+                        return Ok(());
+                    }
+                    if name == "to_string" && types.is_empty() && args.is_empty() {
+                        // Source selection retains the receiver's explicit
+                        // dependencies. Only ordinary lowering can establish
+                        // direct text dispatch and its fixed callee.
+                        plan.nominal_attempt = true;
+                        self.expression(*receiver, locals, plan)?;
+                        self.container_library(plan)?;
+                        plan.provider_audit = true;
+                        return Ok(());
+                    }
+                }
+                let node = &self.program.exprs[*receiver];
+                let a::Expr::Path(path) = &node.kind else {
+                    return Err(self.boundary("method receiver is not an unchanged bounded parameter"));
+                };
+                if !plain_path(path) || !path.args.is_empty() || !locals.contains(&path.name) {
+                    return Err(self.boundary("method receiver is not an unchanged bounded parameter"));
+                }
+                let Some(parameter) = locals.receivers.get(&path.name) else {
+                    return Err(self.boundary("method receiver is not an unchanged bounded parameter"));
+                };
+                if !self.bound_member(parameter, name, false, plan) {
+                    return Err(self.boundary("method selection needs additional trait or implementation contracts"));
+                }
+                self.bound_dispatch(name)?;
+                self.expression(*receiver, locals, plan)?;
+                for ty in types { self.ty(*ty, plan)?; }
+                for argument in args { self.expression(*argument, locals, plan)?; }
+                plan.structural = true;
+                Ok(())
+            }
+            a::Expr::Struct { path, fields, base } if plan.nominal_mode => {
+                self.nominal_value_path(node.scope, path, node.span, Namespace::Type, plan)?;
+                for (_, value) in fields { self.expression(*value, locals, plan)?; }
+                if let Some(value) = base { self.expression(*value, locals, plan)?; }
+                Ok(())
+            }
+            a::Expr::Block(block) | a::Expr::Loop { body: block } => self.block(*block, locals, plan),
+            a::Expr::If { condition, then_block, otherwise } => {
+                if otherwise.is_none() { plan.structural = true; }
+                self.expression(*condition, locals, plan)?;
+                self.block(*then_block, locals, plan)?;
+                if let Some(value) = otherwise { self.expression(*value, locals, plan)?; }
+                Ok(())
+            }
+            a::Expr::While { condition, body } => {
+                plan.structural = true;
+                self.expression(*condition, locals, plan)?; self.block(*body, locals, plan)
+            }
+            a::Expr::IfLet { pattern, value, then_block, otherwise } => {
+                if otherwise.is_none() { plan.structural = true; }
+                self.expression(*value, locals, plan)?;
+                let mut inner = locals.clone(); self.pattern(*pattern, &mut inner, plan)?;
+                self.block(*then_block, &inner, plan)?;
+                if let Some(value) = otherwise { self.expression(*value, locals, plan)?; }
+                Ok(())
+            }
+            a::Expr::WhileLet { pattern, value, body } => {
+                plan.structural = true;
+                self.expression(*value, locals, plan)?;
+                let mut inner = locals.clone(); self.pattern(*pattern, &mut inner, plan)?;
+                self.block(*body, &inner, plan)
+            }
+            a::Expr::Match { value, arms } => {
+                self.expression(*value, locals, plan)?;
+                for arm in arms {
+                    let mut inner = locals.clone(); self.pattern(arm.pattern, &mut inner, plan)?;
+                    if let Some(guard) = arm.guard { self.expression(guard, &inner, plan)?; }
+                    self.expression(arm.value, &inner, plan)?;
+                }
+                Ok(())
+            }
+            a::Expr::Return(value) | a::Expr::Break(value) => {
+                if let Some(value) = value { self.expression(*value, locals, plan)?; }
+                else { plan.structural = true; }
+                Ok(())
+            }
+            _ => Err(self.boundary("macro, trait, iterator, closure or generated-helper inputs")),
+        }
+    }
+    fn parameters(&self, function: &a::Function, plan: &mut Plan) -> Result<(), Failure> {
+        if plan.nominal_mode && function.outlives.is_empty() {
+            return self.nominal_generics(&function.generics, &function.predicates, plan);
+        }
+        if !function.predicates.is_empty() || !function.outlives.is_empty() {
+            return Err(self.boundary("where-clause or outlives context"));
+        }
+        for parameter in &function.generics {
+            if parameter.default.is_some() || parameter.constant || parameter.implicit {
+                return Err(self.boundary("defaulted, constant or implicit generic parameter"));
+            }
+            if !parameter.lifetime { plan.parameters.push(parameter.name.clone()); }
+            for bound in &parameter.bounds { self.bound(*bound, &parameter.name, plan)?; }
+        }
+        if !function.generics.is_empty() { plan.structural = true; }
+        Ok(())
+    }
+    // Explicit closed scalar applications can retain their exact authored
+    // implementation methods. Each method still goes through implementation(),
+    // including every refused/competing-coherence check; this selects no winner.
+    fn call_implementations(&self, function: usize, arguments: &[usize], plan: &mut Plan) -> Result<(), Failure> {
+        let declaration = &self.program.functions[function];
+        if declaration.generics.len() != arguments.len() || declaration.generics.iter()
+            .any(|parameter| parameter.lifetime || parameter.constant || parameter.implicit) { return Ok(()); }
+        for (parameter, argument) in declaration.generics.iter().zip(arguments) {
+            let node = &self.program.types[*argument];
+            let a::Type::Path(path) = &node.kind else { continue; };
+            if !plain_path(path) || !path.args.is_empty() || self.resolver.generic(node.span, &path.name) { continue; }
+            let (target, item) = self.lookup(node.scope, path, node.span, Namespace::Type)?;
+            if item.is_some() || !scalar(&target) || target == "str" { continue; }
+            let receiver = Receiver::Scalar(target.clone());
+            for bound in &parameter.bounds {
+                let Some(identity) = self.trait_head(*bound) else { continue; };
+                if !matches!(identity, TraitIdentity::Declared(_))
+                    || self.trait_arguments(*bound) != Some(Vec::new()) { continue; }
+                for implementation in &self.program.impls {
+                    let Some(trait_ty) = implementation.trait_ty else { continue; };
+                    if self.trait_head(trait_ty) != Some(identity.clone())
+                        || self.trait_arguments(trait_ty) != Some(Vec::new())
+                        || self.disjoint_receiver(implementation.target, &receiver) { continue; }
+                    let node = &self.program.types[implementation.target];
+                    let a::Type::Path(path) = &node.kind else { continue; };
+                    if !plain_path(path) || !path.args.is_empty() || self.resolver.generic(node.span, &path.name) { continue; }
+                    if self.lookup(node.scope, path, node.span, Namespace::Type)? != (target.clone(), None) { continue; }
+                    for method in &implementation.methods {
+                        if !plan.dependencies.contains(method) { plan.dependencies.push(*method); }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn bound(&self, bound: usize, parameter: &str, plan: &mut Plan) -> Result<(), Failure> {
+        let node = &self.program.types[bound];
+        let a::Type::Path(path) = &node.kind else {
+            return Err(self.boundary("generic bound is not a plain trait path"));
+        };
+        let applied = !path.args.is_empty();
+        if (applied && !plan.nominal_mode) || self.program.relaxed_bounds.contains(&bound) {
+            return Err(self.boundary("applied or relaxed trait bound"));
+        }
+        if applied {
+            plan.applied_contracts = true;
+            plan.nominal_attempt = true;
+        }
+        match self.binding(node.scope, path, node.span, Namespace::Type, plan)? {
+            None if !applied && matches!(&plan.lookups.last().unwrap().result,
+                Some((target, None)) if crate::generics::builtin_trait(target)) => {}
+            Some(a::Item::Trait(index)) => {
+                let declaration = &self.program.traits[index];
+                if !matches!(&plan.lookups.last().unwrap().result,
+                    Some((target, _)) if target == &crate::names::qualified(&declaration.module, &declaration.name)) {
+                    return Err(self.boundary("generic bound needs an exact trait declaration"));
+                }
+                if applied {
+                    if declaration.generics.iter().filter(|parameter| !parameter.lifetime).count()
+                        != self.nominal_argument_count(&path.args) {
+                        return Err(self.boundary("trait application needs all explicit type arguments"));
+                    }
+                    for argument in &path.args { self.ty(*argument, plan)?; }
+                } else if !declaration.generics.is_empty() {
+                    return Err(self.boundary("trait declaration needs additional contracts"));
+                }
+                self.trait_contract(index, plan)?;
+                let key = parameter.to_string();
+                let mut traits = plan.bound_traits.get(&key).cloned().unwrap_or(Vec::new());
+                if !traits.contains(&index) { traits.push(index); }
+                plan.bound_traits.insert(key, traits);
+            }
+            _ => return Err(self.boundary("generic bound has an unproved trait contract")),
+        }
+        Ok(())
+    }
+    // Ordinary bound methods precede known extension traits on a rigid
+    // parameter. Keep that rule; only unproved headers/receivers or recovery
+    // that could hide another implementation prevent the independent replay.
+    fn bound_dispatch(&self, name: &str) -> Result<(), Failure> {
+        if matches!(name, "clone" | "eq" | "ne" | "cmp" | "partial_cmp" | "lt" | "le" | "gt" | "ge") {
+            return Err(self.boundary("method selection needs additional trait or implementation contracts"));
+        }
+        for failure in self.failures {
+            if self.refused_abstract(failure, Some(name)) { return Err(self.refused_coherence(failure)); }
+        }
+        for implementation in &self.program.impls {
+            match self.abstract_impl_target(implementation.target) {
+                Some(false) => continue,
+                Some(true) => {}
+                None => return Err(self.competing(implementation)),
+            }
+            let Some(trait_ty) = implementation.trait_ty else {
+                if implementation.methods.iter().any(|method| self.program.functions[*method].name == name) {
+                    return Err(self.competing(implementation));
+                }
+                continue;
+            };
+            match self.trait_head(trait_ty) {
+                Some(TraitIdentity::Declared(_)) => {}
+                Some(TraitIdentity::Builtin(_)) => {
+                    if implementation.methods.iter().any(|method| self.program.functions[*method].name == name) {
+                        return Err(self.competing(implementation));
+                    }
+                }
+                _ => return Err(self.competing(implementation)),
+            }
+        }
+        Ok(())
+    }
+    fn applied_contract_providers(&self) -> Result<(), Failure> {
+        // The replay checks a rigid definition. Omitted blanket or unresolved
+        // receivers can still supply implicit operations, including cleanup.
+        for failure in self.failures {
+            if self.refused_abstract(failure, None) { return Err(self.refused_coherence(failure)); }
+            if global(failure) || library_scope(self.program, failure.span.file) {
+                return Err(Failure { nominal: true, cause: located(self.program, failure.diagnostic.clone()),
+                    reason: "applied contract depends on refused library or source input".to_string() });
+            }
+        }
+        for implementation in &self.program.impls {
+            // Loaded library declarations are replayed together, including
+            // blanket implementations and their default dependencies.
+            if !library_scope(self.program, implementation.span.file)
+                && self.abstract_impl_target(implementation.target) != Some(false) {
+                return Err(self.competing(implementation));
+            }
+        }
+        Ok(())
+    }
+    fn abstract_impl_target(&self, mut target: usize) -> Option<bool> {
+        while let a::Type::Ref { inner, .. } = &self.program.types[target].kind { target = *inner; }
+        let node = &self.program.types[target];
+        match &node.kind {
+            a::Type::Tuple(_) | a::Type::Slice(_) | a::Type::Array { .. }
+            | a::Type::Never | a::Type::Function { .. } | a::Type::Dyn(_) => Some(false),
+            a::Type::Path(path) if plain_path(path) => {
+                if self.resolver.generic(node.span, &path.name) {
+                    return if path.args.is_empty() { Some(true) } else { None };
+                }
+                match self.lookup(node.scope, path, node.span, Namespace::Type) {
+                    Ok((target, Some(a::Item::Struct(index)))) => {
+                        let declaration = &self.program.structs[index];
+                        if target == crate::names::qualified(&declaration.module, &declaration.name) { Some(false) } else { None }
+                    }
+                    Ok((target, Some(a::Item::Enum(index)))) => {
+                        let declaration = &self.program.enums[index];
+                        if target == crate::names::qualified(&declaration.module, &declaration.name) { Some(false) } else { None }
+                    }
+                    Ok((target, None)) if crate::resolve::intrinsic_type_name(&target) => Some(false),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn trait_owners(&self, mut pending: Vec<usize>) -> Option<BTreeSet<usize>> {
+        let mut seen = BTreeSet::new();
+        while let Some(owner) = pending.pop() {
+            if !seen.insert(owner) { continue; }
+            for bound in &self.program.traits[owner].bounds {
+                match self.trait_head(*bound) {
+                    Some(TraitIdentity::Declared(parent)) => pending.push(parent),
+                    Some(TraitIdentity::Builtin(_)) => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(seen)
+    }
+    fn bound_member(&self, parameter: &str, name: &str, associated: bool, plan: &Plan) -> bool {
+        let Some(owners) = plan.bound_traits.get(&parameter.to_string()) else { return false; };
+        let Some(owners) = self.trait_owners(owners.clone()) else { return false; };
+        for owner in owners {
+            let declaration = &self.program.traits[owner];
+            if associated {
+                if declaration.associated.iter().any(|item| item.name == name) { return true; }
+            } else if declaration.methods.iter().any(|method| self.program.functions[*method].name == name) {
+                return true;
+            }
+        }
+        false
+    }
+    fn associated_type(&self, name: &str, plan: &Plan) -> bool {
+        let Some(at) = name.find("::") else { return false; };
+        self.bound_member(&name[..at], &name[at + 2usize..], true, plan)
+    }
+    fn parameter_local(&self, parameter: &a::Param, locals: &mut Locals, plan: &Plan) {
+        locals.insert(parameter.name.clone());
+        if plan.nominal_mode {
+            if let Some(item) = self.nominal_type_item(parameter.ty, plan, &mut Vec::new()) {
+                locals.nominals.insert(parameter.name.clone(), item);
+            }
+        }
+        let mut ty = parameter.ty;
+        while let a::Type::Ref { inner, .. } = &self.program.types[ty].kind { ty = *inner; }
+        if let a::Type::Path(path) = &self.program.types[ty].kind {
+            if plain_path(path) && path.args.is_empty() && plan.bound_traits.contains_key(&path.name) {
+                locals.receivers.insert(parameter.name.clone(), path.name.clone());
+            }
+        }
+    }
+    // Select the complete authored declaration, including every required
+    // signature and every default body. Recursion only deduplicates source;
+    // ordinary generic and IR checking still validate the whole selected graph.
+    fn trait_contract(&self, owner: usize, plan: &mut Plan) -> Result<(), Failure> {
+        if !plan.contracts.insert(owner) { return Ok(()); }
+        let declaration = &self.program.traits[owner];
+        if self.program.functions.iter().any(|function| contains(function.span, declaration.span))
+            || declaration.methods.iter().any(|method| self.program.macro_expansions.iter()
+                .any(|origin| origin.functions.contains(method))
+                || self.program.macro_invocations.iter()
+                    .any(|call| contains(call.span, self.program.functions[*method].span))) {
+            return Err(self.boundary("method ownership and coherence"));
+        }
+        let item = a::Item::Trait(owner);
+        self.declaration(item, &declaration.module, &declaration.name, declaration.span, plan)?;
+        let scope = self.declaration_scope(&declaration.module)?;
+        let trace = self.observe(scope, &declaration.name, declaration.span, Namespace::Type, false)?;
+        if !matches!(&trace.result, Some((_, Some(a::Item::Trait(found)))) if *found == owner) {
+            return Err(self.boundary("method ownership and coherence"));
+        }
+        self.record_imports(&trace.reads, plan)?;
+        plan.lookups.push(Lookup { span: declaration.span, namespace: Namespace::Type,
+            written: declaration.name.clone(), result: trace.result, reads: trace.reads,
+            import_site: None, pattern_site: false, block_site: None, declaration_site: Some(a::Item::Trait(owner)) });
+        if (!plan.nominal_mode && (!declaration.generics.is_empty() || !declaration.predicates.is_empty()))
+            || !declaration.constants.is_empty()
+            || self.program.macro_expansions.iter().any(|origin| origin.items.contains(&item)) {
+            return Err(self.boundary("trait declaration needs additional contracts"));
+        }
+        let saved_parameters = plan.parameters.clone();
+        let saved_bounds = plan.bound_traits.clone();
+        let saved_receiver = plan.receiver;
+        let saved_body_owner = plan.trait_owner;
+        let saved_nominal_self = plan.nominal_self;
+        plan.nominal_self = None;
+        plan.parameters = vec!["Self".to_string()];
+        plan.bound_traits.clear();
+        plan.bound_traits.insert("Self".to_string(), vec![owner]);
+        plan.receiver = None;
+        plan.trait_owner = None;
+        if plan.nominal_mode { self.nominal_generics(&declaration.generics, &declaration.predicates, plan)?; }
+        for bound in &declaration.bounds { self.bound(*bound, "Self", plan)?; }
+        for associated in &declaration.associated {
+            if !associated.generics.is_empty() || !associated.predicates.is_empty() || associated.value.is_some() {
+                return Err(self.boundary("associated trait declaration needs additional contracts"));
+            }
+            for bound in &associated.bounds {
+                self.bound(*bound, &format!("Self::{}", associated.name), plan)?;
+            }
+        }
+        let owner_bounds = plan.bound_traits.clone();
+        let owner_parameters = plan.parameters.clone();
+        // Keep the earlier trait-input attribute boundary: this selector does
+        // not independently classify metadata on a required/default method.
+        for index in &declaration.methods {
+            let function = &self.program.functions[*index];
+            if function.module != declaration.module || !contains(declaration.span, attributed_span(function.span, &function.attrs))
+                || function.const_qualified || !function.attrs.is_empty() {
+                return Err(self.boundary("trait method needs additional declaration evidence"));
+            }
+            plan.parameters = owner_parameters.clone();
+            plan.bound_traits = owner_bounds.clone();
+            self.parameters(function, plan)?;
+            self.expansions(function, plan)?;
+            let mut locals = Locals::default();
+            for (offset, parameter) in function.params.iter().enumerate() {
+                self.ty(parameter.ty, plan)?;
+                let patterns = self.program.function_patterns.get(index).cloned().unwrap_or(Vec::new());
+                let mut pattern = None;
+                for (position, candidate) in patterns { if position == offset { pattern = Some(candidate); } }
+                if let Some(pattern) = pattern { self.pattern(pattern, &mut locals, plan)?; }
+                else { self.parameter_local(parameter, &mut locals, plan); }
+            }
+            self.ty(function.result, plan)?;
+            if let Some(body) = function.body { self.block(body, &locals, plan)?; }
+        }
+        plan.parameters = saved_parameters;
+        plan.bound_traits = saved_bounds;
+        plan.receiver = saved_receiver;
+        plan.trait_owner = saved_body_owner;
+        plan.nominal_self = saved_nominal_self;
+        plan.structural = true;
+        Ok(())
+    }
+    fn declaration(&self, item: a::Item, module: &str, name: &str, span: a::Span,
+        plan: &mut Plan) -> Result<(), Failure> {
+        if let Some(refusal) = self.overlap(span) { return Err(refusal); }
+        let scope = self.declaration_scope(module)?;
+        if let Some(refusal) = poisoned(self.program, self.failures, scope, name) { return Err(refusal); }
+        if !plan.declarations.contains(&item) { plan.declarations.push(item); }
+        Ok(())
+    }
+    fn overlap(&self, span: a::Span) -> Option<Failure> {
+        self.failures.iter().find(|failure| intersects(span, failure.span))
+            .map(|failure| Failure { nominal: false, cause: located(self.program, failure.diagnostic.clone()),
+                reason: "the authored item overlaps a refused source region".to_string() })
+    }
+    fn nominal_argument_count(&self, arguments: &[usize]) -> usize {
+        let mut count = 0usize;
+        for argument in arguments {
+            if !matches!(&self.program.types[*argument].kind, a::Type::Path(path)
+                if plain_path(path) && path.args.is_empty() && path.name.starts_with('\'')) { count += 1usize; }
+        }
+        count
+    }
+    fn nominal_parts(&self, item: a::Item) -> Result<(String, String, a::Span,
+        Vec<a::GenericParam>, Vec<a::WherePredicate>, Vec<a::Attribute>), Failure> {
+        match item {
+            a::Item::Struct(index) => {
+                let value = &self.program.structs[index];
+                Ok((value.module.clone(), value.name.clone(), value.span, value.generics.clone(), value.predicates.clone(), value.attrs.clone()))
+            }
+            a::Item::Enum(index) => {
+                let value = &self.program.enums[index];
+                Ok((value.module.clone(), value.name.clone(), value.span, value.generics.clone(), value.predicates.clone(), value.attrs.clone()))
+            }
+            a::Item::Alias(index) => {
+                let value = &self.program.aliases[index];
+                Ok((value.module.clone(), value.name.clone(), value.span, value.generics.clone(), value.predicates.clone(), Vec::new()))
+            }
+            _ => Err(self.boundary("nominal type needs a struct, enum or complete alias")),
+        }
+    }
+    fn nominal_generics(&self, generics: &[a::GenericParam], predicates: &[a::WherePredicate], plan: &mut Plan) -> Result<(), Failure> {
+        for parameter in generics {
+            if parameter.default.is_some() || parameter.constant || parameter.implicit {
+                return Err(self.boundary("nominal generic declaration has an unproved default, const or implicit parameter"));
+            }
+            if !parameter.lifetime && !plan.parameters.contains(&parameter.name) { plan.parameters.push(parameter.name.clone()); }
+        }
+        for parameter in generics {
+            for bound in &parameter.bounds { self.bound(*bound, &parameter.name, plan)?; }
+        }
+        for predicate in predicates {
+            let node = &self.program.types[predicate.target];
+            let a::Type::Path(path) = &node.kind else {
+                return Err(self.boundary("nominal where predicate needs a declared type parameter"));
+            };
+            if !plain_path(path) || !path.args.is_empty() || !plan.parameters.contains(&path.name) {
+                return Err(self.boundary("nominal where predicate needs a declared type parameter"));
+            }
+            self.ty(predicate.target, plan)?;
+            for bound in &predicate.bounds { self.bound(*bound, &path.name, plan)?; }
+        }
+        if !generics.is_empty() || !predicates.is_empty() { plan.structural = true; }
+        Ok(())
+    }
+    // Only source identity is propagated. Ordinary inference still decides the
+    // arguments, reference form, field validity and method ranking after replay.
+    fn nominal_type_item(&self, index: usize, plan: &Plan, aliases: &mut Vec<usize>) -> Option<a::Item> {
+        let node = &self.program.types[index];
+        match &node.kind {
+            a::Type::Ref { inner, .. } => self.nominal_type_item(*inner, plan, aliases),
+            a::Type::Path(path) if plain_path(path) => {
+                if path.name == "Self" && path.args.is_empty() { return plan.nominal_self; }
+                if self.resolver.generic(node.span, &path.name) { return None; }
+                let (target, item) = self.lookup(node.scope, path, node.span, Namespace::Type).ok()?;
+                let item = item?;
+                let (module, name, _, _, _, _) = self.nominal_parts(item).ok()?;
+                if target != crate::names::qualified(&module, &name) { return None; }
+                if let a::Item::Alias(alias) = item {
+                    if aliases.contains(&alias) { return None; }
+                    aliases.push(alias);
+                    self.nominal_type_item(self.program.aliases[alias].ty, plan, aliases)
+                } else { Some(item) }
+            }
+            _ => None,
+        }
+    }
+    fn nominal_value(&self, index: usize, locals: &Locals, plan: &Plan) -> Option<a::Item> {
+        let node = &self.program.exprs[index];
+        match &node.kind {
+            a::Expr::Path(path) if plain_path(path) && path.args.is_empty() && locals.contains(&path.name) =>
+                locals.nominals.get(&path.name).copied(),
+            a::Expr::Borrow { value, .. } => self.nominal_value(*value, locals, plan),
+            a::Expr::Cast { ty, .. } => self.nominal_type_item(*ty, plan, &mut Vec::new()),
+            a::Expr::Struct { path, .. } | a::Expr::Path(path) => {
+                if !plain_path(path) { return None; }
+                if path.name == "Self" || path.name.starts_with("Self::") { return plan.nominal_self; }
+                match self.lookup(node.scope, path, node.span, Namespace::Type).ok()?.1 {
+                    Some(item) if matches!(item, a::Item::Struct(_) | a::Item::Enum(_)) => Some(item),
+                    Some(a::Item::Constant(index)) => self.nominal_type_item(self.program.constants[index].ty, plan, &mut Vec::new()),
+                    _ => None,
+                }
+            }
+            a::Expr::Call { callee, .. } => {
+                let target = &self.program.exprs[*callee];
+                let a::Expr::Path(path) = &target.kind else { return None; };
+                if locals.contains(&path.name) { return None; }
+                if let Ok((_, Some(a::Item::Function(function)))) = self.lookup(target.scope, path, target.span, Namespace::Value) {
+                    return self.nominal_type_item(self.program.functions[function].result, plan, &mut Vec::new());
+                }
+                let item = if path.name == "Self" || path.name.starts_with("Self::") { plan.nominal_self }
+                    else { self.lookup(target.scope, path, target.span, Namespace::Value).ok()?.1 }?;
+                let (module, name, _, _, _, _) = self.nominal_parts(item).ok()?;
+                let qualified = crate::names::qualified(&module, &name);
+                let written = if path.name.starts_with("Self::") { format!("{qualified}{}", &path.name[4usize..]) }
+                    else { self.lookup(target.scope, path, target.span, Namespace::Value).ok()?.0 };
+                if written == qualified { return Some(item); }
+                let prefix = format!("{qualified}::");
+                if !written.starts_with(&prefix) { return None; }
+                let suffix = &written[prefix.len()..];
+                if let a::Item::Enum(index) = item {
+                    if self.program.enums[index].variants.iter().any(|variant| variant.name == suffix) { return Some(item); }
+                }
+                self.nominal_method_result(item, suffix, plan)
+            }
+            a::Expr::Field { value, name } => {
+                let a::Item::Struct(index) = self.nominal_value(*value, locals, plan)? else { return None; };
+                let mut field_type = None;
+                for field in &self.program.structs[index].fields { if &field.name == name { field_type = Some(field.ty); } }
+                self.nominal_type_item(field_type?, plan, &mut Vec::new())
+            }
+            a::Expr::Method { receiver, name, .. } => {
+                let item = self.nominal_value(*receiver, locals, plan)?;
+                self.nominal_method_result(item, name, plan)
+            }
+            _ => None,
+        }
+    }
+    fn nominal_disjoint(&self, mut target: usize, item: a::Item) -> bool {
+        while let a::Type::Ref { inner, .. } = &self.program.types[target].kind { target = *inner; }
+        let node = &self.program.types[target];
+        match &node.kind {
+            a::Type::Path(path) if plain_path(path) && !self.resolver.generic(node.span, &path.name) => {
+                match self.lookup(node.scope, path, node.span, Namespace::Type) {
+                    Ok((target, Some(other))) if matches!(other, a::Item::Struct(_) | a::Item::Enum(_)) => {
+                        let Ok((module, name, _, _, _, _)) = self.nominal_parts(other) else { return false; };
+                        target == crate::names::qualified(&module, &name) && other != item
+                    }
+                    Ok((target, None)) => crate::resolve::intrinsic_type_name(&target),
+                    _ => false,
+                }
+            }
+            a::Type::Tuple(_) | a::Type::Slice(_) | a::Type::Array { .. } | a::Type::Never | a::Type::Function { .. } | a::Type::Dyn(_) => true,
+            _ => false,
+        }
+    }
+    fn nominal_targets_disjoint(&self, left: usize, right: usize, item: a::Item) -> bool {
+        // Aliases can discard or reorder arguments. Only direct source heads
+        // with closed scalar arguments prove disjoint receiver applications.
+        for target in vec![left, right] {
+            let node = &self.program.types[target];
+            let a::Type::Path(path) = &node.kind else { return false; };
+            if !plain_path(path) { return false; }
+            let Ok((target, Some(found))) = self.lookup(node.scope, path, node.span, Namespace::Type) else { return false; };
+            let Ok((module, name, _, _, _, _)) = self.nominal_parts(found) else { return false; };
+            if found != item || target != crate::names::qualified(&module, &name) { return false; }
+        }
+        let Some(left) = self.trait_arguments(left) else { return false; };
+        let Some(right) = self.trait_arguments(right) else { return false; };
+        left.len() == right.len() && left != right
+    }
+    fn nominal(&self, item: a::Item, plan: &mut Plan) -> Result<(), Failure> {
+        plan.nominal_attempt = true;
+        if plan.nominals.contains(&item) { return Ok(()); }
+        let (module, name, span, generics, predicates, attrs) = self.nominal_parts(item)?;
+        let derived = derives::entries(self.program, item).map_err(|reason: String| self.boundary(&reason))?;
+        if self.program.functions.iter().enumerate().any(|(index, function)| contains(function.span, span)
+            && !derived.iter().any(|entry| entry.function == index))
+            || self.program.macro_expansions.iter().any(|origin| origin.items.contains(&item))
+            || self.program.macro_invocations.iter().any(|call| contains(call.span, span)) {
+            return Err(self.boundary("nominal declaration has a nested or generated owner"));
+        }
+        for attr in &attrs {
+            if attr.name == "derive" && attr.args.iter().all(|name| matches!(name.as_str(),
+                "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Default" | "Debug" | "Hash")) { continue; }
+            if !crate::syntax::lint_attribute(&attr.name)
+                && !matches!(attr.name.as_str(), "cfg" | "doc" | "deprecated" | "rustfmt::skip" | "repr") {
+                return Err(self.boundary("nominal attribute needs additional generated declaration evidence"));
+            }
+        }
+        self.declaration(item, &module, &name, attributed_span(span, &attrs), plan)?;
+        let scope = self.declaration_scope(&module)?;
+        let trace = self.observe(scope, &name, span, Namespace::Type, false)?;
+        if !matches!(&trace.result, Some((target, Some(found)))
+            if *found == item && target == &crate::names::qualified(&module, &name)) {
+            return Err(self.boundary("nominal declaration owner binding is not exact"));
+        }
+        self.record_imports(&trace.reads, plan)?;
+        plan.lookups.push(Lookup { span, namespace: Namespace::Type, written: name,
+            result: trace.result, reads: trace.reads, import_site: None, pattern_site: false,
+            block_site: None, declaration_site: Some(item) });
+        plan.nominals.push(item);
+        if derives::library_item(self.program, item) {
+            // Every declaration, field, implementation and helper in the loaded
+            // library is replayed from its original text and checked ordinarily.
+            // Inspecting only a subset of its bodies would lose that closure.
+            self.container_library(plan)?;
+            return Ok(());
+        }
+        if !derived.is_empty() {
+            self.derive_bindings(item, plan)?;
+            for entry in &derived {
+                plan.derived_impls.insert(entry.owner);
+                if !plan.dependencies.contains(&entry.function) { plan.dependencies.push(entry.function); }
+            }
+        }
+        let saved_parameters = plan.parameters.clone();
+        let saved_bounds = plan.bound_traits.clone();
+        let saved_self = plan.nominal_self;
+        let saved_receiver = plan.receiver;
+        let saved_trait = plan.trait_owner;
+        plan.parameters.clear(); plan.bound_traits.clear(); plan.receiver = None; plan.trait_owner = None;
+        plan.nominal_self = Some(item);
+        self.nominal_generics(&generics, &predicates, plan)?;
+        match item {
+            a::Item::Struct(index) => {
+                for field in &self.program.structs[index].fields { self.ty(field.ty, plan)?; }
+            }
+            a::Item::Enum(index) => {
+                for variant in &self.program.enums[index].variants {
+                    for field in &variant.fields { self.ty(field.ty, plan)?; }
+                    if let Some(value) = variant.discriminant { self.expression(value, &Locals::default(), plan)?; }
+                }
+            }
+            a::Item::Alias(index) => self.ty(self.program.aliases[index].ty, plan)?,
+            _ => (),
+        }
+        if !matches!(item, a::Item::Alias(_)) {
+            for failure in self.failures {
+                if self.refused_nominal(failure, item) {
+                    return Err(self.refused_coherence(failure));
+                }
+            }
+            let mut inherent_names: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (owner, implementation) in self.program.impls.iter().enumerate() {
+                if implementation.trait_ty.is_some() || self.nominal_disjoint(implementation.target, item) { continue; }
+                let mut names = Vec::new();
+                for method in &implementation.methods { names.push(self.program.functions[*method].name.clone()); }
+                for constant in &implementation.constants { names.push(self.program.constants[*constant].name.clone()); }
+                for name in names {
+                    if let Some(previous) = inherent_names.get(&name) {
+                        for other in previous {
+                            if !self.nominal_targets_disjoint(self.program.impls[*other].target, implementation.target, item) {
+                                return Err(self.boundary(&format!("nominal inherent member {name} has overlapping declarations")));
+                            }
+                        }
+                    }
+                    if !inherent_names.contains_key(&name) { inherent_names.insert(name.clone(), Vec::new()); }
+                    inherent_names.get_mut(&name).unwrap().push(owner);
+                }
+            }
+            for (owner, implementation) in self.program.impls.iter().enumerate() {
+                if self.nominal_disjoint(implementation.target, item) { continue; }
+                if derived.iter().any(|entry| entry.owner == owner) { continue; }
+                if !derived.is_empty() && self.derive_competitor(owner, &derived) {
+                    return Err(self.boundary("nominal derive competes with an authored or unproved implementation"));
+                }
+                if let Some(trait_ty) = implementation.trait_ty {
+                    match self.trait_head(trait_ty) {
+                        // Known declared traits have no implicit field/drop role.
+                        // A demanded member below selects their complete contract.
+                        Some(TraitIdentity::Declared(_)) => continue,
+                        Some(TraitIdentity::Builtin(_)) => (),
+                        _ => return Err(self.boundary("nominal implementation has an unproved trait identity")),
+                    }
+                }
+                if self.nominal_type_item(implementation.target, plan, &mut Vec::new()) != Some(item) {
+                    return Err(self.boundary("nominal implementation has an unproved receiver identity"));
+                }
+                self.nominal_implementation(owner, plan)?;
+            }
+        }
+        if !plan.derived_impls.is_empty() { self.derive_support_coherence(plan)?; }
+        plan.parameters = saved_parameters; plan.bound_traits = saved_bounds;
+        plan.nominal_self = saved_self; plan.receiver = saved_receiver; plan.trait_owner = saved_trait;
+        plan.structural = true;
+        Ok(())
+    }
+    fn nominal_implementation(&self, owner: usize, plan: &mut Plan) -> Result<(), Failure> {
+        if !plan.complete_impls.insert(owner) { return Ok(()); }
+        let implementation = &self.program.impls[owner];
+        let Some(authored) = &implementation.authored else {
+            return Err(self.boundary("complete nominal implementation has no authored header"));
+        };
+        if let Some(failure) = self.overlap(implementation.span) { return Err(failure); }
+        if !authored.refused_members.is_empty() || authored.methods.len() != implementation.methods.len()
+            || !implementation.associated.is_empty()
+            || self.program.macro_expansions.iter().any(|origin| origin.implementations.contains(&owner))
+            || self.program.functions.iter().any(|function| contains(function.span, implementation.span)) {
+            return Err(self.boundary("nominal implementation has incomplete or generated members"));
+        }
+        self.declaration_scope(&implementation.module)?;
+        let parameters = plan.parameters.clone(); let bounds = plan.bound_traits.clone();
+        let nominal_self = plan.nominal_self; let receiver = plan.receiver; let trait_owner = plan.trait_owner;
+        plan.parameters.clear(); plan.bound_traits.clear(); plan.receiver = None; plan.trait_owner = None;
+        self.nominal_generics(&implementation.generics, &implementation.predicates, plan)?;
+        let Some(item) = self.nominal_type_item(implementation.target, plan, &mut Vec::new()) else {
+            return Err(self.boundary("complete nominal implementation needs an exact source receiver"));
+        };
+        plan.nominal_self = Some(item);
+        self.ty(implementation.target, plan)?;
+        plan.parameters.push("Self".to_string());
+        if let Some(trait_ty) = implementation.trait_ty {
+            if matches!(self.trait_head(trait_ty), Some(TraitIdentity::Builtin(_))) {
+                let node = &self.program.types[trait_ty];
+                let a::Type::Path(path) = &node.kind else { return Err(self.boundary("nominal builtin implementation needs a plain trait")); };
+                if !path.args.is_empty() { return Err(self.boundary("nominal builtin implementation has unproved arguments")); }
+                self.binding(node.scope, path, node.span, Namespace::Type, plan)?;
+            } else {
+                let application = self.trait_input(trait_ty, plan)?;
+                for (other, candidate) in self.program.impls.iter().enumerate() {
+                    if other == owner || self.nominal_disjoint(candidate.target, item) { continue; }
+                    let Some(other_trait) = candidate.trait_ty else { continue; };
+                    let Some(identity) = self.trait_head(other_trait) else {
+                        return Err(self.boundary("nominal trait implementation has an unproved competing identity"));
+                    };
+                    if identity != application.0 { continue; }
+                    if self.trait_arguments(other_trait).is_some_and(|arguments|
+                        arguments.len() == application.1.len() && arguments != application.1) { continue; }
+                    return Err(self.boundary("nominal trait implementation has an overlapping or unproved competing header"));
+                }
+            }
+        }
+        for method in &implementation.methods {
+            let function = &self.program.functions[*method];
+            if function.module != implementation.module || !contains(implementation.span, attributed_span(function.span, &function.attrs))
+                || function.body.is_none() || self.program.macro_expansions.iter().any(|origin| origin.functions.contains(method)) {
+                return Err(self.boundary("complete nominal implementation member ownership is unproved"));
+            }
+            if !plan.dependencies.contains(method) { plan.dependencies.push(*method); }
+        }
+        for constant in &implementation.constants {
+            let value = &self.program.constants[*constant];
+            self.ty(value.ty, plan)?;
+            self.expression(value.value, &Locals::default(), plan)?;
+        }
+        plan.parameters = parameters; plan.bound_traits = bounds; plan.nominal_self = nominal_self;
+        plan.receiver = receiver; plan.trait_owner = trait_owner; plan.structural = true;
+        Ok(())
+    }
+    fn nominal_method_result(&self, item: a::Item, name: &str, plan: &Plan) -> Option<a::Item> {
+        let mut result = None;
+        for implementation in &self.program.impls {
+            if self.nominal_disjoint(implementation.target, item) { continue; }
+            if let Some(trait_ty) = implementation.trait_ty {
+                let owners = match self.trait_head(trait_ty) {
+                    Some(TraitIdentity::Declared(owner)) => self.trait_owners(vec![owner])?,
+                    Some(TraitIdentity::Builtin(_)) => BTreeSet::new(),
+                    _ => return None,
+                };
+                if implementation.methods.iter().any(|method| self.program.functions[*method].name == name) { return None; }
+                for owner in owners {
+                    if self.program.traits[owner].methods.iter().any(|method| self.program.functions[*method].name == name) { return None; }
+                }
+                continue;
+            }
+            for method in &implementation.methods {
+                let function = &self.program.functions[*method];
+                if function.name != name { continue; }
+                let mut context = plan.clone(); context.nominal_self = Some(item);
+                let candidate = self.nominal_type_item(function.result, &context, &mut Vec::new())?;
+                if result.is_some_and(|previous| previous != candidate) { return None; }
+                result = Some(candidate);
+            }
+        }
+        result
+    }
+    fn nominal_method(&self, item: a::Item, name: &str, scope: usize, span: a::Span, plan: &mut Plan) -> Result<(), Failure> {
+        for failure in self.failures {
+            if self.refused_method(failure, item, name) { return Err(self.refused_coherence(failure)); }
+        }
+        // This only selects a possible complete inherent source member. If the
+        // provider population is open, ordinary checked call and cleanup facts
+        // must prove that omitted implementations cannot change its meaning.
+        if plan.library_support && derives::library_item(self.program, item)
+            && self.container_inherent_member(item, name, plan)
+            && self.derive_support_coherence(plan).is_err() {
+            plan.provider_audit = true;
+            return Ok(());
+        }
+        let mut selected = false;
+        for (owner, implementation) in self.program.impls.iter().enumerate() {
+            if self.nominal_disjoint(implementation.target, item) { continue; }
+            let mut supplies = implementation.methods.iter().any(|method| self.program.functions[*method].name == name);
+            if let Some(trait_ty) = implementation.trait_ty {
+                match self.trait_head(trait_ty) {
+                    Some(TraitIdentity::Declared(index)) => {
+                        let Some(owners) = self.trait_owners(vec![index]) else {
+                            return Err(self.boundary("concrete method has an unproved inherited trait contract"));
+                        };
+                        for owner in owners {
+                            if self.program.traits[owner].methods.iter().any(|method| self.program.functions[*method].name == name) { supplies = true; }
+                        }
+                    }
+                    Some(TraitIdentity::Builtin(_)) => (),
+                    _ => return Err(self.boundary("concrete method has an unproved competing trait identity")),
+                }
+            }
+            if !supplies { continue; }
+            if plan.library_support && library_scope(self.program, implementation.span.file) {
+                if let Some(TraitIdentity::Declared(owner)) = implementation.trait_ty.and_then(|ty| self.trait_head(ty)) {
+                    self.container_trait_scope(owner, scope, span, plan)?;
+                }
+                selected = true;
+                continue;
+            }
+            // Method syntax does not name its available trait import. Until
+            // those implicit lexical slots are replayed, retaining an impl
+            // alone can change ordinary ambiguity or precedence.
+            if implementation.trait_ty.is_some_and(|ty| matches!(self.trait_head(ty), Some(TraitIdentity::Declared(_)))) {
+                return Err(self.boundary("concrete method competes with a declared trait contract"));
+            }
+            if self.nominal_type_item(implementation.target, plan, &mut Vec::new()) != Some(item) {
+                return Err(self.boundary("concrete method has a generic or unproved competing receiver"));
+            }
+            self.nominal_implementation(owner, plan)?;
+            selected = true;
+        }
+        if !selected { return Err(self.boundary("concrete method has no complete authored implementation")); }
+        Ok(())
+    }
+    fn nominal_value_path(&self, scope: usize, path: &a::Path, span: a::Span, namespace: Namespace,
+        plan: &mut Plan) -> Result<a::Item, Failure> {
+        for argument in &path.args { self.ty(*argument, plan)?; }
+        let binding = self.binding(scope, path, span, namespace, plan)?;
+        let item = binding.or_else(|| if path.name == "Self" || path.name.starts_with("Self::") { plan.nominal_self } else { None })
+            .ok_or_else(|| self.boundary("nominal value has no complete source owner"))?;
+        let (module, name, _, generics, _, _) = self.nominal_parts(item)?;
+        if !path.args.is_empty() && generics.iter().filter(|parameter| !parameter.lifetime).count() != self.nominal_argument_count(&path.args) {
+            return Err(self.boundary("nominal value has an unproved generic application"));
+        }
+        self.nominal(item, plan)?;
+        let qualified = crate::names::qualified(&module, &name);
+        let target = if path.name == "Self" { qualified.clone() }
+            else if path.name.starts_with("Self::") { format!("{qualified}{}", &path.name[4usize..]) }
+            else { self.lookup(scope, path, span, namespace)?.0 };
+        if target == qualified { return Ok(item); }
+        let prefix = format!("{qualified}::");
+        if !target.starts_with(&prefix) {
+            return Err(self.boundary("nominal value path has an unexpected owner"));
+        }
+        let member = &target[prefix.len()..];
+        if let a::Item::Enum(index) = item {
+            if self.program.enums[index].variants.iter().any(|variant| variant.name == member) { return Ok(item); }
+        }
+        if self.program.impls.iter().any(|implementation| !self.nominal_disjoint(implementation.target, item)
+            && implementation.constants.iter().any(|constant| self.program.constants[*constant].name == member)) {
+            return Err(self.boundary("nominal associated constant needs original member binding evidence"));
+        }
+        self.nominal_method(item, member, scope, span, plan)?;
+        Ok(item)
+    }
+    fn nominal_field_type(&self, id: usize, plan: &mut Plan) -> Result<(), Failure> {
+        let node = &self.program.types[id];
+        if !matches!(&node.kind, a::Type::Path(path)
+            if plain_path(path) && path.args.is_empty() && scalar(&path.name) && path.name != "str"
+                && !self.resolver.generic(node.span, &path.name)) {
+            return Err(self.boundary("receiver field needs an additional type or destructor"));
+        }
+        self.ty(id, plan)
+    }
+    fn receiver(&self, index: usize, root: usize, plan: &mut Plan) -> Result<Vec<String>, Failure> {
+        let declaration = &self.program.structs[index];
+        let item = a::Item::Struct(index);
+        if !declaration.generics.is_empty() || !declaration.predicates.is_empty()
+            || self.program.macro_expansions.iter().any(|origin| origin.items.contains(&item))
+            || self.program.files[declaration.span.file].crate_root != root {
+            return Err(self.boundary("receiver needs a complete nominal declaration"));
+        }
+        let mut derives = Vec::new();
+        for attr in &declaration.attrs {
+            if attr.name == "derive" && attr.args.iter().all(|name| matches!(name.as_str(),
+                "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord")) {
+                derives.extend_from_slice(&attr.args);
+            } else if !crate::syntax::lint_attribute(&attr.name)
+                && !matches!(attr.name.as_str(), "cfg" | "doc" | "deprecated" | "rustfmt::skip") {
+                return Err(self.boundary("receiver attribute needs additional declaration evidence"));
+            }
+        }
+        let extent = attributed_span(declaration.span, &declaration.attrs);
+        self.declaration(item, &declaration.module, &declaration.name, extent, plan)?;
+        for field in &declaration.fields { self.nominal_field_type(field.ty, plan)?; }
+        Ok(derives)
+    }
+    fn trait_head(&self, id: usize) -> Option<TraitIdentity> {
+        let node = &self.program.types[id];
+        let a::Type::Path(path) = &node.kind else { return None; };
+        if self.resolver.generic(node.span, &path.name) { return None; }
+        let (target, item) = self.lookup(node.scope, path, node.span, Namespace::Type).ok()?;
+        match item {
+            Some(a::Item::Trait(index)) => {
+                let declaration = &self.program.traits[index];
+                if target == crate::names::qualified(&declaration.module, &declaration.name) {
+                    return Some(TraitIdentity::Declared(index));
+                }
+                None
+            }
+            None if crate::generics::builtin_trait(&target) => Some(TraitIdentity::Builtin(target)),
+            _ => None,
+        }
+    }
+    fn trait_arguments(&self, id: usize) -> Option<Vec<String>> {
+        let a::Type::Path(path) = &self.program.types[id].kind else { return None; };
+        let mut arguments = Vec::new();
+        for argument in &path.args {
+            let node = &self.program.types[*argument];
+            let a::Type::Path(path) = &node.kind else { return None; };
+            if !path.args.is_empty() || self.resolver.generic(node.span, &path.name) { return None; }
+            let (target, item) = self.lookup(node.scope, path, node.span, Namespace::Type).ok()?;
+            if item.is_some() || !scalar(&target) || target == "str" { return None; }
+            arguments.push(target);
+        }
+        Some(arguments)
+    }
+    fn trait_input(&self, id: usize, plan: &mut Plan) -> Result<(TraitIdentity, Vec<String>), Failure> {
+        let node = &self.program.types[id];
+        let a::Type::Path(path) = &node.kind else { return Err(self.boundary("non-path trait implementation")); };
+        self.binding(node.scope, path, node.span, Namespace::Type, plan)?;
+        let Some(identity) = self.trait_head(id) else {
+            return Err(self.boundary("implementation needs an exact trait declaration"));
+        };
+        let Some(arguments) = self.trait_arguments(id) else {
+            return Err(self.boundary("trait application needs closed scalar arguments"));
+        };
+        for argument in &path.args { self.ty(*argument, plan)?; }
+        if let TraitIdentity::Declared(index) = &identity {
+            if arguments.is_empty() && self.program.traits[*index].generics.is_empty() {
+                self.trait_contract(*index, plan)?;
+                return Ok((identity.clone(), arguments));
+            }
+        }
+        match &identity {
+            TraitIdentity::Builtin(name) if name == "Drop" && arguments.is_empty() => {}
+            TraitIdentity::Declared(index) => {
+                let declaration = &self.program.traits[*index];
+                let item = a::Item::Trait(*index);
+                if !declaration.predicates.is_empty() || !declaration.bounds.is_empty()
+                    || !declaration.associated.is_empty() || !declaration.constants.is_empty()
+                    || self.program.macro_expansions.iter().any(|origin| origin.items.contains(&item))
+                    || declaration.generics.len() != arguments.len() || declaration.generics.iter().any(|parameter|
+                        parameter.lifetime || parameter.constant || parameter.implicit
+                            || parameter.default.is_some() || !parameter.bounds.is_empty()) {
+                    return Err(self.boundary("trait declaration needs additional contracts"));
+                }
+                self.declaration(item, &declaration.module, &declaration.name, declaration.span, plan)?;
+                let previous = plan.parameters.len();
+                plan.parameters.push("Self".to_string());
+                for parameter in &declaration.generics { plan.parameters.push(parameter.name.clone()); }
+                for method in &declaration.methods {
+                    let method = &self.program.functions[*method];
+                    if method.body.is_some() || !method.generics.is_empty() || !method.predicates.is_empty()
+                        || !method.outlives.is_empty() || !method.attrs.is_empty() {
+                        return Err(self.boundary("trait method needs additional declaration evidence"));
+                    }
+                    for parameter in &method.params { self.ty(parameter.ty, plan)?; }
+                    self.ty(method.result, plan)?;
+                }
+                while plan.parameters.len() > previous { plan.parameters.pop(); }
+            }
+            _ => return Err(self.boundary("intrinsic trait implementation needs additional contracts")),
+        }
+        Ok((identity, arguments))
+    }
+    fn disjoint_receiver(&self, id: usize, receiver: &Receiver) -> bool {
+        let node = &self.program.types[id];
+        match &node.kind {
+            a::Type::Tuple(_) | a::Type::Ref { .. } | a::Type::Slice(_) | a::Type::Array { .. }
+            | a::Type::Never | a::Type::Function { .. } | a::Type::Dyn(_) => true,
+            a::Type::Path(path) if !self.resolver.generic(node.span, &path.name) => {
+                let Ok((target, item)) = self.lookup(node.scope, path, node.span, Namespace::Type) else {
+                    return false;
+                };
+                match item {
+                    Some(a::Item::Struct(index)) if !matches!(receiver, Receiver::Struct(selected) if *selected == index) => {
+                        let declaration = &self.program.structs[index];
+                        target == crate::names::qualified(&declaration.module, &declaration.name)
+                    }
+                    Some(a::Item::Enum(index)) => {
+                        let declaration = &self.program.enums[index];
+                        target == crate::names::qualified(&declaration.module, &declaration.name)
+                    }
+                    None => crate::resolve::intrinsic_type_name(&target)
+                        && !matches!(receiver, Receiver::Scalar(name) if name == &target),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    fn competing(&self, implementation: &a::Impl) -> Failure {
+        let mut inputs = vec![implementation.target];
+        if let Some(trait_ty) = implementation.trait_ty {
+            inputs.push(trait_ty);
+            if let a::Type::Path(path) = &self.program.types[trait_ty].kind {
+                inputs.extend_from_slice(&path.args);
+            }
+        }
+        for input in inputs {
+            let node = &self.program.types[input];
+            if let a::Type::Path(path) = &node.kind {
+                if let Ok(trace) = self.resolver.diagnostic_trace(node.scope, &path.name, Namespace::Type, node.span, true) {
+                    if let Some(refusal) = traced_poison(self.program, self.failures, node.scope, &path.name, &trace.reads) {
+                        return refusal;
+                    }
+                }
+            }
+        }
+        let cause = a::Diagnostic::new(implementation.span, "E_BLOCKED",
+            "implementation header may overlap the independent item closure");
+        Failure { nominal: false, cause: located(self.program, cause),
+            reason: "receiver selection or destruction needs a competing implementation".to_string() }
+    }
+    fn recovery_owner(&self, failure: &Recovery) -> Option<&a::Impl> {
+        if failure.kind != "item" || failure.namespace { return None; }
+        let span = failure.span;
+        let index = self.recovery_owners.get(&(span.file, span.start, span.end)).copied().flatten()?;
+        self.program.impls.get(index)
+    }
+    fn possibly_applicable(&self, implementation: &a::Impl, receiver: &Receiver,
+        application: Option<&(TraitIdentity, Vec<String>)>, derives: &[String]) -> bool {
+        if self.disjoint_receiver(implementation.target, receiver) { return false; }
+        let Some(ty) = implementation.trait_ty else { return application.is_none(); };
+        let Some(identity) = self.trait_head(ty) else { return true; };
+        if let TraitIdentity::Builtin(name) = &identity {
+            if name == "Drop" || derives.contains(name) { return true; }
+        }
+        if let Some((selected, arguments)) = application {
+            return &identity == selected && self.trait_arguments(ty).is_none_or(|other|
+                other.len() != arguments.len() || &other == arguments);
+        }
+        false
+    }
+    fn refused_coherence(&self, failure: &Recovery) -> Failure {
+        Failure { nominal: false, cause: located(self.program, failure.diagnostic.clone()),
+            reason: "implementation coherence depends on refused source".to_string() }
+    }
+    fn coherence(&self, owner: usize, receiver: &Receiver, application: Option<&(TraitIdentity, Vec<String>)>,
+        derives: &[String], plan: &mut Plan) -> Result<(), Failure> {
+        let mut destructor = None;
+        for (other, implementation) in self.program.impls.iter().enumerate() {
+            if other == owner || self.disjoint_receiver(implementation.target, receiver) { continue; }
+            let Some(trait_ty) = implementation.trait_ty else {
+                if application.is_none() { return Err(self.competing(implementation)); }
+                continue;
+            };
+            let Some(identity) = self.trait_head(trait_ty) else { return Err(self.competing(implementation)); };
+            if let Some((selected, arguments)) = application {
+                if &identity == selected {
+                    if self.trait_arguments(trait_ty).is_none_or(|other|
+                        other.len() != arguments.len() || &other == arguments) {
+                        return Err(self.competing(implementation));
+                    }
+                }
+            }
+            if let TraitIdentity::Builtin(name) = &identity {
+                if derives.contains(name) { return Err(self.competing(implementation)); }
+                if name == "Drop" {
+                    if destructor.is_some() || implementation.methods.is_empty() {
+                        return Err(self.competing(implementation));
+                    }
+                    destructor = Some(other);
+                }
+            }
+        }
+        if let Some(destructor) = destructor {
+            let implementation = &self.program.impls[destructor];
+            // The dependency must recheck the destructor as an ordinary impl.
+            // An unknown receiver could instead hide an overlap.
+            let node = &self.program.types[implementation.target];
+            if !matches!(&node.kind, a::Type::Path(path) if path.args.is_empty()
+                && matches!(self.lookup(node.scope, path, node.span, Namespace::Type),
+                    Ok((_, Some(a::Item::Struct(index)))) if matches!(receiver, Receiver::Struct(selected) if *selected == index))) {
+                return Err(self.competing(implementation));
+            }
+            for method in &implementation.methods { plan.dependencies.push(*method); }
+        }
+        Ok(())
+    }
+    fn inherent_members(&self, implementation: &a::Impl, selected: usize) -> Result<(), Failure> {
+        let Some(authored) = &implementation.authored else {
+            return Err(self.boundary("inherent implementation has no authored header"));
+        };
+        if let Some(refusal) = self.overlap(authored.header) { return Err(refusal); }
+        let method = &self.program.functions[selected];
+        if implementation.methods.iter().any(|other|
+            *other != selected && self.program.functions[*other].name == method.name)
+            || implementation.constants.iter().any(|other| self.program.constants[*other].name == method.name) {
+            return Err(self.competing(implementation));
+        }
+        for failure in self.failures {
+            if !intersects(implementation.span, failure.span) { continue; }
+            // A retained sibling body cannot supply this method or its header.
+            // Unknown member text and possible declaration producers still block.
+            if !failure.coherence && implementation.methods.iter().any(|other| {
+                *other != selected && self.program.functions[*other].body.is_some_and(|body|
+                    contains(self.program.blocks[body].span, failure.span))
+            }) { continue; }
+            if self.refused_selected_member(failure, implementation, &method.name) { continue; }
+            return Err(Failure { nominal: false, cause: located(self.program, failure.diagnostic.clone()),
+                reason: "the implementation has a refused header or member boundary".to_string() });
+        }
+        Ok(())
+    }
+    fn implementation(&self, owner: usize, selected: usize, plan: &mut Plan) -> Result<(), Failure> {
+        let implementation = &self.program.impls[owner];
+        if implementation.trait_ty.is_none() {
+            self.inherent_members(implementation, selected)?;
+        } else if let Some(refusal) = self.overlap(implementation.span) { return Err(refusal); }
+        // A missing implementation can change receiver selection or destruction.
+        for failure in self.failures {
+            if failure.coherence && failure.declarations.is_none() && self.recovery_owner(failure).is_none() {
+                return Err(self.refused_coherence(failure));
+            }
+        }
+        if !implementation.generics.is_empty() || !implementation.predicates.is_empty()
+            || !implementation.associated.is_empty()
+            || implementation.trait_ty.is_some() && !implementation.constants.is_empty()
+            || library_scope(self.program, implementation.span.file)
+            || self.program.macro_expansions.iter().any(|origin| origin.implementations.contains(&owner)) {
+            return Err(self.boundary("implementation owner is not independently complete"));
+        }
+        let node = &self.program.types[implementation.target];
+        let a::Type::Path(path) = &node.kind else { return Err(self.boundary("non-nominal receiver")); };
+        if !path.args.is_empty() { return Err(self.boundary("applied receiver type")); }
+        let binding = self.binding(node.scope, path, node.span, Namespace::Type, plan)?;
+        let target = plan.lookups.last().unwrap().result.as_ref().unwrap().0.clone();
+        let (receiver, derives) = match binding {
+            Some(a::Item::Struct(index)) => {
+                let declaration = &self.program.structs[index];
+                if target != crate::names::qualified(&declaration.module, &declaration.name) {
+                    return Err(self.boundary("receiver path has an unexpected suffix"));
+                }
+                let root = self.program.files[implementation.span.file].crate_root;
+                (Receiver::Struct(index), self.receiver(index, root, plan)?)
+            }
+            None if scalar(&target) && target != "str" && implementation.trait_ty.is_some()
+                && !self.resolver.generic(node.span, &path.name) =>
+                (Receiver::Scalar(target), Vec::new()),
+            _ => return Err(self.boundary("implementation receiver needs a source struct or scalar trait application")),
+        };
+        let application = if let Some(trait_ty) = implementation.trait_ty {
+            Some(self.trait_input(trait_ty, plan)?)
+        } else { None };
+        if matches!(receiver, Receiver::Scalar(_))
+            && !matches!(&application, Some((TraitIdentity::Declared(_), _))) {
+            return Err(self.boundary("scalar receiver needs a declared trait"));
+        }
+        for failure in self.failures {
+            if self.refused_concrete(failure, Some(&receiver), application.as_ref(), &derives,
+                Some(&self.program.functions[selected].name)) {
+                return Err(self.refused_coherence(failure));
+            }
+        }
+        self.coherence(owner, &receiver, application.as_ref(), &derives, plan)?;
+        plan.parameters.push("Self".to_string());
+        plan.implementation = Some(owner);
+        if let Receiver::Struct(index) = receiver { plan.receiver = Some(index); }
+        plan.structural = true;
+        Ok(())
+    }
+    fn expansion(&self, function: &a::Function, call: usize, plan: &mut Plan) -> Result<(), Failure> {
+        let scope = crate::resolve::module(self.program, &function.module);
+        let crate_root = self.program.scopes[scope].crate_root;
+        let invocation = &self.program.macro_invocations[call];
+        if invocation.parent.is_some() || !contains(function.span, invocation.span) { return Ok(()); }
+        if !matches!(invocation.position, a::macros::MacroPosition::Expression | a::macros::MacroPosition::Pattern)
+            || invocation.name.contains("::") || invocation.scope != scope
+            || !self.program.macro_providers.is_empty() {
+            return Err(self.boundary("macro selection has nonlocal or item dependencies"));
+        }
+        for failure in self.failures {
+            if global(failure) || (failure.scope < self.program.scopes.len()
+                && self.program.scopes[failure.scope].crate_root == crate_root
+                && (failure.namespace && failure.block.is_none()
+                    || failure.kind == "macro definition" && failure.names.contains(&invocation.name))) {
+                return Err(Failure { nominal: false, cause: located(self.program, failure.diagnostic.clone()),
+                    reason: "macro selection depends on refused source".to_string() });
+            }
+        }
+        let Some(index) = self.program.macro_expansions.iter().position(|origin| origin.invocation == call) else {
+            return Err(self.boundary("macro invocation has no complete expansion"));
+        };
+        let origin = &self.program.macro_expansions[index];
+        let definition = &self.program.macro_definitions[origin.definition];
+        if definition.generated_at.is_some() || definition.exported
+            || definition.scope != scope || definition.span.file != function.span.file
+            || self.program.macro_expansions.iter().any(|nested| nested.parent == Some(index)) {
+            return Err(self.boundary("macro expansion has external or nested producer dependencies"));
+        }
+        if let Some(refusal) = self.overlap(definition.span) { return Err(refusal); }
+        plan.expansions.push(index);
+        Ok(())
+    }
+    fn expansions(&self, function: &a::Function, plan: &mut Plan) -> Result<(), Failure> {
+        for call in 0usize..self.program.macro_invocations.len() { self.expansion(function, call, plan)?; }
+        Ok(())
+    }
+    // This certifies one universal default body, not the whole trait declaration.
+    // An unused borrowed Self needs no concrete implementation or destructor.
+    // Retain every owner contract; only unrelated method declarations are omitted.
+    fn trait_default(&self, owner: usize, index: usize, plan: &mut Plan) -> Result<(), Failure> {
+        let declaration = &self.program.traits[owner];
+        let function = &self.program.functions[index];
+        if !declaration.generics.is_empty() || !declaration.predicates.is_empty()
+            || !declaration.bounds.is_empty() || !declaration.constants.is_empty()
+            || function.const_qualified || !function.generics.is_empty()
+            || !function.predicates.is_empty() || !function.outlives.is_empty()
+            || function.body.is_none() {
+            return Err(self.boundary("method ownership and coherence"));
+        }
+        if self.overlap(declaration.span).is_some() {
+            return Err(self.boundary("method ownership and coherence"));
+        }
+        let scope = self.declaration_scope(&declaration.module)?;
+        if let Some(failure) = poisoned(self.program, self.failures, scope, &declaration.name) {
+            return Err(failure);
+        }
+        for invocation in &self.program.macro_invocations {
+            if intersects(declaration.span, invocation.span) {
+                return Err(self.boundary("method ownership and coherence"));
+            }
+        }
+        for definition in &self.program.macro_definitions {
+            if intersects(declaration.span, definition.span) {
+                return Err(self.boundary("method ownership and coherence"));
+            }
+        }
+        for origin in &self.program.macro_expansions {
+            if origin.items.contains(&a::Item::Trait(owner)) {
+                return Err(self.boundary("method ownership and coherence"));
+            }
+            for method in &declaration.methods {
+                if origin.functions.contains(method) {
+                    return Err(self.boundary("method ownership and coherence"));
+                }
+            }
+        }
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let mut members: BTreeSet<usize> = BTreeSet::new();
+        let mut previous = declaration.span.start;
+        for method in &declaration.methods {
+            let member = &self.program.functions[*method];
+            let span = attributed_span(member.span, &member.attrs);
+            if !members.insert(*method) || !names.insert(member.name.clone())
+                || member.module != declaration.module || !contains(declaration.span, span)
+                || span.start < previous || span.start >= span.end {
+                return Err(self.boundary("method ownership and coherence"));
+            }
+            previous = span.end;
+            let mut owners = 0usize;
+            for candidate in &self.program.traits {
+                if candidate.methods.contains(method) { owners += 1usize; }
+            }
+            for candidate in &self.program.impls {
+                if candidate.methods.contains(method) { owners += 1usize; }
+            }
+            if owners != 1usize { return Err(self.boundary("method ownership and coherence")); }
+        }
+        if !members.contains(&index) { return Err(self.boundary("method ownership and coherence")); }
+        for (other, member) in self.program.functions.iter().enumerate() {
+            if contains(declaration.span, member.span) && !members.contains(&other) {
+                return Err(self.boundary("method ownership and coherence"));
+            }
+        }
+        let mut associated_end = declaration.span.start;
+        for associated in &declaration.associated {
+            if !names.insert(associated.name.clone()) || !associated.generics.is_empty()
+                || !associated.predicates.is_empty() || !associated.bounds.is_empty()
+                || associated.value.is_some() || !contains(declaration.span, associated.span)
+                || associated.span.start < associated_end || associated.span.start >= associated.span.end {
+                return Err(self.boundary("method ownership and coherence"));
+            }
+            associated_end = associated.span.end;
+            for method in &declaration.methods {
+                let member = &self.program.functions[*method];
+                if intersects(associated.span, attributed_span(member.span, &member.attrs)) {
+                    return Err(self.boundary("method ownership and coherence"));
+                }
+            }
+        }
+        let Some(receiver) = function.params.first() else {
+            return Err(self.boundary("method ownership and coherence"));
+        };
+        if !(receiver.name == "self"
+            && matches!(&self.program.types[receiver.ty].kind, a::Type::Ref { inner, .. }
+                if matches!(&self.program.types[*inner].kind, a::Type::Path(path)
+                    if plain_path(path) && path.args.is_empty() && path.name == "Self"))) {
+            return Err(self.boundary("method ownership and coherence"));
+        }
+        if let Some(patterns) = self.program.function_patterns.get(&index) {
+            for (position, _) in patterns {
+                if *position == 0usize { return Err(self.boundary("method ownership and coherence")); }
+            }
+        }
+        // Authenticate the exact owner binding independently of its method body.
+        let trace = self.observe(scope, &declaration.name, declaration.span, Namespace::Type, false)?;
+        if !matches!(&trace.result, Some((_, Some(a::Item::Trait(found)))) if *found == owner) {
+            return Err(self.boundary("method ownership and coherence"));
+        }
+        self.record_imports(&trace.reads, plan)?;
+        plan.lookups.push(Lookup { span: declaration.span, namespace: Namespace::Type,
+            written: declaration.name.clone(), result: trace.result, reads: trace.reads,
+            import_site: None, pattern_site: false, block_site: None, declaration_site: Some(a::Item::Trait(owner)) });
+        // Authenticate the ordinary Self binding only at the borrowed receiver.
+        // Removing it immediately keeps Self out of every other type input.
+        plan.parameters.push("Self".to_string());
+        self.ty(receiver.ty, plan)?;
+        plan.parameters.pop();
+        plan.trait_owner = Some(owner);
+        plan.structural = true;
+        Ok(())
+    }
+    fn function(&self, index: usize) -> Result<Plan, Failure> {
+        let f = &self.program.functions[index];
+        if let Some(refusal) = self.overlap(attributed_span(f.span, &f.attrs)) { return Err(refusal); }
+        let scope = self.declaration_scope(&f.module)?;
+        if let Some(failure) = poisoned(self.program, self.failures, scope, &f.name) { return Err(failure); }
+        let trait_owner = self.program.traits.iter().position(|owner| owner.methods.contains(&index));
+        // A failed new default-body attempt keeps the existing owner refusal.
+        // Located selected-function overlap and name failures above stay intact.
+        match self.function_plan(index, trait_owner) {
+            Ok(plan) => Ok(plan),
+            Err(failure) => {
+                if let Some(owner) = trait_owner {
+                    let mut plan = Plan::default();
+                    if self.trait_contract(owner, &mut plan).is_err() {
+                        return Err(self.boundary("method ownership and coherence"));
+                    }
+                    plan.contract_root = Some(owner);
+                    Ok(plan)
+                } else { Err(failure) }
+            }
+        }
+    }
+    fn function_plan(&self, index: usize, trait_owner: Option<usize>) -> Result<Plan, Failure> {
+        self.function_plan_mode(index, trait_owner, false)
+    }
+    fn nominal_function(&self, index: usize) -> Result<Plan, Failure> {
+        let function = &self.program.functions[index];
+        if let Some(failure) = self.overlap(attributed_span(function.span, &function.attrs)) { return Err(failure); }
+        let scope = self.declaration_scope(&function.module)?;
+        if let Some(failure) = poisoned(self.program, self.failures, scope, &function.name) { return Err(failure); }
+        if self.program.traits.iter().any(|owner| owner.methods.contains(&index)) {
+            return self.function(index);
+        }
+        if let Some(plan) = self.derived_function(index)? { return Ok(plan); }
+        self.function_plan_mode(index, None, true)
+    }
+    fn function_plan_mode(&self, index: usize, trait_owner: Option<usize>, nominal_mode: bool) -> Result<Plan, Failure> {
+        let mut plan = Plan::default(); plan.nominal_mode = nominal_mode;
+        match self.inspect_function_plan(index, trait_owner, &mut plan) {
+            Ok(()) => Ok(plan),
+            Err(mut failure) => {
+                failure.nominal = nominal_mode && plan.nominal_attempt;
+                Err(failure)
+            }
+        }
+    }
+    fn inspect_function_plan(&self, index: usize, trait_owner: Option<usize>, plan: &mut Plan) -> Result<(), Failure> {
+        let nominal_mode = plan.nominal_mode;
+        let f = &self.program.functions[index];
+        for (other, owner) in self.program.functions.iter().enumerate() {
+            if other != index && contains(owner.span, f.span) {
+                let detail = if trait_owner.is_some() { "method ownership and coherence" }
+                    else { "nested function declaration context" };
+                return Err(self.boundary(detail));
+            }
+        }
+        if self.program.macro_expansions.iter().any(|origin| origin.functions.contains(&index))
+            || self.program.macro_invocations.iter().any(|call| contains(call.span, f.span)) {
+            let detail = if trait_owner.is_some() { "method ownership and coherence" }
+                else { "generated function ownership" };
+            return Err(self.boundary(detail));
+        }
+        if let Some(owner) = trait_owner {
+            self.trait_default(owner, index, plan)?;
+        }
+        if !nominal_mode { self.parameters(f, plan)?; }
+        self.expansions(f, plan)?;
+        if let Some(owner) = self.program.impls.iter().position(|owner| owner.methods.contains(&index)) {
+            if nominal_mode {
+                self.nominal_implementation(owner, plan)?;
+                let implementation = &self.program.impls[owner];
+                self.nominal_generics(&implementation.generics, &implementation.predicates, plan)?;
+                plan.nominal_self = self.nominal_type_item(implementation.target, plan, &mut Vec::new());
+                plan.parameters.push("Self".to_string());
+                plan.implementation = Some(owner);
+            } else { self.implementation(owner, index, plan)?; }
+            let implementation = &self.program.impls[owner];
+            if implementation.trait_ty.is_some() {
+                for method in &implementation.methods {
+                    if *method != index && !plan.dependencies.contains(method) { plan.dependencies.push(*method); }
+                }
+            }
+        }
+        if nominal_mode { self.parameters(f, plan)?; }
+        let nominal = !nominal_mode && plan.receiver.is_some_and(|index| !self.program.structs[index].unit);
+        if nominal {
+            let Some(param) = f.params.first() else { return Err(self.boundary("nominal method needs a borrowed receiver")); };
+            if !(param.name == "self"
+                && matches!(&self.program.types[param.ty].kind, a::Type::Ref { inner, .. }
+                    if matches!(&self.program.types[*inner].kind, a::Type::Path(path)
+                        if plain_path(path) && path.args.is_empty() && path.name == "Self"))) {
+                return Err(self.boundary("nominal method needs a borrowed receiver"));
+            }
+            self.ty(param.ty, plan)?;
+            plan.parameters.pop();
+        }
+        let mut locals = Locals::default();
+        let borrowed_receiver = nominal || plan.trait_owner.is_some();
+        for (offset, parameter) in f.params.iter().enumerate() {
+            if !borrowed_receiver || offset != 0usize { self.ty(parameter.ty, plan)?; }
+            let patterns = self.program.function_patterns.get(&index).cloned().unwrap_or(Vec::new());
+            let mut pattern = None;
+            for (position, candidate) in patterns { if position == offset { pattern = Some(candidate); } }
+            if let Some(pattern) = pattern { self.pattern(pattern, &mut locals, plan)?; }
+            else { self.parameter_local(parameter, &mut locals, plan); }
+        }
+        self.ty(f.result, plan)?;
+        let Some(body) = f.body else { return Err(self.boundary("function body is absent")); };
+        self.block(body, &locals, plan)?;
+        if plan.applied_contracts { self.applied_contract_providers()?; }
+        if plan.library_support {
+            plan.provider_audit |= self.container_known_providers(plan)?;
+            if self.derive_support_coherence(plan).is_err() { plan.provider_audit = true; }
+        }
+        Ok(())
+    }
+}
+fn library_scope(program: &a::Program, file: usize) -> bool {
+    let root = program.files[file].crate_root;
+    program.scopes.get(root).is_some_and(|scope| scope.path == "$std")
+}
+fn user_function(program: &a::Program, index: usize) -> bool {
+    let f = &program.functions[index];
+    f.body.is_some() && !library_scope(program, f.span.file)
+}
+fn append_problem(problems: &mut Vec<a::Diagnostic>, problem: a::Diagnostic) {
+    if !problems.contains(&problem) { problems.push(problem); }
+}
+fn import_failures(program: &a::Program, problems: &[(usize, a::Diagnostic)], inherited: &BTreeSet<usize>,
+    failures: &mut Vec<Recovery>) {
+    for (index, problem) in problems {
+        if inherited.contains(index) { continue; }
+        let item = &program.uses[*index];
+        let names = if item.glob { Vec::new() } else { vec![item.alias.clone()] };
+        failures.push(Recovery { span: item.span,
+            scope: crate::resolve::module(program, &item.module), block: item.block,
+            kind: "import".to_string(), names, namespace: true, coherence: false, declarations: None,
+            diagnostic: located(program, problem.clone()) });
+    }
+}
+// A surviving import can depend on a refused alias at any path segment.
+// Propagate that exact cause before considering a caller's final spelling.
+fn propagate_import_poison(program: &a::Program, resolver: &Resolver<'_>,
+    failures: &mut Vec<Recovery>, marked: &mut BTreeSet<usize>) {
+    loop {
+        let mut changed = false;
+        for (index, item) in program.uses.iter().enumerate() {
+            if marked.contains(&index) { continue; }
+            let scope = crate::resolve::module(program, &item.module);
+            let lookup_scope = match item.block { Some(block) => program.scopes.len() + block, None => scope };
+            let mut cause = None;
+            for slot in 0usize..2usize {
+                let namespace = if slot == 0usize { Namespace::Type } else { Namespace::Value };
+                if let Ok(trace) = resolver.diagnostic_trace(lookup_scope, &item.path, namespace, item.span, false) {
+                    cause = traced_poison(program, failures, lookup_scope, &item.path, &trace.reads)
+                        .map(|failure| failure.cause);
+                    if cause.is_some() { break; }
+                }
+            }
+            if cause.is_none() && item.glob {
+                // A glob can depend on refused members even when the module
+                // binding itself is intact. Propagate before checking a use.
+                if let Ok(Some(target)) = resolver.diagnostic_glob_scope(lookup_scope, &item.path, item.span) {
+                    cause = failures.iter().find(|failure| failure.namespace
+                        && failure.scope == target && failure.block.is_none())
+                        .map(|failure| failure.diagnostic.clone());
+                }
+            }
+            if let Some(diagnostic) = cause {
+                let names = if item.glob { Vec::new() } else { vec![item.alias.clone()] };
+                failures.push(Recovery { span: item.span, scope, block: item.block,
+                    kind: "dependent import".to_string(), names, namespace: true, coherence: false, declarations: None,
+                    diagnostic });
+                marked.insert(index); changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+}
+fn closure(root: usize, plans: &[Option<Plan>], failures: &[Option<Failure>],
+    first: &a::Diagnostic) -> Result<Vec<usize>, Failure> {
+    let mut pending = vec![(root, false)];
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    while let Some((index, dependency)) = pending.pop() {
+        // A universal default-body fact supplies no concrete trait call contract.
+        // Test edges before deduplication so recursive calls cannot reuse a root.
+        if dependency && plans[index].as_ref().is_some_and(|plan| plan.trait_owner.is_some() || plan.contract_root.is_some()) {
+            return Err(complete_context(first, "method ownership and coherence"));
+        }
+        // A rigid applied contract does not authenticate concrete providers at
+        // a caller's instantiation of a separately replayed generic function.
+        if dependency && plans[index].as_ref().is_some_and(|plan| plan.applied_contracts) {
+            return Err(complete_context(first, "applied callee needs its concrete implementation closure"));
+        }
+        if !seen.insert(index) { continue; }
+        if let Some(failure) = &failures[index] { return Err(failure.clone()); }
+        let Some(plan) = &plans[index] else { return Err(complete_context(first, "callee contract outside the independent population")); };
+        result.push(index);
+        for dependency in &plan.dependencies { pending.push((*dependency, true)); }
+    }
+    result.sort(); Ok(result)
+}
+fn parse_extents(source: &SourceReport, projected: &mut a::Program, spans: &[a::Span],
+    module: &str) -> Result<Vec<a::Item>, String> {
+    let Some(first) = spans.first() else { return Err("source replay has no extents".to_string()); };
+    let file = first.file;
+    let Some(text) = source.texts.get(file) else { return Err("source text is absent".to_string()); };
+    let mut bytes = text.as_bytes().to_vec();
+    let mut end = 0usize;
+    for span in spans {
+        if span.file != file || span.start < end || span.end > bytes.len() || span.start >= span.end {
+            return Err("source span is outside its input or out of order".to_string());
+        }
+        for at in end..span.start {
+            if bytes[at] != b'\n' && bytes[at] != b'\r' { bytes[at] = b' '; }
+        }
+        end = span.end;
+    }
+    for at in end..bytes.len() {
+        if bytes[at] != b'\n' && bytes[at] != b'\r' { bytes[at] = b' '; }
+    }
+    let text = String::from_utf8(bytes).map_err(|_| -> String { "source projection is not UTF-8".to_string() })?;
+    let scope = crate::resolve::module(projected, module);
+    let parsed = crate::syntax::parse_file_report(projected, &text, file, scope);
+    if !parsed.diagnostics.is_empty() || !parsed.recovery.is_empty() {
+        return Err("authored source replay refused".to_string());
+    }
+    Ok(parsed.items)
+}
+fn parse_extent(source: &SourceReport, projected: &mut a::Program, span: a::Span,
+    module: &str) -> Result<Vec<a::Item>, String> {
+    parse_extents(source, projected, &[span], module)
+}
+fn replay_members(original: &a::Program, projected: &mut a::Program, before: usize,
+    members: &[usize], source_indices: &mut Vec<usize>, inside_owner: bool) -> Result<(), String> {
+    if projected.functions.len() != before + members.len() {
+        return Err("authored function population changed during replay".to_string());
+    }
+    for (offset, member) in members.iter().enumerate() {
+        let f = &original.functions[*member];
+        let next = &mut projected.functions[before + offset];
+        if next.name != f.name || next.module != f.module || next.span != f.span
+            || next.const_qualified != f.const_qualified || next.body.is_some() != f.body.is_some()
+            || inside_owner && (next.public != f.public || next.attrs != f.attrs) {
+            return Err("authored function identity changed during replay".to_string());
+        }
+        if !inside_owner { next.public = f.public; next.attrs = f.attrs.clone(); }
+        source_indices.push(*member);
+    }
+    Ok(())
+}
+fn replay_item(source: &SourceReport, original: &a::Program, projected: &mut a::Program,
+    item: a::Item, source_indices: &mut Vec<usize>) -> Result<(), String> {
+    let before = projected.functions.len();
+    let (span, module, expected) = match item {
+        a::Item::Struct(index) => {
+            let value = &original.structs[index];
+            (attributed_span(value.span, &value.attrs), value.module.as_str(), a::Item::Struct(projected.structs.len()))
+        }
+        a::Item::Enum(index) => {
+            let value = &original.enums[index];
+            (attributed_span(value.span, &value.attrs), value.module.as_str(), a::Item::Enum(projected.enums.len()))
+        }
+        a::Item::Alias(index) => {
+            let value = &original.aliases[index];
+            (value.span, value.module.as_str(), a::Item::Alias(projected.aliases.len()))
+        }
+        a::Item::Trait(index) => {
+            let value = &original.traits[index];
+            (value.span, value.module.as_str(), a::Item::Trait(projected.traits.len()))
+        }
+        a::Item::Constant(index) => {
+            let value = &original.constants[index];
+            (value.span, value.module.as_str(), a::Item::Constant(projected.constants.len()))
+        }
+        _ => return Err("item has no independent declaration replay".to_string()),
+    };
+    if parse_extent(source, projected, span, module)? != vec![expected] {
+        return Err("authored declaration changed during replay".to_string());
+    }
+    match (item, expected) {
+        (a::Item::Struct(original_id), a::Item::Struct(id)) => {
+            let value = &original.structs[original_id];
+            if projected.structs[id].span != value.span || projected.structs[id].attrs != value.attrs {
+                return Err("receiver declaration changed during replay".to_string());
+            }
+            projected.structs[id].public = value.public;
+            derives::replay_members(original, projected, item, expected, before, source_indices)?;
+        }
+        (a::Item::Enum(original_id), a::Item::Enum(id)) => {
+            let value = &original.enums[original_id];
+            if projected.enums[id].span != value.span || projected.enums[id].attrs != value.attrs {
+                return Err("enum declaration changed during replay".to_string());
+            }
+            projected.enums[id].public = value.public;
+            derives::replay_members(original, projected, item, expected, before, source_indices)?;
+        }
+        (a::Item::Alias(original_id), a::Item::Alias(id)) => {
+            if projected.aliases[id].span != original.aliases[original_id].span || projected.functions.len() != before {
+                return Err("alias declaration changed during replay".to_string());
+            }
+            projected.aliases[id].public = original.aliases[original_id].public;
+        }
+        (a::Item::Trait(original_id), a::Item::Trait(id)) => {
+            let value = &original.traits[original_id];
+            if projected.traits[id].span != value.span || projected.traits[id].methods.len() != value.methods.len() {
+                return Err("trait declaration changed during replay".to_string());
+            }
+            projected.traits[id].public = value.public;
+            replay_members(original, projected, before, &value.methods, source_indices, true)?;
+        }
+        (a::Item::Constant(original_id), a::Item::Constant(id)) => {
+            if projected.functions.len() != before {
+                return Err("constant replay introduced an unselected function declaration".to_string());
+            }
+            projected.constants[id].public = original.constants[original_id].public;
+        },
+        _ => return Err("authored declaration kind changed during replay".to_string()),
+    }
+    projected.items.push(expected);
+    Ok(())
+}
+fn same_item(expected: Option<a::Item>, actual: Option<a::Item>,
+    original: &a::Program, replayed: &a::Program, source_indices: &[usize]) -> bool {
+    match (expected, actual) {
+        (None, None) => true,
+        (Some(a::Item::Function(a)), Some(a::Item::Function(b))) =>
+            Some(a) == source_indices.get(b).copied(),
+        (Some(a::Item::Struct(a)), Some(a::Item::Struct(b))) =>
+            original.structs[a].span == replayed.structs[b].span,
+        (Some(a::Item::Enum(a)), Some(a::Item::Enum(b))) =>
+            original.enums[a].span == replayed.enums[b].span,
+        (Some(a::Item::Alias(a)), Some(a::Item::Alias(b))) =>
+            original.aliases[a].span == replayed.aliases[b].span,
+        (Some(a::Item::Trait(a)), Some(a::Item::Trait(b))) =>
+            original.traits[a].span == replayed.traits[b].span,
+        (Some(a::Item::Constant(a)), Some(a::Item::Constant(b))) =>
+            original.constants[a].span == replayed.constants[b].span,
+        (Some(a::Item::Module(a)), Some(a::Item::Module(b))) =>
+            original.modules[a].scope == replayed.modules[b].scope
+                && original.modules[a].span == replayed.modules[b].span,
+        (Some(a::Item::Use(a)), Some(a::Item::Use(b))) =>
+            same_use(&original.uses[a], &replayed.uses[b], original, replayed),
+        _ => false,
+    }
+}
+fn same_lexical_scope(original: &a::Program, mut left: usize,
+    replayed: &a::Program, mut right: usize) -> bool {
+    loop {
+        let left_module = left < original.scopes.len();
+        let right_module = right < replayed.scopes.len();
+        if left_module || right_module {
+            return left_module && right_module && left == right
+                && original.scopes[left].path == replayed.scopes[right].path;
+        }
+        let expected = &original.blocks[left - original.scopes.len()];
+        let actual = &replayed.blocks[right - replayed.scopes.len()];
+        if expected.scope != actual.scope || expected.span != actual.span { return false; }
+        left = expected.parent.map(|block| original.scopes.len() + block).unwrap_or(expected.scope);
+        right = actual.parent.map(|block| replayed.scopes.len() + block).unwrap_or(actual.scope);
+    }
+}
+fn same_use(left: &a::Use, right: &a::Use, original: &a::Program, replayed: &a::Program) -> bool {
+    let mut expected = left.clone();
+    expected.block = right.block;
+    if let Some((producer, offset)) = left.generated_at {
+        let Some((replayed_producer, replayed_offset)) = right.generated_at else { return false; };
+        if offset != replayed_offset || !same_expansion(original, replayed,
+            &original.macro_expansions[producer], &replayed.macro_expansions[replayed_producer]) {
+            return false;
+        }
+        expected.generated_at = right.generated_at;
+    }
+    expected == *right && match (left.block, right.block) {
+        (None, None) => true,
+        (Some(left), Some(right)) => same_lexical_scope(original, original.scopes.len() + left,
+            replayed, replayed.scopes.len() + right),
+        _ => false,
+    }
+}
+fn same_import(left: Option<usize>, right: Option<usize>, original: &a::Program,
+    replayed: &a::Program) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => same_use(&original.uses[left], &replayed.uses[right], original, replayed),
+        _ => false,
+    }
+}
+fn same_binding(lookup: &Lookup, actual: LookupTrace,
+    original: &a::Program, replayed: &a::Program, source_indices: &[usize]) -> bool {
+    match (&lookup.result, &actual.result) {
+        (None, None) => (),
+        (Some((target, item)), Some((actual, replayed_item))) if target == actual
+            && same_item(*item, *replayed_item, original, replayed, source_indices) => (),
+        _ => return false,
+    }
+    if actual.reads.len() != lookup.reads.len() { return false; }
+    for (position, left) in lookup.reads.iter().enumerate() {
+        let right = &actual.reads[position];
+        if left.spelling != right.spelling || left.namespace != right.namespace
+            || left.visibility != right.visibility
+            || !same_lexical_scope(original, left.owner, replayed, right.owner)
+            || !same_import(left.import, right.import, original, replayed) {
+            return false;
+        }
+        match (&left.binding, &right.binding) {
+            (None, None) => (),
+            (Some((name, item)), Some((actual, replayed_item))) if name == actual
+                && same_item(Some(*item), Some(*replayed_item), original, replayed, source_indices) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+fn replay_imports(source: &SourceReport, original: &a::Program, projected: &mut a::Program,
+    selected: &BTreeSet<usize>) -> Result<(), String> {
+    let mut statements = BTreeSet::new();
+    for index in selected {
+        let input = &original.uses[*index];
+        if input.block.is_some() { continue; }
+        let Some(statement) = input.statement else { return Err("import statement is unavailable".to_string()); };
+        if !statements.insert((statement.file, statement.start, statement.end)) { continue; }
+        let before = projected.uses.len();
+        if parse_extent(source, projected, statement, &input.module)? != vec![a::Item::Use(before)] {
+            return Err("authored import did not replay as one statement".to_string());
+        }
+        let leaves = projected.uses[before..].to_vec();
+        let mut offset = 0usize;
+        while projected.uses.len() > before { projected.uses.pop(); }
+        for (item, original) in original.uses.iter().enumerate() {
+            if original.statement != Some(statement) || original.module != input.module { continue; }
+            let Some(leaf) = leaves.get(offset) else { return Err("import leaf is absent in replay".to_string()); };
+            if leaf != original { return Err("authored import leaf changed during replay".to_string()); }
+            if selected.contains(&item) { projected.uses.push(leaf.clone()); }
+            offset += 1usize;
+        }
+        if offset != leaves.len() { return Err("unexpected leaf in replayed import".to_string()); }
+        projected.items.push(a::Item::Use(before));
+    }
+    Ok(())
+}
+// Whole-function parsing retains every local use-tree leaf. Authenticate those
+// leaves before selecting the dependency slice, including unused grouped siblings.
+// No runtime statement is removed, and every surviving lookup is compared below.
+fn select_local_imports(original: &a::Program, projected: &mut a::Program,
+    selected: &BTreeSet<usize>) -> Result<(), String> {
+    let mut replacements: Vec<Option<usize>> = vec![None; projected.uses.len()];
+    let mut retained = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut start = 0usize;
+    while start < projected.uses.len() {
+        let first = &projected.uses[start];
+        let mut end = start + 1usize;
+        while end < projected.uses.len() && projected.uses[end].statement == first.statement
+            && projected.uses[end].module == first.module && projected.uses[end].block == first.block {
+            end += 1usize;
+        }
+        let before = retained.len();
+        for index in start..end {
+            let input = &projected.uses[index];
+            let mut source = None;
+            for (id, expected) in original.uses.iter().enumerate() {
+                if same_use(expected, input, original, projected) {
+                    if source.is_some() { return Err("replayed import has ambiguous source ownership".to_string()); }
+                    source = Some(id);
+                }
+            }
+            let Some(source) = source else { return Err("local import leaf changed during replay".to_string()); };
+            if !seen.insert(source) { return Err("authored import leaf replayed more than once".to_string()); }
+            if selected.contains(&source) { retained.push(input.clone()); }
+        }
+        if retained.len() != before {
+            for index in start..end { replacements[index] = Some(before); }
+        }
+        start = end;
+    }
+    if selected.iter().any(|index| !seen.contains(index)) {
+        return Err("selected import is absent from its authored owner".to_string());
+    }
+    projected.uses = retained;
+    let items = projected.items.clone();
+    projected.items.clear();
+    for item in items {
+        if let a::Item::Use(index) = item {
+            if index >= replacements.len() { return Err("import item has no replayed leaf".to_string()); }
+            if let Some(next) = replacements[index] { projected.items.push(a::Item::Use(next)); }
+        } else { projected.items.push(item); }
+    }
+    for id in 0usize..projected.blocks.len() {
+        let block = &mut projected.blocks[id];
+        let statements = block.statements.clone();
+        block.statements.clear();
+        for statement in statements {
+            if let a::Stmt::Item(a::Item::Use(index)) = statement {
+                if index >= replacements.len() { return Err("local import statement has no replayed leaf".to_string()); }
+                if let Some(next) = replacements[index] { block.statements.push(a::Stmt::Item(a::Item::Use(next))); }
+            } else { block.statements.push(statement); }
+        }
+    }
+    Ok(())
+}
+fn replay_expansion_inputs(source: &SourceReport, original: &a::Program, projected: &mut a::Program,
+    expansions: &[usize]) -> Result<(), String> {
+    let mut definitions = BTreeSet::new();
+    for index in expansions {
+        let definition = original.macro_expansions[*index].definition;
+        if !definitions.insert(definition) { continue; }
+        let old = &original.macro_definitions[definition];
+        let before = projected.macro_definitions.len();
+        if !parse_extent(source, projected, old.span, &original.scopes[old.scope].path)?.is_empty()
+            || projected.macro_definitions.len() != before + 1usize
+            || projected.macro_definitions[before] != *old {
+            return Err("macro definition changed during exact replay".to_string());
+        }
+    }
+    Ok(())
+}
+fn same_expansion(original: &a::Program, projected: &a::Program,
+    old: &a::MacroExpansion, origin: &a::MacroExpansion) -> bool {
+    let call = &original.macro_invocations[old.invocation];
+    let invocation = &projected.macro_invocations[origin.invocation];
+    origin.parent.is_none() && old.parent.is_none() && origin.rule == old.rule
+        && invocation.span == call.span && invocation.name_span == call.name_span
+        && invocation.name == call.name && invocation.destination == call.destination
+        && invocation.scope == call.scope
+        && invocation.position == call.position && invocation.tokens == call.tokens
+        && projected.macro_definitions[origin.definition] == original.macro_definitions[old.definition]
+}
+fn same_expansions(original: &a::Program, projected: &a::Program, expected: &[usize]) -> bool {
+    if expected.len() != projected.macro_expansions.len() { return false; }
+    for index in expected {
+        let old = &original.macro_expansions[*index];
+        let mut matches = 0usize;
+        for origin in &projected.macro_expansions {
+            if same_expansion(original, projected, old, origin) {
+                matches += 1usize;
+            }
+        }
+        if matches != 1usize { return false; }
+    }
+    true
+}
+fn replay_implementation(source: &SourceReport, projected: &mut a::Program,
+    implementation: &a::Impl, selected: &[usize], complete: bool) -> Result<Vec<usize>, String> {
+    let Some(authored) = &implementation.authored else {
+        return Err("implementation has no authored source extent".to_string());
+    };
+    if !authored.macro_members.is_empty() {
+        return Err("implementation member macros require their complete expansion context".to_string());
+    }
+    let id = projected.impls.len();
+    let mut syntax = a::ImplSyntax { header: authored.header, close: authored.close,
+        methods: Vec::new(), refused_members: Vec::new(), macro_members: Vec::new() };
+    let mut members = Vec::new();
+    let parsed = if implementation.trait_ty.is_some() || complete {
+        let mut extent = authored.header;
+        extent.end = authored.close.end;
+        syntax.methods = authored.methods.clone();
+        members = implementation.methods.clone();
+        parse_extent(source, projected, extent, &implementation.module)?
+    } else {
+        if authored.methods.len() != implementation.methods.len() {
+            return Err("implementation member extents are incomplete".to_string());
+        }
+        let mut spans = vec![authored.header];
+        for (offset, method) in implementation.methods.iter().enumerate() {
+            if selected.contains(method) {
+                let span = authored.methods[offset];
+                spans.push(span);
+                syntax.methods.push(span);
+                members.push(*method);
+            }
+        }
+        spans.push(authored.close);
+        parse_extents(source, projected, &spans, &implementation.module)?
+    };
+    if parsed != vec![a::Item::Impl(id)] || projected.impls[id].authored != Some(syntax)
+        || projected.impls[id].span != implementation.span {
+        return Err("authored implementation header or member extent changed during replay".to_string());
+    }
+    projected.items.push(a::Item::Impl(id));
+    Ok(members)
+}
+// Keep the authored trait header, every associated contract and closing token.
+// Blank only complete unselected methods, preserving byte positions and config.
+// The result is a selected-body check, never a whole-trait declaration fact.
+fn replay_trait_default(source: &SourceReport, original: &a::Program,
+    projected: &mut a::Program, owner: usize, selected: &[usize]) -> Result<Vec<usize>, String> {
+    let declaration = &original.traits[owner];
+    let mut spans: Vec<a::Span> = Vec::new();
+    let mut members: Vec<usize> = Vec::new();
+    let mut start = declaration.span.start;
+    for method in &declaration.methods {
+        if selected.contains(method) { members.push(*method); continue; }
+        let function = &original.functions[*method];
+        let omitted = attributed_span(function.span, &function.attrs);
+        if omitted.file != declaration.span.file || omitted.start < start
+            || omitted.end > declaration.span.end || omitted.start >= omitted.end {
+            return Err("trait member extent is outside its authored owner".to_string());
+        }
+        if start < omitted.start {
+            let mut span = declaration.span;
+            span.start = start; span.end = omitted.start;
+            spans.push(span);
+        }
+        start = omitted.end;
+    }
+    if start < declaration.span.end {
+        let mut span = declaration.span;
+        span.start = start;
+        spans.push(span);
+    }
+    if members.is_empty() { return Err("trait replay has no selected default".to_string()); }
+    let id = projected.traits.len();
+    if parse_extents(source, projected, &spans, &declaration.module)? != vec![a::Item::Trait(id)] {
+        return Err("authored trait replay did not yield one complete owner".to_string());
+    }
+    let next = &mut projected.traits[id];
+    if next.name != declaration.name || next.module != declaration.module || next.span != declaration.span
+        || next.generics != declaration.generics || next.predicates != declaration.predicates
+        || next.bounds != declaration.bounds || next.associated != declaration.associated
+        || next.constants != declaration.constants || next.methods.len() != members.len() {
+        return Err("authored trait header or associated contracts changed during replay".to_string());
+    }
+    next.public = declaration.public;
+    projected.items.push(a::Item::Trait(id));
+    Ok(members)
+}
+fn complete_library(program: &a::Program, plan: &Plan) -> bool {
+    plan.library_support || !plan.derived_impls.is_empty()
+        || (plan.applied_contracts && program.scopes.iter().any(|scope| scope.path == "$std"))
+}
+fn replay(source: &SourceReport, original: &a::Program, selected: &[usize],
+    plans: &[Option<Plan>], library: Option<&Result<derives::Support, String>>) -> Result<a::Program, String> {
+    let support = if selected.iter().any(|index| complete_library(original, plans[*index].as_ref().unwrap())) {
+        match library {
+            Some(Ok(value)) => Some(value),
+            Some(Err(reason)) => return Err(reason.clone()),
+            None => return Err("nominal derive support is absent".to_string()),
+        }
+    } else { None };
+    let mut projected = support.map(|value| value.program.clone()).unwrap_or(a::Program::default());
+    projected.configuration = original.configuration;
+    projected.files = original.files.clone();
+    projected.scopes = original.scopes.clone();
+    projected.loaded_modules = original.loaded_modules.clone();
+    let mut headers = BTreeSet::new();
+    for (scope, span) in &original.no_std {
+        if !headers.insert((span.file, span.start, span.end)) { continue; }
+        if !parse_extent(source, &mut projected, *span, &original.scopes[*scope].path)?.is_empty() {
+            return Err("crate prelude attribute replay produced an item".to_string());
+        }
+    }
+    if projected.no_std != original.no_std {
+        return Err("crate prelude selection changed during replay".to_string());
+    }
+    let mut scopes = BTreeSet::new();
+    let mut declarations = Vec::new();
+    let mut expansions = support.map(|value| value.expansions.clone()).unwrap_or(Vec::new());
+    let mut imports = support.map(|value| value.imports.clone()).unwrap_or(BTreeSet::new());
+    let mut modules: Vec<String> = selected.iter().map(|index| original.functions[*index].module.clone()).collect();
+    for index in selected {
+        let plan = plans[*index].as_ref().unwrap();
+        for declaration in &plan.declarations {
+            if !declarations.contains(declaration) { declarations.push(*declaration); }
+        }
+        for expansion in &plan.expansions { expansions.push(*expansion); }
+        for (input, _, _) in &plan.imports { imports.insert(*input); }
+        for lookup in &plan.lookups {
+            for read in &lookup.reads {
+                modules.push(original.scopes[module_scope(original, read.owner)].path.clone());
+                if let Some((_, a::Item::Module(index))) = &read.binding {
+                    modules.push(original.scopes[original.modules[*index].scope].path.clone());
+                }
+            }
+        }
+    }
+    for item in &declarations {
+        match item {
+            a::Item::Struct(index) => modules.push(original.structs[*index].module.clone()),
+            a::Item::Enum(index) => modules.push(original.enums[*index].module.clone()),
+            a::Item::Alias(index) => modules.push(original.aliases[*index].module.clone()),
+            a::Item::Trait(index) => modules.push(original.traits[*index].module.clone()),
+            a::Item::Constant(index) => modules.push(original.constants[*index].module.clone()),
+            _ => {}
+        }
+    }
+    for module in &modules {
+        let mut scope = Some(crate::resolve::module(original, module));
+        while let Some(current) = scope { scopes.insert(current); scope = original.scopes[current].parent; }
+    }
+    for module in &original.modules {
+        if scopes.contains(&module.scope) && !projected.modules.iter().any(|value| value.scope == module.scope) {
+            let mut module = module.clone(); module.items.clear(); module.external = false;
+            // This synthetic namespace shell carries its source scope only.
+            // Its producing expansion belongs to the complete program.
+            module.generated_at = None;
+            let index = projected.modules.len();
+            projected.modules.push(module); projected.items.push(a::Item::Module(index));
+        }
+    }
+    let mut source_indices = support.map(|value| value.functions.clone()).unwrap_or(Vec::new());
+    for item in declarations {
+        if support.is_some() && derives::library_item(original, item) { continue; }
+        replay_item(source, original, &mut projected, item, &mut source_indices)?;
+    }
+    let mut new_imports = BTreeSet::new();
+    for index in &imports {
+        if support.is_none_or(|value| !value.imports.contains(index)) { new_imports.insert(*index); }
+    }
+    replay_imports(source, original, &mut projected, &new_imports)?;
+    replay_expansion_inputs(source, original, &mut projected, &expansions)?;
+    let mut implementations = BTreeSet::new();
+    for index in selected {
+        for owner in &plans[*index].as_ref().unwrap().complete_impls {
+            if !implementations.insert(*owner) { continue; }
+            if support.is_some() && library_scope(original, original.impls[*owner].span.file) { continue; }
+            let before = projected.functions.len();
+            let members = replay_implementation(source, &mut projected, &original.impls[*owner], selected, true)?;
+            replay_members(original, &mut projected, before, &members, &mut source_indices, true)?;
+        }
+    }
+    let mut trait_owners: BTreeSet<usize> = BTreeSet::new();
+    for index in selected {
+        // A complete trait replay already supplied its required/default methods.
+        if source_indices.contains(index) { continue; }
+        let f = &original.functions[*index];
+        let before = projected.functions.len();
+        let owner = plans[*index].as_ref().unwrap().implementation;
+        let trait_owner = plans[*index].as_ref().unwrap().trait_owner;
+        let members = if let Some(trait_owner) = trait_owner {
+            if !trait_owners.insert(trait_owner) { continue; }
+            replay_trait_default(source, original, &mut projected, trait_owner, selected)?
+        } else if let Some(owner) = owner {
+            if !implementations.insert(owner) { continue; }
+            replay_implementation(source, &mut projected, &original.impls[owner], selected, false)?
+        } else {
+            if parse_extent(source, &mut projected, attributed_span(f.span, &f.attrs), &f.module)? != vec![a::Item::Function(before)] {
+                return Err("authored function replay did not yield one complete item".to_string());
+            }
+            projected.items.push(a::Item::Function(before));
+            vec![*index]
+        };
+        replay_members(original, &mut projected, before, &members, &mut source_indices,
+            owner.is_some() || trait_owner.is_some())?;
+    }
+    crate::syntax::macros::expand(&mut projected).map_err(|_| -> String { "isolated source expansion refused".to_string() })?;
+    // Exact authored extents may carry documentation includes outside function
+    // bodies. Reuse only a uniquely matching value already loaded from this source;
+    // partial replay never obtains ambient filesystem authority.
+    for index in 0usize..projected.exprs.len() {
+        let expression = projected.exprs[index].clone();
+        if let a::Expr::Macro { name, .. } = &expression.kind {
+            if name == "include_str" || name == "include_bytes" {
+                let mut found: Option<a::Expr> = None;
+                for candidate in &original.exprs {
+                    if candidate.span == expression.span && candidate.scope == expression.scope
+                        && (name == "include_str" && matches!(candidate.kind, a::Expr::String(_))
+                            || name == "include_bytes" && matches!(candidate.kind, a::Expr::Bytes(_))) {
+                        if found.is_some() { return Err("include replay has ambiguous source ownership".to_string()); }
+                        found = Some(candidate.kind.clone());
+                    }
+                }
+                projected.exprs[index].kind = found.ok_or_else(|| -> String { "include replay has no exact loaded source value".to_string() })?;
+            }
+        }
+    }
+    if !same_expansions(original, &projected, &expansions) {
+        return Err("macro invocation, token provenance or selected rule changed during replay".to_string());
+    }
+    if projected.scopes.len() != original.scopes.len() {
+        return Err("source replay changed the module scope population".to_string());
+    }
+    select_local_imports(original, &mut projected, &imports)?;
+    crate::resolve::bind_lexical_scopes(&mut projected);
+    let resolved = crate::resolve::resolve(&projected).map_err(|_| -> String { "isolated declaration lookup refused".to_string() })?;
+    let names = Resolver::new(&resolved).map_err(|_| -> String { "isolated declaration catalog refused".to_string() })?;
+    for index in selected {
+        let plan = plans[*index].as_ref().unwrap();
+        for (scope, span, owner, available) in &plan.library_traits {
+            let old = &original.traits[*owner];
+            let mut found = None;
+            for (index, declaration) in resolved.traits.iter().enumerate() {
+                if declaration.module == old.module && declaration.name == old.name && declaration.span == old.span {
+                    if found.is_some() { return Err("container trait scope has ambiguous declaration identity".to_string()); }
+                    found = Some(index);
+                }
+            }
+            let owner = found.ok_or_else(|| -> String { "container trait scope lost its declaration".to_string() })?;
+            let mut found = None;
+            for candidate in 0usize..resolved.scopes.len() + resolved.blocks.len() {
+                if same_lexical_scope(original, *scope, &resolved, candidate) {
+                    if found.is_some() { return Err("container trait scope has ambiguous lexical identity".to_string()); }
+                    found = Some(candidate);
+                }
+            }
+            let scope = found.ok_or_else(|| -> String { "container trait scope lost its lexical owner".to_string() })?;
+            if names.diagnostic_trait_in_scope(scope, owner, *span) != Some(*available) {
+                return Err("container member trait availability changed during replay".to_string());
+            }
+        }
+        for lookup in &plan.lookups {
+            if let Some(owner) = lookup.declaration_site {
+                let (module, name, span) = match owner {
+                    a::Item::Trait(index) => { let value = &original.traits[index]; (value.module.as_str(), value.name.as_str(), value.span) }
+                    a::Item::Struct(index) => { let value = &original.structs[index]; (value.module.as_str(), value.name.as_str(), value.span) }
+                    a::Item::Enum(index) => { let value = &original.enums[index]; (value.module.as_str(), value.name.as_str(), value.span) }
+                    a::Item::Alias(index) => { let value = &original.aliases[index]; (value.module.as_str(), value.name.as_str(), value.span) }
+                    _ => return Err("recorded declaration has no authenticated owner".to_string()),
+                };
+                if lookup.namespace == Namespace::Type && lookup.span == span
+                    && lookup.written.as_str() == name && lookup.import_site.is_none()
+                    && !lookup.pattern_site && lookup.block_site.is_none() {
+                    let scope = crate::resolve::module(&resolved, module);
+                    let actual = names.diagnostic_trace(scope, &lookup.written, Namespace::Type, lookup.span, false)
+                        .map_err(|_| -> String { "replayed trait owner lookup refused".to_string() })?;
+                    if !same_binding(lookup, actual, original, &resolved, &source_indices) {
+                        return Err("authored trait owner binding changed during replay".to_string());
+                    }
+                    continue;
+                }
+            }
+            if let Some(block) = lookup.block_site {
+                let mut owner = None;
+                for id in 0usize..resolved.blocks.len() {
+                    let scope = resolved.scopes.len() + id;
+                    if same_lexical_scope(original, original.scopes.len() + block, &resolved, scope) {
+                        if owner.is_some() { return Err("block replay has ambiguous lexical ownership".to_string()); }
+                        owner = Some(scope);
+                    }
+                }
+                let Some(scope) = owner else { return Err("block replay lost its lexical owner".to_string()); };
+                let read = names.diagnostic_scope_read(scope, &lookup.written, lookup.namespace);
+                let actual = LookupTrace { result: None, reads: vec![read] };
+                if !same_binding(lookup, actual, original, &resolved, &source_indices) {
+                    return Err("a recorded block import slot changed during replay".to_string());
+                }
+                continue;
+            }
+            if let Some(import) = lookup.import_site {
+                let value = &original.uses[import];
+                let mut owner = None;
+                for input in &resolved.uses {
+                    if same_use(value, input, original, &resolved) {
+                        if owner.is_some() { return Err("import replay has ambiguous lexical ownership".to_string()); }
+                        let module = crate::resolve::module(&resolved, &input.module);
+                        owner = Some(input.block.map(|block| resolved.scopes.len() + block).unwrap_or(module));
+                    }
+                }
+                let Some(scope) = owner else { return Err("import replay lost its lexical owner".to_string()); };
+                let actual = names.diagnostic_trace(scope, &lookup.written, lookup.namespace, lookup.span, false)
+                    .map_err(|_| -> String { "replayed import antecedent refused".to_string() })?;
+                if !same_binding(lookup, actual, original, &resolved, &source_indices) {
+                    return Err("import antecedent changed during replay".to_string());
+                }
+                continue;
+            }
+            let mut matched = false;
+            if lookup.pattern_site {
+                for node in &projected.patterns {
+                    if node.span == lookup.span {
+                        if let a::Pattern::Bind { name, mutable: false, by_ref: false, ref_mut: false } = &node.kind {
+                            if a::macros::source_name(name) == lookup.written.as_str() {
+                                let actual = names.diagnostic_trace(node.scope, &lookup.written, Namespace::Value, node.span, true)
+                                    .map_err(|_| -> String { "replayed pattern lookup refused".to_string() })?;
+                                if !same_binding(lookup, actual, original, &resolved, &source_indices) {
+                                    return Err("a recorded pattern binding changed during replay".to_string());
+                                }
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+            } else if lookup.namespace == Namespace::Type {
+                for node in &projected.types {
+                    if node.span == lookup.span {
+                        if let a::Type::Path(path) = &node.kind {
+                            if path.name == lookup.written {
+                                let actual = names.diagnostic_trace(node.scope, &path.name, Namespace::Type, node.span, true)
+                                    .map_err(|_| -> String { "replayed type lookup refused".to_string() })?;
+                                if !same_binding(lookup, actual, original, &resolved, &source_indices) {
+                                    return Err("a recorded source type binding changed during replay".to_string());
+                                }
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for node in &projected.exprs {
+                    if node.span == lookup.span {
+                        if let a::Expr::Path(path) = &node.kind {
+                            let written = a::macros::source_name(&path.name);
+                            if written == lookup.written.as_str() {
+                                let actual = names.diagnostic_trace(node.scope, written, Namespace::Value, node.span, true)
+                                    .map_err(|_| -> String { "replayed call lookup refused".to_string() })?;
+                                if !same_binding(lookup, actual, original, &resolved, &source_indices) {
+                                    return Err("a recorded source value binding changed during replay".to_string());
+                                }
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !lookup.pattern_site {
+                for node in &projected.exprs {
+                    if node.span != lookup.span { continue; }
+                    if let a::Expr::Struct { path, .. } = &node.kind {
+                        if path.name != lookup.written { continue; }
+                        let actual = names.diagnostic_trace(node.scope, &path.name, lookup.namespace, node.span, true)
+                            .map_err(|_| -> String { "replayed nominal construction lookup refused".to_string() })?;
+                        if !same_binding(lookup, actual, original, &resolved, &source_indices) {
+                            return Err("nominal construction binding changed during replay".to_string());
+                        }
+                        matched = true;
+                    }
+                }
+                for node in &projected.patterns {
+                    if node.span != lookup.span { continue; }
+                    let path = match &node.kind {
+                        a::Pattern::Path(path) | a::Pattern::Variant { path, .. } | a::Pattern::Struct { path, .. } => path,
+                        _ => continue,
+                    };
+                    if path.name != lookup.written { continue; }
+                    let actual = names.diagnostic_trace(node.scope, &path.name, lookup.namespace, node.span, true)
+                        .map_err(|_| -> String { "replayed nominal pattern lookup refused".to_string() })?;
+                    if !same_binding(lookup, actual, original, &resolved, &source_indices) {
+                        return Err("nominal pattern binding changed during replay".to_string());
+                    }
+                    matched = true;
+                }
+            }
+            if !matched { return Err("a recorded source binding changed during isolated replay".to_string()); }
+        }
+    }
+    drop(names);
+    if support.is_some() { crate::semantic::validate_replay_origins(&resolved)?; }
+    Ok(resolved)
+}
+fn owns_problem(source: &SourceReport, span: a::Span, problem: &a::Diagnostic) -> bool {
+    if span.file != problem.file { return false; }
+    let Some(text) = source.texts.get(span.file) else { return false; };
+    let mut line = 1usize; let mut column = 1usize;
+    let mut offset = 0usize;
+    while offset < text.len() && (line < problem.line || line == problem.line && column < problem.column) {
+        if text.as_bytes()[offset] == b'\n' { line += 1usize; column = 1usize; } else { column += 1usize; }
+        offset += 1usize;
+    }
+    span.start <= offset && offset < span.end
+}
+pub(crate) fn retained_body_failure(source: &SourceReport, problems: &[a::Diagnostic]) -> bool {
+    let program = &source.program;
+    for implementation in &program.impls {
+        if implementation.trait_ty.is_some() || implementation.authored.is_none()
+            || implementation.methods.len() < 2usize || library_scope(program, implementation.span.file) {
+            continue;
+        }
+        for method in &implementation.methods {
+            if let Some(body) = program.functions[*method].body {
+                let span = program.blocks[body].span;
+                if problems.iter().any(|problem| owns_problem(source, span, problem)) { return true; }
+            }
+        }
+    }
+    false
+}
+fn string(out: &mut Vec<u8>, value: &str) { crate::json::write_string(out, value); }
+fn diagnostic(out: &mut Vec<u8>, value: &a::Diagnostic) {
+    out.extend_from_slice(b"{\"path\":"); string(out, &value.path);
+    out.extend_from_slice(format!(",\"line\":{},\"column\":{},\"code\":", value.line, value.column).as_bytes());
+    string(out, &value.code); out.extend_from_slice(b",\"message\":"); string(out, &value.message); out.push(b'}');
+}
+// Ownership is display metadata recomputed from complete authored extents. It
+// grants no footprint precision: the unconditional overlap check remains first.
+fn recovery_owner_text(out: &mut Vec<u8>, program: &a::Program, failure: &Recovery) {
+    let mut selected: Option<(u8, a::Span)> = None;
+    if failure.kind == "macro invocation" {
+        for implementation in &program.impls {
+            let Some(authored) = &implementation.authored else { continue; };
+            if authored.macro_members.iter().any(|member| {
+                let call = &program.macro_invocations[member.invocation];
+                call.parent.is_none() && call.span == failure.span
+            }) {
+                selected = Some((0u8, implementation.span));
+                break;
+            }
+        }
+    }
+    if failure.kind == "item" {
+        for implementation in &program.impls {
+            let Some(authored) = &implementation.authored else { continue; };
+            if contains(implementation.span, failure.span) && authored.header.end <= failure.span.start
+                && failure.span.end <= authored.close.start
+                && selected.is_none_or(|(_, span)| implementation.span.end - implementation.span.start < span.end - span.start) {
+                selected = Some((0u8, implementation.span));
+            }
+        }
+        for declaration in &program.traits {
+            if contains(declaration.span, failure.span)
+                && selected.is_none_or(|(_, span)| declaration.span.end - declaration.span.start < span.end - span.start) {
+                selected = Some((1u8, declaration.span));
+            }
+        }
+    }
+    out.extend_from_slice(b"{\"kind\":");
+    if let Some((kind, span)) = selected {
+        string(out, if kind == 0u8 { "impl" } else { "trait" });
+        out.extend_from_slice(b",\"path\":"); string(out, &program.files[span.file].path);
+        out.extend_from_slice(format!(",\"line\":{},\"column\":{},\"start\":{},\"end\":{}",
+            span.line, span.column, span.start, span.end).as_bytes());
+    } else {
+        string(out, if failure.block.is_some() { "block" } else { "module" });
+        out.extend_from_slice(format!(",\"scope\":{}", failure.scope).as_bytes());
+        if let Some(block) = failure.block { out.extend_from_slice(format!(",\"block\":{block}").as_bytes()); }
+    }
+    out.push(b'}');
+}
+fn finish(program: &a::Program, records: Vec<Record>, failures: &[Recovery], problems: Vec<a::Diagnostic>) -> Report {
+    let mut checked = 0usize; let mut blocked = 0usize; let mut rejected = 0usize;
+    for row in &records {
+        match row.status.as_str() { "checked" => checked += 1usize, "rejected" => rejected += 1usize, _ => blocked += 1usize }
+    }
+    let mut out = format!("VELVALIA_ITEMS {{\"schema\":1,\"checked\":{checked},\"blocked\":{blocked},\"rejected\":{rejected},\"items\":[").into_bytes();
+    for (at, row) in records.iter().enumerate() {
+        if at != 0usize { out.push(b','); }
+        let f = &program.functions[row.function];
+        out.extend_from_slice(b"{\"id\":"); string(&mut out, &id(program, row.function));
+        out.extend_from_slice(b",\"path\":"); string(&mut out, &program.files[f.span.file].path);
+        out.extend_from_slice(format!(",\"line\":{},\"column\":{},\"start\":{},\"end\":{},\"name\":", f.span.line, f.span.column, f.span.start, f.span.end).as_bytes());
+        string(&mut out, &name(program, row.function));
+        out.extend_from_slice(b",\"status\":"); string(&mut out, &row.status);
+        out.extend_from_slice(b",\"cause\":");
+        if let Some(failure) = &row.failure { diagnostic(&mut out, &failure.cause); } else { out.extend_from_slice(b"null"); }
+        out.extend_from_slice(b",\"reason\":");
+        let reason = match &row.failure { Some(failure) => failure.reason.clone(),
+            None => "ordinary checked independent function closure".to_string() };
+        string(&mut out, &reason);
+        out.extend_from_slice(b",\"dependencies\":[");
+        for (at, dependency) in row.dependencies.iter().enumerate() {
+            if at != 0usize { out.push(b','); } string(&mut out, &id(program, *dependency));
+        }
+        out.extend_from_slice(b"]}");
+    }
+    out.extend_from_slice(b"],\"tombstones\":[");
+    for (at, failure) in failures.iter().enumerate() {
+        if at != 0usize { out.push(b','); }
+        out.extend_from_slice(format!("{{\"scope\":{},\"block\":", failure.scope).as_bytes());
+        if let Some(block) = failure.block { out.extend_from_slice(format!("{block}").as_bytes()); } else { out.extend_from_slice(b"null"); }
+        out.extend_from_slice(b",\"kind\":"); string(&mut out, &failure.kind);
+        out.extend_from_slice(b",\"path\":");
+        let path = if global(failure) || failure.span.file >= program.files.len() { "" }
+            else { program.files[failure.span.file].path.as_str() };
+        string(&mut out, path);
+        out.extend_from_slice(format!(",\"line\":{},\"column\":{},\"module\":", failure.span.line, failure.span.column).as_bytes());
+        let module = if failure.scope < program.scopes.len() { program.scopes[failure.scope].path.as_str() } else { "" };
+        string(&mut out, module);
+        out.extend_from_slice(format!(",\"start\":{},\"end\":{},\"namespace\":{},\"coherence\":{},\"names\":[",
+            failure.span.start, failure.span.end, failure.namespace, failure.coherence).as_bytes());
+        for (at, name) in failure.names.iter().enumerate() { if at != 0usize { out.push(b','); } string(&mut out, name); }
+        out.extend_from_slice(b"],\"cause\":"); diagnostic(&mut out, &located(program, failure.diagnostic.clone()));
+        out.extend_from_slice(b",\"owner\":"); recovery_owner_text(&mut out, program, failure);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    Report { text: String::from_utf8(out).unwrap(), checked, blocked, rejected, problems }
+}
+fn blocked_declarations(program: &a::Program, problem: a::Diagnostic, failures: &[Recovery], measurement: bool) -> Report {
+    let problem = located(program, problem);
+    let mut records = Vec::new();
+    for index in 0usize..program.functions.len() {
+        if user_function(program, index) {
+            records.push(Record { function: index, status: "blocked".to_string(),
+                failure: Some(Failure { nominal: false, cause: problem.clone(), reason: "declaration environment is incomplete".to_string() }),
+                dependencies: Vec::new() });
+        }
+    }
+    let observed = if measurement { blockers::unavailable(program, &records) } else { String::new() };
+    let mut report = finish(program, records, failures, vec![problem]);
+    if measurement { report.text.push('\n'); report.text.push_str(&observed); }
+    report
+}
+pub fn analyze(source: &SourceReport) -> Report { analyze_mode(source, false) }
+pub fn measure(source: &SourceReport) -> Report { analyze_mode(source, true) }
+fn analyze_mode(source: &SourceReport, measurement: bool) -> Report {
+    if source.diagnostics.is_empty() { return finish(&source.program, Vec::new(), &source.recovery, Vec::new()); }
+    let mut program = source.program.clone();
+    crate::resolve::bind_lexical_scopes(&mut program);
+    let first = located(&program, source.diagnostics[0usize].clone());
+    let mut failures = source.recovery.clone();
+    let mut problems = Vec::new();
+    let (resolver, imported) = match Resolver::partial_catalog(&program) {
+        Ok(value) => value,
+        Err(problem) => {
+            return blocked_declarations(&program, problem, &failures, measurement);
+        }
+    };
+    for (_, problem) in &imported { append_problem(&mut problems, located(&program, problem.clone())); }
+    // Prefer an authored upstream refusal to the consequent unresolved import.
+    let mut inherited = BTreeSet::new();
+    propagate_import_poison(&program, &resolver, &mut failures, &mut inherited);
+    import_failures(&program, &imported, &inherited, &mut failures);
+    propagate_import_poison(&program, &resolver, &mut failures, &mut inherited);
+    coherence::authenticate(&program, &resolver, &mut failures);
+    let mut module_paths: BTreeSet<String> = BTreeSet::new();
+    let mut ambiguous_modules: BTreeSet<String> = BTreeSet::new();
+    for scope in &program.scopes {
+        if !module_paths.insert(scope.path.clone()) { ambiguous_modules.insert(scope.path.clone()); }
+    }
+    let mut recovery_owners = BTreeMap::new();
+    for (index, implementation) in program.impls.iter().enumerate() {
+        let Some(authored) = &implementation.authored else { continue; };
+        for span in &authored.refused_members {
+            let key = (span.file, span.start, span.end);
+            let owner = if recovery_owners.contains_key(&key) { None } else { Some(index) };
+            recovery_owners.insert(key, owner);
+        }
+    }
+    let inspector = Inspector { program: &program, resolver: &resolver, failures: &failures,
+        first: &first, ambiguous_modules: &ambiguous_modules, recovery_owners: &recovery_owners };
+    let mut plans: Vec<Option<Plan>> = vec![None; program.functions.len()];
+    let mut refused: Vec<Option<Failure>> = vec![None; program.functions.len()];
+    let mut pending = Vec::new();
+    for index in 0usize..program.functions.len() {
+        if user_function(&program, index) { pending.push(index); }
+    }
+    let mut visited = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if !visited.insert(index) { continue; }
+        match inspector.function(index) {
+            Ok(plan) => {
+                for dependency in &plan.dependencies { pending.push(*dependency); }
+                plans[index] = Some(plan);
+            }
+            Err(problem) => refused[index] = Some(problem),
+        }
+    }
+    let mut records = Vec::new();
+    for index in 0usize..program.functions.len() {
+        if !user_function(&program, index) { continue; }
+        let mut dependencies = Vec::new();
+        if let Some(plan) = &plans[index] {
+            for dependency in &plan.dependencies {
+                if user_function(&program, *dependency) { dependencies.push(*dependency); }
+            }
+        }
+        let mut record = Record { function: index, status: "blocked".to_string(), failure: None, dependencies };
+        match closure(index, &plans, &refused, &first) {
+            Err(failure) => record.failure = Some(failure),
+            Ok(selected) => match replay(source, &program, &selected, &plans, None) {
+                Err(reason) => record.failure = Some(complete_context(&first, &reason)),
+                Ok(projected) => match crate::frontend::check_item_replay(&projected) {
+                    Ok(_) => record.status = "checked".to_string(),
+                    Err(problem) => {
+                        let problem = located(&program, problem);
+                        let scalar_inputs = selected.iter().all(|selected| {
+                            match &plans[*selected] { Some(plan) => !plan.structural, None => false }
+                        });
+                        // Structural operations can need omitted library or trait
+                        // declarations even when the isolated diagnostic is E_TYPE.
+                        // Only closed primitive inputs justify a new local refusal.
+                        if scalar_inputs && matches!(problem.code.as_str(), "E_TYPE" | "E_BORROW") {
+                            let own = owns_problem(source, program.functions[index].span, &problem);
+                            record.status = if own { "rejected".to_string() } else { "blocked".to_string() };
+                            record.failure = Some(Failure { nominal: false, cause: problem.clone(),
+                                reason: if own { "ordinary item checking refused".to_string() }
+                                    else { "a checked dependency refused".to_string() } });
+                            append_problem(&mut problems, problem);
+                        } else {
+                            record.failure = Some(complete_context(&first,
+                                "isolated validation needs library, trait or structural inputs"));
+                        }
+                    }
+                }
+            }
+        }
+        // Only a completed universal default-body check adds a new fact.
+        // Failed attempts retain the original owner refusal and dependency list;
+        // they provide neither a trait declaration nor a concrete call contract.
+        if record.status != "checked" && plans[index].as_ref().is_some_and(|plan|
+            plan.trait_owner.is_some() || plan.contract_root.is_some()) {
+            record.status = "blocked".to_string();
+            record.failure = Some(complete_context(&first, "method ownership and coherence"));
+            record.dependencies.clear();
+        }
+        records.push(record);
+    }
+    let mut nominal_plans: Vec<Option<Plan>> = vec![None; program.functions.len()];
+    let mut nominal_refused: Vec<Option<Failure>> = vec![None; program.functions.len()];
+    let mut nominal_pending = Vec::new();
+    for record in &records { if record.status == "blocked" { nominal_pending.push(record.function); } }
+    let mut nominal_visited = BTreeSet::new();
+    while let Some(index) = nominal_pending.pop() {
+        if !nominal_visited.insert(index) { continue; }
+        match inspector.nominal_function(index) {
+            Ok(plan) => {
+                for dependency in &plan.dependencies { nominal_pending.push(*dependency); }
+                nominal_plans[index] = Some(plan);
+            }
+            Err(failure) => nominal_refused[index] = Some(failure),
+        }
+    }
+    let mut needs_library = false;
+    for plan in &nominal_plans {
+        if let Some(plan) = plan {
+            if complete_library(&program, plan) {
+                needs_library = true;
+                break;
+            }
+        }
+    }
+    let derive_library = if needs_library {
+        Some(derives::library(source, &program))
+    } else { None };
+    for record_index in 0usize..records.len() {
+        let record = &mut records[record_index];
+        if record.status != "blocked" { continue; }
+        let index = record.function;
+        let attempt = match closure(index, &nominal_plans, &nominal_refused, &first) {
+            Err(failure) => Err((failure.reason, failure.nominal
+                || nominal_plans[index].as_ref().is_some_and(|plan| plan.nominal_attempt))),
+            Ok(selected) if !selected.iter().any(|selected| nominal_plans[*selected].as_ref()
+                .is_some_and(|plan| plan.applied_contracts || plan.library_support
+                    || !plan.nominals.is_empty() || !plan.complete_impls.is_empty())) =>
+                Err((record.failure.as_ref().map(|failure: &Failure| -> String { failure.reason.clone() })
+                    .unwrap_or("complete context required: no complete nominal closure".to_string()), false)),
+            Ok(selected) => match inspector.container_closure_audit(&selected, &nominal_plans) {
+                Err(failure) => Err((failure.reason, true)),
+                Ok(audit) => match replay(source, &program, &selected, &nominal_plans, derive_library.as_ref()) {
+                    Err(reason) => Err((format!("complete context required: {reason}"), true)),
+                    Ok(projected) => {
+                        let checked = if audit {
+                            let original = &program.functions[index];
+                            let mut roots = Vec::new();
+                            for (candidate, function) in projected.functions.iter().enumerate() {
+                                if function.span == original.span && function.module == original.module && function.name == original.name {
+                                    roots.push(candidate);
+                                }
+                            }
+                            crate::frontend::check_container_item_replay(&projected, &roots)
+                        } else { crate::frontend::check_item_replay(&projected) };
+                        checked.map_err(|problem: a::Diagnostic| -> (String, bool) {
+                            (format!("complete context required: nominal replay validation refused: {} {}", problem.code, problem.message), true)
+                        })
+                    }
+                },
+            },
+        };
+        match attempt {
+            Ok(()) => {
+                record.status = "checked".to_string(); record.failure = None; record.dependencies.clear();
+                if let Some(plan) = &nominal_plans[index] {
+                    for dependency in &plan.dependencies {
+                        if *dependency != index && user_function(&program, *dependency) { record.dependencies.push(*dependency); }
+                    }
+                }
+            }
+            Err((reason, nominal)) => {
+                // A failed nominal inspection refines its reason while retaining
+                // the original source-linked cause and dependency population.
+                // Unrelated legacy failures never enter the enlarged surface.
+                if nominal { if let Some(failure) = &mut record.failure { failure.reason = reason; } }
+            }
+        }
+    }
+    // Exact upstream refusals are visible once even when many items depend on them.
+    for row in &records {
+        if let Some(failure) = &row.failure {
+            if !source.diagnostics.contains(&failure.cause) { append_problem(&mut problems, failure.cause.clone()); }
+        }
+    }
+    let observed = if measurement { blockers::measure(&inspector, &records) } else { String::new() };
+    let mut report = finish(&program, records, &failures, problems);
+    if measurement { report.text.push('\n'); report.text.push_str(&observed); }
+    report
+}

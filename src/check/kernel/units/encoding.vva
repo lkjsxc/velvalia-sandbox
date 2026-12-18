@@ -1,0 +1,519 @@
+//! Canonical interface framing. Only a domain-checked authenticated snapshot
+//! reaches decode; decoding ordinary IR bytes cannot mint unit authority.
+use super::{Binding, Dependency, Interface, Invariant, Layout, Package, Seal, TARGET_ABI};
+use crate::{ir, ir_binary, sha256};
+use super::mutations;
+use crate::diagnostic::Diagnostic;
+use std::collections::BTreeSet;
+
+fn word(out: &mut Vec<u8>, value: usize) {
+    for shift in 0usize..8usize { out.push((value >> (shift * 8usize)) as u8); }
+}
+fn wide(out: &mut Vec<u8>, value: u64) {
+    for shift in 0usize..8usize { out.push((value >> (shift * 8usize)) as u8); }
+}
+fn bytes(out: &mut Vec<u8>, value: &[u8]) {
+    word(out, value.len()); out.extend_from_slice(value);
+}
+fn text(out: &mut Vec<u8>, value: &str) { bytes(out, value.as_bytes()); }
+fn members(out: &mut Vec<u8>, seal: &Seal) {
+    word(out, seal.members.is_some() as usize);
+    if let Some(names) = &seal.members {
+        word(out, names.len());
+        for name in names { text(out, name); }
+    }
+}
+// An absent extension is the canonical encoding for interfaces without
+// invariants. Entries name projected sealed slots and bind opaque predicates.
+fn invariants(out: &mut Vec<u8>, seals: &[Option<Seal>]) {
+    let mut count = 0usize;
+    for seal in seals {
+        if seal.as_ref().is_some_and(|value: &Seal| value.invariant.is_some()) { count += 1usize; }
+    }
+    if count == 0usize { return; }
+    out.extend_from_slice(b"INV1");
+    word(out, count);
+    for (slot, seal) in seals.iter().enumerate() {
+        if let Some(value) = seal.as_ref().and_then(|seal: &Seal| seal.invariant.as_ref()) {
+            word(out, slot);
+            text(out, &value.member);
+            text(out, &value.digest);
+        }
+    }
+}
+fn dependencies(out: &mut Vec<u8>, values: &[Dependency]) {
+    word(out, values.len());
+    for value in values { text(out, &value.name); text(out, &value.identity); }
+}
+fn indices(out: &mut Vec<u8>, values: &[usize]) {
+    word(out, values.len());
+    for value in values { word(out, *value); }
+}
+fn offsets(out: &mut Vec<u8>, values: &[u64]) {
+    word(out, values.len());
+    for value in values { wide(out, *value); }
+}
+pub(super) fn store_key(name: &str, input: &str, values: &[Dependency]) -> String {
+    let mut out = b"velvalia-unit-input-1\0"[..].to_vec();
+    text(&mut out, TARGET_ABI); text(&mut out, name); text(&mut out, input);
+    dependencies(&mut out, values);
+    sha256::hex_digest(&out)
+}
+// The stored header always uses the complete IR. Only private member spellings
+// disappear from the link identity: ordered field types and all layouts remain.
+pub(super) fn remove_member_names(ty: &mut ir::Type) {
+    if ty.name == "$std::string::String" { return; }
+    match &mut ty.kind {
+        ir::TypeKind::Struct { fields, .. } => {
+            for at in 0usize..fields.len() { fields[at].name = String::new(); }
+        }
+        ir::TypeKind::Enum { variants, .. } => {
+            for at in 0usize..variants.len() {
+                for field in 0usize..variants[at].fields.len() {
+                    variants[at].fields[field].name = String::new();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+fn link_header(interface: &Interface) -> Vec<u8> {
+    if !interface.seals.iter().any(|seal| seal.is_some()) { return ir_binary::write(&interface.program); }
+    let mut program = interface.program.clone();
+    for at in 0usize..program.types.len() {
+        if interface.seals[at].is_some() { remove_member_names(&mut program.types[at]); }
+    }
+    ir_binary::write(&program)
+}
+
+// Exhaustive, in projected type order. An added checker vector requires a
+// decision here as well as in compact_body, even when it seems derivable.
+fn type_facts(out: &mut Vec<u8>, facts: &super::CanonicalTypeFacts, at: usize) {
+    let super::super::TypeFacts { views, linear, linear_access, opaque_linear, destructors, release_shells } = facts;
+    word(out, views.at(at) as usize);
+    word(out, linear.at(at) as usize);
+    word(out, linear_access.at(at) as usize);
+    word(out, opaque_linear.at(at) as usize);
+    word(out, destructors[at] as usize);
+    word(out, release_shells[at] as usize);
+}
+fn seal_identity(out: &mut Vec<u8>, owner: &Seal) {
+    text(out, &owner.unit); word(out, owner.slot);
+    text(out, &owner.family); indices(out, &owner.arguments);
+    members(out, owner);
+}
+
+pub(super) fn admission_key(input: &super::BoundDependencyInput) -> String {
+    let mut semantic = b"velvalia-opaque-admission-3\0"[..].to_vec();
+    let bindings = &input.bindings;
+    text(&mut semantic, &input.name);
+    word(&mut semantic, input.foreign as usize);
+    if let Some(candidate) = &input.projection {
+        word(&mut semantic, candidate.slots.len());
+        for (target, slot) in candidate.slots.iter().enumerate() {
+            type_facts(&mut semantic, &candidate.facts, target);
+            let seal = &bindings.seals[slot.source];
+            word(&mut semantic, seal.is_some() as usize);
+            if let Some(owner) = seal { seal_identity(&mut semantic, owner); }
+            if let Some(value) = &slot.foreign {
+                word(&mut semantic, value.copy as usize);
+                word(&mut semantic, value.data as usize);
+                word(&mut semantic, value.calls.len());
+                for target in &value.calls { word(&mut semantic, *target); }
+                word(&mut semantic, value.operations.len());
+                for operation in &value.operations { text(&mut semantic, operation); }
+            }
+        }
+        text(&mut semantic, &sha256::hex_digest(&ir_binary::write(&candidate.program)));
+    } else {
+        text(&mut semantic, &input.body);
+    }
+    word(&mut semantic, bindings.imported.len());
+    for at in 0usize..bindings.imported.len() {
+        word(&mut semantic, bindings.imported[at] as usize);
+        if bindings.imported[at] {
+            let origin = &bindings.origins[at];
+            text(&mut semantic, &origin.unit); text(&mut semantic, &origin.name);
+            word(&mut semantic, bindings.known_effects[at].len());
+            for operation in &bindings.known_effects[at] { text(&mut semantic, operation); }
+            mutation_row(&mut semantic, &bindings.known_mutations[at]);
+        }
+    }
+    for (at, instance) in bindings.instances.iter().enumerate() {
+        word(&mut semantic, instance.is_some() as usize);
+        if let Some(value) = instance {
+            word(&mut semantic, at); text(&mut semantic, &value.owner);
+            text(&mut semantic, &value.family); text(&mut semantic, &value.operation);
+            text(&mut semantic, &value.contract);
+            indices(&mut semantic, &value.arguments); word(&mut semantic, value.frame.representation);
+        }
+    }
+    indices(&mut semantic, &input.exports);
+    indices(&mut semantic, &input.type_exports);
+    invariants(&mut semantic, &bindings.seals);
+    sha256::hex_digest(&semantic)
+}
+
+// Keep the concrete layout, original dependency generations and bodies. No
+// projected checker input can stand in for the native IR here.
+pub(super) fn native_body(input: &super::BoundDependencyInput) -> String {
+    let mut native = b"velvalia-native-body-1\0"[..].to_vec();
+    let bindings = &input.bindings;
+    text(&mut native, &input.name);
+    text(&mut native, &input.native_ir);
+    word(&mut native, bindings.seals.len());
+    for (at, seal) in bindings.seals.iter().enumerate() {
+        word(&mut native, seal.is_some() as usize);
+        if let Some(owner) = seal {
+            word(&mut native, at);
+            seal_identity(&mut native, owner);
+        }
+    }
+    word(&mut native, bindings.imported.len());
+    for at in 0usize..bindings.imported.len() {
+        word(&mut native, bindings.imported[at] as usize);
+        if bindings.imported[at] {
+            let origin = &bindings.origins[at];
+            text(&mut native, &origin.unit); text(&mut native, &origin.name);
+            text(&mut native, &origin.interface_identity);
+        }
+    }
+    indices(&mut native, &input.exports);
+    word(&mut native, bindings.dependencies.len());
+    for (unit, identity) in &bindings.dependencies { text(&mut native, unit); text(&mut native, identity); }
+    invariants(&mut native, &bindings.seals);
+    sha256::hex_digest(&native)
+}
+fn mutation_path(out: &mut Vec<u8>, path: &[ir::Projection]) {
+    word(out, path.len());
+    for step in path {
+        match step {
+            ir::Projection::Field(slot) => { word(out, 0usize); word(out, *slot); }
+            ir::Projection::VariantField(tag, slot) => {
+                word(out, 1usize); word(out, *tag); word(out, *slot);
+            }
+            _ => unreachable!("checked mutation path"),
+        }
+    }
+}
+fn mutation_row(out: &mut Vec<u8>, row: &[mutations::Effect]) {
+    word(out, row.len());
+    for effect in row {
+        word(out, effect.input.index);
+        mutation_path(out, &effect.input.projections);
+        mutation_path(out, &effect.path);
+        let kind = match effect.kind {
+            mutations::Kind::Write => 0usize,
+            mutations::Kind::Extract => 1usize,
+            mutations::Kind::Escape => 2usize,
+        };
+        word(out, kind);
+    }
+}
+pub(super) fn encode(interface: &Interface, semantic: bool) -> Vec<u8> {
+    let mut out = b"VVAUNIT7"[..].to_vec();
+    text(&mut out, TARGET_ABI); text(&mut out, &interface.name);
+    if semantic { text(&mut out, ""); text(&mut out, ""); }
+    else {
+        text(&mut out, &interface.input); text(&mut out, &interface.body);
+        text(&mut out, &interface.admission); text(&mut out, &interface.native_body);
+    }
+    if semantic { bytes(&mut out, &link_header(interface)); }
+    else { bytes(&mut out, &ir_binary::write(&interface.program)); }
+    for seal in &interface.seals {
+        if let Some(owner) = seal {
+            text(&mut out, &owner.unit); word(&mut out, owner.slot); text(&mut out, &owner.family);
+            indices(&mut out, &owner.arguments);
+            members(&mut out, owner);
+        }
+    }
+    word(&mut out, interface.defined.len());
+    for index in 0usize..interface.defined.len() {
+        word(&mut out, interface.defined[index] as usize);
+        let origin = &interface.origins[index];
+        text(&mut out, &origin.unit); text(&mut out, &origin.interface_identity); text(&mut out, &origin.name);
+    }
+    if semantic { word(&mut out, 0usize); }
+    else { dependencies(&mut out, &interface.dependencies); }
+    word(&mut out, interface.layouts.len());
+    for layout in &interface.layouts {
+        wide(&mut out, layout.bytes); word(&mut out, layout.alignment as usize);
+        word(&mut out, layout.scalar as usize); word(&mut out, layout.signed as usize);
+        word(&mut out, layout.cleanup as usize);
+        offsets(&mut out, &layout.fields); word(&mut out, layout.variants.len());
+        for variant in &layout.variants { offsets(&mut out, variant); }
+    }
+    word(&mut out, interface.effects.len());
+    for row in &interface.effects {
+        word(&mut out, row.len()); for value in row { text(&mut out, value); }
+    }
+    for row in &interface.mutations { mutation_row(&mut out, row); }
+    word(&mut out, interface.packages.len());
+    for package in &interface.packages {
+        text(&mut out, &package.owner); let t = &package.template;
+        text(&mut out, &t.family); text(&mut out, &t.operation);
+        if semantic {
+            let contract = match super::packages::contract(t) {
+                Ok(value) => value, Err(_) => panic!("admitted package contract"),
+            };
+            bytes(&mut out, &contract);
+        }
+        else {
+            indices(&mut out, &t.parameters); word(&mut out, t.representation); word(&mut out, t.function);
+            bytes(&mut out, &ir_binary::write(&t.program));
+        }
+    }
+    invariants(&mut out, &interface.seals);
+    out
+}
+struct Reader<'a> { data: &'a [u8], at: usize }
+
+impl<'a> Reader<'a> {
+    fn wide(&mut self) -> Option<u64> {
+        if self.data.len() - self.at < 8usize { return None; }
+        let mut value = 0u64;
+        for shift in 0usize..8usize { value |= (self.data[self.at + shift] as u64) << (shift * 8usize); }
+        self.at += 8usize;
+        Some(value)
+    }
+    fn word(&mut self) -> Option<usize> {
+        let value = self.wide()?;
+        if value > (!0usize) as u64 { return None; }
+        Some(value as usize)
+    }
+    fn boolean(&mut self) -> Option<bool> {
+        match self.word()? { 0 => Some(false), 1 => Some(true), _ => None }
+    }
+    fn count(&mut self, width: usize) -> Option<usize> {
+        let count = self.word()?;
+        if count > (self.data.len() - self.at) / width { return None; }
+        Some(count)
+    }
+    fn span(&mut self) -> Option<(usize, usize)> {
+        let count = self.count(1usize)?;
+        let start = self.at;
+        self.at += count;
+        Some((start, self.at))
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let (start, end) = self.span()?;
+        Some(self.data[start..end].to_vec())
+    }
+    fn text(&mut self) -> Option<String> { String::from_utf8(self.bytes()?).ok() }
+    fn package_slots(&mut self) -> Option<Vec<usize>> {
+        let count = self.count(8usize)?;
+        if count > 2usize { return None; }
+        let mut slots = Vec::new();
+        for _ in 0usize..count { slots.push(self.word()?); }
+        Some(slots)
+    }
+    fn mutation_path(&mut self) -> Option<Vec<ir::Projection>> {
+        let count = self.count(16usize)?;
+        let mut path = Vec::new();
+        for _ in 0usize..count {
+            let step = match self.word()? {
+                0usize => ir::Projection::Field(self.word()?),
+                1usize => ir::Projection::VariantField(self.word()?, self.word()?),
+                _ => return None,
+            };
+            path.push(step);
+        }
+        Some(path)
+    }
+    fn mutation_row(&mut self) -> Option<mutations::Summary> {
+        let count = self.count(32usize)?;
+        let mut row = Vec::new();
+        for _ in 0usize..count {
+            let index = self.word()?;
+            let projections = self.mutation_path()?;
+            let path = self.mutation_path()?;
+            let kind = match self.word()? {
+                0usize => mutations::Kind::Write,
+                1usize => mutations::Kind::Extract,
+                2usize => mutations::Kind::Escape,
+                _ => return None,
+            };
+            row.push(mutations::Effect { input: ir::InputLeaf { index, projections }, path, kind });
+        }
+        Some(row)
+    }
+    fn offsets(&mut self) -> Option<Vec<u64>> {
+        let count = self.count(8usize)?;
+        let mut values = Vec::new();
+        for _ in 0usize..count { values.push(self.wide()?); }
+        Some(values)
+    }
+}
+fn digest(text: &str) -> bool {
+    if text.len() != 64usize { return false; }
+    for byte in text.bytes() {
+        if !(byte >= b'0' && byte <= b'9') && !(byte >= b'a' && byte <= b'f') { return false; }
+    }
+    true
+}
+pub(super) fn decode(
+    data: &[u8], expected_name: &str, expected_input: &str, expected_dependencies: &[Dependency],
+) -> Option<Interface> {
+    if data.len() < 8usize || &data[..8usize] != b"VVAUNIT7" { return None; }
+    let mut reader = Reader { data, at: 8usize };
+    if reader.text()? != TARGET_ABI { return None; }
+    let name = reader.text()?;
+    let input = reader.text()?;
+    let body = reader.text()?;
+    let admission = reader.text()?;
+    let native_body = reader.text()?;
+    if (!admission.is_empty() && !digest(&admission)) || !digest(&native_body) { return None; }
+    if name != expected_name || input != expected_input || name.is_empty() || input.is_empty() || !digest(&body) {
+        return None;
+    }
+    let (program_begin, program_end) = reader.span()?;
+    let program = ir_binary::read(&data[program_begin..program_end])?;
+    if super::super::check_structure(&program).is_err() { return None; }
+    for function in &program.functions {
+        if function.locals.len() != function.params || !function.body.is_empty() { return None; }
+    }
+    let mut seals = Vec::new();
+    let mut identities: BTreeSet<(String, usize, String, Vec<usize>)> = std::collections::BTreeSet::new();
+    for ty in &program.types {
+        if ty.seal_members.is_some() { return None; }
+        if ty.sealed() {
+            let unit = reader.text()?; let slot = reader.word()?; let family = reader.text()?;
+            let arguments = reader.package_slots()?;
+            if family.is_empty() != arguments.is_empty() { return None; }
+            if !arguments.is_empty() && (slot != 0usize
+                || arguments.iter().any(|actual| *actual >= program.types.len())
+                || !super::packages::application_shape(&program.types, ty, &arguments)) { return None; }
+            let members = if reader.boolean()? {
+                let count = reader.count(8usize)?;
+                let mut names: Vec<String> = Vec::new();
+                for _ in 0usize..count {
+                    let member = reader.text()?;
+                    if names.last().is_some_and(|previous| previous >= &member) { return None; }
+                    names.push(member);
+                }
+                Some(names)
+            } else { None };
+            let seal = Seal { unit, slot, family, arguments, members, invariant: None };
+            if seal.unit != name && !expected_dependencies.iter().any(|dependency| dependency.name == seal.unit) { return None; }
+            if !identities.insert((seal.unit.clone(), seal.slot, seal.family.clone(), seal.arguments.clone())) { return None; }
+            seals.push(Some(seal));
+        } else { seals.push(None); }
+    }
+    if reader.word()? != program.functions.len() { return None; }
+    let mut defined = Vec::new();
+    let mut origins = Vec::new();
+    for _ in &program.functions {
+        defined.push(reader.boolean()?);
+        origins.push(Binding { unit: reader.text()?, interface_identity: reader.text()?, name: reader.text()? });
+    }
+    let count = reader.count(16usize)?;
+    let mut dependencies: Vec<Dependency> = Vec::new();
+    for _ in 0usize..count {
+        let dependency = Dependency { name: reader.text()?, identity: reader.text()? };
+        if dependency.name.is_empty() || dependency.name == name || !digest(&dependency.identity) { return None; }
+        if let Some(previous) = dependencies.last() {
+            if previous.name >= dependency.name { return None; }
+        }
+        dependencies.push(dependency);
+    }
+    if dependencies.as_slice() != expected_dependencies { return None; }
+    for index in 0usize..origins.len() {
+        let origin = &origins[index];
+        if origin.name != program.functions[index].name { return None; }
+        if defined[index] {
+            if origin.unit != name || !origin.interface_identity.is_empty() { return None; }
+        } else {
+            let mut found = false;
+            for dependency in &dependencies {
+                if dependency.name == origin.unit && dependency.identity == origin.interface_identity { found = true; }
+            }
+            if !found { return None; }
+        }
+    }
+    if reader.word()? != program.types.len() { return None; }
+    let mut layouts = Vec::new();
+    for _ in &program.types {
+        let bytes = reader.wide()?;
+        let alignment = reader.word()?;
+        if alignment == 0usize || alignment > 16usize || alignment & (alignment - 1usize) != 0usize { return None; }
+        let scalar = reader.boolean()?;
+        let signed = reader.boolean()?;
+        let cleanup = reader.boolean()?;
+        let fields = reader.offsets()?;
+        let count = reader.count(8usize)?;
+        let mut variants = Vec::new();
+        for _ in 0usize..count { variants.push(reader.offsets()?); }
+        layouts.push(Layout { bytes, alignment: alignment as u8, fields, variants, scalar, signed, cleanup });
+    }
+    if super::layout::derive(&program).ok()? != layouts { return None; }
+    if reader.word()? != program.functions.len() { return None; }
+    let mut effects = Vec::new();
+    for function in &program.functions {
+        let count = reader.count(8usize)?;
+        let mut row: Vec<String> = Vec::new();
+        for _ in 0usize..count {
+            let value = reader.text()?;
+            if value.is_empty() { return None; }
+            if let Some(previous) = row.last() { if previous >= &value { return None; } }
+            row.push(value);
+        }
+        if let Some(bound) = &function.authority {
+            let mut host = Vec::new();
+            for operation in &row {
+                if crate::ir::authority_operation(operation) { host.push(operation.clone()); }
+            }
+            if host != bound.operations { return None; }
+        }
+        effects.push(row);
+    }
+    let mut mutations = Vec::new();
+    for function in &program.functions {
+        let row = reader.mutation_row()?;
+        if !mutations::valid(&program.types, function, &row) { return None; }
+        mutations.push(row);
+    }
+    let count = reader.count(48usize)?;
+    let mut packages: Vec<Package> = Vec::new();
+    for _ in 0usize..count {
+        let owner = reader.text()?;
+        let mut known = owner == name;
+        for dependency in &dependencies { if dependency.name == owner { known = true; } }
+        if !known { return None; }
+        let family = reader.text()?; let operation = reader.text()?;
+        let parameters = reader.package_slots()?; let representation = reader.word()?; let function = reader.word()?;
+        let (begin, end) = reader.span()?;
+        let program = ir_binary::read(&data[begin..end])?;
+        let template = ir::PackageTemplate { family, operation, parameters, representation, function, program };
+        super::packages::structure(&template).ok()?; super::packages::contract(&template).ok()?;
+        super::packages::check_body(&template).ok()?;
+        if let Some(previous) = packages.last() {
+            if previous.template.operation >= template.operation { return None; }
+        }
+        packages.push(Package { owner, template });
+    }
+    if reader.at != data.len() {
+        let end = reader.at.checked_add(4usize)?;
+        if end > data.len() || &data[reader.at..end] != b"INV1" { return None; }
+        reader.at = end;
+        let count = reader.count(24usize)?;
+        if count == 0usize { return None; }
+        let mut previous: Option<usize> = None;
+        for _ in 0usize..count {
+            let slot = reader.word()?;
+            if previous.is_some_and(|last| last >= slot) { return None; }
+            previous = Some(slot);
+            let seal = seals.get_mut(slot)?.as_mut()?;
+            let member = reader.text()?;
+            let predicate = reader.text()?;
+            if !digest(&predicate) || !seal.members.as_ref().is_some_and(|names| names.contains(&member)) { return None; }
+            seal.invariant = Some(Invariant { member, digest: predicate });
+        }
+    }
+    if reader.at != data.len() { return None; }
+    let mut result = Interface { name, input, body, admission, native_body, identity: String::new(), program,
+        defined, seals, origins, dependencies, layouts, effects, mutations, packages };
+    // Reject alternate framings and trailing bytes before hashing semantic spans.
+    if encode(&result, false).as_slice() != data { return None; }
+    result.identity = sha256::hex_digest(&encode(&result, true));
+    Some(result)
+}

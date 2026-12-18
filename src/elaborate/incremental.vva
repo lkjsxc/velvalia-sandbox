@@ -1,0 +1,573 @@
+//! Authenticated, disposable front-end checkpoints for stable source/catalog topology.
+//! This is producer work, never checker authority. Every resumed IR still enters
+//! the independent checker, and every uncertain catalog change is a cold miss.
+use super::{a, ir, Compiler, TypeKey, generic_check, diagnostic_inference};
+use crate::{ir_binary, sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Fingerprint {
+    pub shape: String,
+    pub bodies: Vec<String>,
+}
+fn word(out: &mut Vec<u8>, value: usize) {
+    for shift in 0..8 { out.push((value >> (shift * 8)) as u8); }
+}
+fn bytes(out: &mut Vec<u8>, value: &[u8]) {
+    word(out, value.len()); out.extend_from_slice(value);
+}
+// The fingerprint is hashed, never decoded. Keep its compact canonical
+// framing separate from the fixed-width checkpoint and catalog format.
+fn shape_word(out: &mut Vec<u8>, mut value: usize) {
+    while value >= 128usize {
+        out.push(((value & 127usize) as u8) | 128u8);
+        value >>= 7usize;
+    }
+    out.push(value as u8);
+}
+fn shape_bytes(out: &mut Vec<u8>, value: &[u8]) {
+    shape_word(out, value.len()); out.extend_from_slice(value);
+}
+fn shape_span(out: &mut Vec<u8>, value: a::Span, relative: bool) {
+    shape_word(out, value.file);
+    if !relative { shape_word(out, value.start); shape_word(out, value.end); }
+    shape_word(out, value.line); shape_word(out, value.column);
+}
+
+// Exact gap bytes and these boundary coordinates prove that later authored
+// headers and bodies retain their line and column after a width-only edit.
+fn body_layout(out: &mut Vec<u8>, raw: &[u8]) {
+    let mut lines = 0usize;
+    let mut tail = 0usize;
+    let mut scalars = 0usize;
+    for byte in raw {
+        if *byte == b'\n' {
+            lines += 1usize; tail = 0usize; scalars = 0usize;
+        } else {
+            tail += 1usize;
+            if *byte & 192u8 != 128u8 { scalars += 1usize; }
+        }
+    }
+    shape_word(out, lines); shape_word(out, tail); shape_word(out, scalars);
+}
+struct Reader<'a> { data: &'a [u8], at: usize }
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self { Self { data, at: 0 } }
+    fn word(&mut self) -> Option<usize> {
+        if self.data.len() - self.at < 8 { return None; }
+        let mut value = 0usize;
+        for shift in 0..8 { value |= (self.data[self.at + shift] as usize) << (shift * 8); }
+        self.at += 8; Some(value)
+    }
+    fn count(&mut self) -> Option<usize> {
+        let count = self.word()?;
+        if count > (self.data.len() - self.at) / 8 { None } else { Some(count) }
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let count = self.word()?;
+        if count > self.data.len() - self.at { return None; }
+        let value = self.data[self.at..self.at + count].to_vec();
+        self.at += count; Some(value)
+    }
+    fn text(&mut self) -> Option<String> { String::from_utf8(self.bytes()?).ok() }
+    fn done(&self) -> bool { self.at == self.data.len() }
+}
+fn words(out: &mut Vec<u8>, values: &[usize]) {
+    word(out, values.len()); for value in values { word(out, *value); }
+}
+fn take_words(input: &mut Reader<'_>) -> Option<Vec<usize>> {
+    let count = input.count()?; let mut values = Vec::new();
+    for _ in 0..count { values.push(input.word()?); } Some(values)
+}
+fn bindings(out: &mut Vec<u8>, values: &[(String, usize)]) {
+    word(out, values.len());
+    for (name, value) in values { bytes(out, name.as_bytes()); word(out, *value); }
+}
+fn take_bindings(input: &mut Reader<'_>) -> Option<Vec<(String, usize)>> {
+    let mut values = Vec::new();
+    for _ in 0..input.count()? { values.push((input.text()?, input.word()?)); }
+    Some(values)
+}
+
+// Collection-for lowering introduces a unit type whose span is the entire
+// authored body of the loop, not a written type. Locate it through the
+// resolver's explicit original-body edge, the wrapper let, and the exact
+// synthesized unit structure. Hashing its source span as a written type would
+// invalidate the entire frontend on a harmless body expression edit.
+fn iteration_unit_types(source: &a::Program) -> BTreeSet<usize> {
+    let mut result = BTreeSet::new();
+    if source.for_patterns.is_empty() { return result; }
+    for block in &source.blocks {
+        if block.statements.len() != 2usize || block.tail.is_some() { continue; }
+        if !matches!(&block.statements[0usize], a::Stmt::Let { .. }) { continue; }
+        let a::Stmt::Let { pattern, ty: Some(ty), value: Some(value), span } = &block.statements[1usize] else { continue; };
+        let Some(pattern) = source.patterns.get(*pattern) else { continue; };
+        if !matches!(pattern.kind, a::Pattern::Wild) { continue; }
+        let Some(expression) = source.exprs.get(*value) else { continue; };
+        let a::Expr::Block(original) = expression.kind else { continue; };
+        if !source.for_patterns.contains_key(&original) { continue; }
+        let Some(body) = source.blocks.get(original) else { continue; };
+        let Some(unit) = source.types.get(*ty) else { continue; };
+        if unit.block.is_none() && unit.higher_ranked.is_none() && unit.trait_region.is_none()
+            && unit.span == body.span && *span == body.span
+            && matches!(&unit.kind, a::Type::Tuple(parts) if parts.is_empty()) {
+            result.insert(*ty);
+        }
+    }
+    result
+}
+
+/// Bind all declarations and external includes exactly. Authored body slots can
+/// change only while their arena/source spans remain identical; source type
+/// spellings are bound even inside those slots. Other edits compile normally.
+pub fn fingerprint(source: &a::Program, inputs: &[(String, Vec<u8>)], included_literals: &[a::ExprId]) -> Option<Fingerprint> {
+    fingerprint_impl(source, inputs, included_literals, false)
+}
+
+/// Width-only relocation: exact declaration/type/body arena ordinals and
+/// line/column coordinates, with file/header partitions in place of absolute
+/// byte offsets. Inserted lines and shifted arena identities still miss.
+pub fn checkpoint_fingerprint(source: &a::Program, inputs: &[(String, Vec<u8>)], included_literals: &[a::ExprId]) -> Option<Fingerprint> {
+    fingerprint_impl(source, inputs, included_literals, true)
+}
+
+fn fingerprint_impl(source: &a::Program, inputs: &[(String, Vec<u8>)], included_literals: &[a::ExprId], relative: bool) -> Option<Fingerprint> {
+    // A hidden result's body determines its ABI and every caller layout. The
+    // current delta catalog saves fixed signatures, so these inputs take the
+    // normal source-bound path until opaque dependencies have their own format.
+    if source.impl_traits.values().any(|form| form.result.is_some()) { return None; }
+    // This delta catalog does not serialize the source-to-interface/witness
+    // maps. Re-elaborate dyn sources so changed bodies cannot reuse stale slots.
+    if source.types.iter().any(|node| matches!(node.kind, a::Type::Dyn(_))) { return None; }
+    // Expansion contexts/captures are not part of this delta-checkpoint schema.
+    // Fresh source admission preserves hygiene and provenance after every macro edit.
+    if !source.macro_expansions.is_empty() { return None; }
+    // Deferred formatting helpers are body-dependent and absent from this catalog.
+    if source.exprs.iter().any(|expr| matches!(&expr.kind, a::Expr::Macro { name, .. } if name == "format_args")) { return None; }
+    let mut data = if relative { b"velvalia-front-relative-width-1"[..].to_vec() } else { b"velvalia-front-topology-10"[..].to_vec() };
+    shape_word(&mut data, source.configuration.debug_assertions as usize);
+    shape_word(&mut data, source.configuration.doctest as usize);
+    shape_word(&mut data, source.configuration.doc as usize);
+    let mut bodies = vec![String::new(); source.functions.len()];
+    // Locate each path once without changing the first-match input contract.
+    let mut first_input: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, input) in inputs.iter().enumerate() {
+        if !first_input.contains_key(&input.0) {
+            first_input.insert(input.0.clone(), index);
+        }
+    }
+    let mut file_inputs: Vec<Option<usize>> = Vec::new();
+    let mut file_functions: Vec<Vec<usize>> = Vec::new();
+    for descriptor in &source.files {
+        file_inputs.push(first_input.get(&descriptor.path).copied());
+        file_functions.push(Vec::new());
+    }
+    drop(first_input);
+    // Do not inspect a body's block until its original per-file visit.
+    // An out-of-range function FileId was ignored by the old scan.
+    for (index, function) in source.functions.iter().enumerate() {
+        if function.span.file < file_functions.len() && function.body.is_some() {
+            // Compiler-generated derives use declaration anchors for their
+            // bodies. Keep those bytes in the shape even when derives share
+            // an anchor: a change to the declaration invalidates all peers.
+            if let a::FunctionOwner::Implementation(owner) = source.function_owner(a::FunctionId { index }) {
+                if source.impls[owner.index].authored.is_none() { continue; }
+            }
+            file_functions[function.span.file].push(index);
+        }
+    }
+    let mut source_paths = BTreeSet::new();
+    shape_word(&mut data, source.files.len());
+    for (file, descriptor) in source.files.iter().enumerate() {
+        let raw = &inputs[file_inputs[file]?].1;
+        source_paths.insert(descriptor.path.clone());
+        shape_bytes(&mut data, descriptor.path.as_bytes()); shape_word(&mut data, descriptor.crate_root);
+        let mut regions: Vec<(usize, usize, usize)> = Vec::new();
+        for index in &file_functions[file] {
+            let function = &source.functions[*index];
+            if function.span.file == file {
+                if let Some(body) = function.body {
+                    let site = source.blocks[body].span;
+                    if site.start > site.end || site.end > raw.len() { return None; }
+                    regions.push((site.start, site.end, *index));
+                }
+            }
+        }
+        regions.sort();
+        shape_word(&mut data, regions.len());
+        let mut at = 0usize;
+        for (start, end, index) in regions {
+            if start < at { return None; }
+            shape_bytes(&mut data, &raw[at..start]);
+            if relative {
+                shape_word(&mut data, index);
+                body_layout(&mut data, &raw[start..end]);
+            } else {
+                shape_word(&mut data, start); shape_word(&mut data, end);
+            }
+            bodies[index] = sha256::hex_digest(&raw[start..end]);
+            at = end;
+        }
+        shape_bytes(&mut data, &raw[at..]);
+    }
+    // Includes which are not parsed source files still affect elaboration.
+    let mut external_count = 0usize;
+    for (path, _) in inputs {
+        if !source_paths.contains(path) { external_count += 1usize; }
+    }
+    shape_word(&mut data, external_count);
+    for (path, raw) in inputs {
+        if !source_paths.contains(path) { shape_bytes(&mut data, path.as_bytes()); shape_bytes(&mut data, raw); }
+    }
+    // A parsed source file can also be included as data by an unchanged peer.
+    // Bind actual include results here. Authored literals and deterministic
+    // built-in expansions are already covered by their containing source bytes.
+    shape_word(&mut data, included_literals.len());
+    for id in included_literals {
+        shape_word(&mut data, *id);
+        match &source.exprs.get(*id)?.kind {
+            a::Expr::String(value) => { shape_word(&mut data, 1); shape_bytes(&mut data, value.as_bytes()); }
+            a::Expr::Bytes(value) => { shape_word(&mut data, 2); shape_bytes(&mut data, value); }
+            _ => return None,
+        }
+    }
+    let iteration_units = iteration_unit_types(source);
+    shape_word(&mut data, source.types.len());
+    for (id, node) in source.types.iter().enumerate() {
+        shape_span(&mut data, node.span, relative); shape_word(&mut data, node.scope);
+        shape_word(&mut data, node.block.map_or(0, |id| id + 1));
+        let raw = &inputs[file_inputs[node.span.file]?].1;
+        if node.span.start > node.span.end || node.span.end > raw.len() { return None; }
+        if relative { shape_word(&mut data, node.span.end - node.span.start); }
+        if iteration_units.contains(&id) {
+            shape_bytes(&mut data, b"()");
+        } else {
+            shape_bytes(&mut data, &raw[node.span.start..node.span.end]);
+        }
+    }
+    shape_word(&mut data, source.exprs.len());
+    for node in &source.exprs {
+        shape_span(&mut data, node.span, relative); shape_word(&mut data, node.scope);
+        shape_word(&mut data, node.block.map_or(0, |id| id + 1));
+    }
+    shape_word(&mut data, source.patterns.len());
+    for node in &source.patterns {
+        shape_span(&mut data, node.span, relative); shape_word(&mut data, node.scope);
+        shape_word(&mut data, node.block.map_or(0, |id| id + 1));
+    }
+    shape_word(&mut data, source.blocks.len());
+    for node in &source.blocks {
+        shape_span(&mut data, node.span, relative); shape_word(&mut data, node.scope);
+        shape_word(&mut data, node.parent.map_or(0, |id| id + 1));
+    }
+    shape_word(&mut data, source.scopes.len());
+    for scope in &source.scopes {
+        shape_bytes(&mut data, scope.path.as_bytes()); shape_word(&mut data, scope.parent.map_or(0, |v| v + 1));
+        shape_word(&mut data, scope.crate_root);
+    }
+    shape_word(&mut data, source.functions.len());
+    for (index, function) in source.functions.iter().enumerate() {
+        shape_span(&mut data, function.span, relative);
+        if relative {
+            shape_bytes(&mut data, function.module.as_bytes());
+            shape_bytes(&mut data, function.name.as_bytes());
+        }
+        shape_word(&mut data, function.body.map_or(0, |v| v + 1));
+        match source.function_owner(a::FunctionId { index }) {
+            a::FunctionOwner::Free => shape_word(&mut data, 0),
+            a::FunctionOwner::Implementation(owner) => { shape_word(&mut data, 1); shape_word(&mut data, owner.index); }
+            a::FunctionOwner::Trait(owner) => { shape_word(&mut data, 2); shape_word(&mut data, owner.index); }
+        }
+    }
+    // Local item declarations may affect peers; do not resume them.
+    for block in &source.blocks {
+        for statement in &block.statements { if let a::Stmt::Item(item) = statement { if !matches!(item, a::Item::Use(_)) { return None; } } }
+    }
+    // Extend the old topology domain only for roots containing generated
+    // iteration annotations; existing no-iteration golden vectors stay exact.
+    if !iteration_units.is_empty() {
+        shape_bytes(&mut data, b"velvalia-iteration-unit-1");
+        shape_word(&mut data, iteration_units.len());
+        for id in iteration_units { shape_word(&mut data, id); }
+    }
+    Some(Fingerprint { shape: sha256::hex_digest(&data), bodies })
+}
+
+fn key(out: &mut Vec<u8>, value: &TypeKey) {
+    match value {
+        TypeKey::Ref(inner, flag) => { word(out, 0); word(out, *inner); word(out, *flag as usize); }
+        TypeKey::Slice(inner, flag) => { word(out, 1); word(out, *inner); word(out, *flag as usize); }
+        TypeKey::Array(inner, size) => { word(out, 2); word(out, *inner); word(out, *size); }
+        TypeKey::Constant(value) => { word(out, 34); word(out, *value); }
+        TypeKey::ConstantProduct(values) => { word(out, 39); words(out, values); }
+        TypeKey::ConstantArray(inner, value) => { word(out, 35); word(out, *inner); word(out, *value); }
+        TypeKey::Function(params, result, authority) => {
+            word(out, 38); words(out, params); word(out, *result); word(out, authority.len());
+            for operation in authority { bytes(out, operation.as_bytes()); }
+        }
+        TypeKey::Tuple(values) => { word(out, 3); words(out, values); }
+        TypeKey::Vec(inner) => { word(out, 4); word(out, *inner); }
+        TypeKey::Box(inner) => { word(out, 5); word(out, *inner); }
+        TypeKey::Nominal(id, values) => { word(out, 6); word(out, *id); words(out, values); }
+        TypeKey::World => word(out, 7), TypeKey::Stdout => word(out, 8),
+        TypeKey::Stdin => word(out, 9), TypeKey::Stderr => word(out, 10),
+        TypeKey::Directory => word(out, 11), TypeKey::File => word(out, 12),
+        TypeKey::Process => word(out, 13), TypeKey::Clock => word(out, 14),
+        TypeKey::Child => word(out, 15), TypeKey::Listener => word(out, 16),
+        TypeKey::TcpPort => word(out, 36),
+        TypeKey::TemporaryFiles => word(out, 37),
+        TypeKey::Connector => word(out, 17), TypeKey::Readiness => word(out, 18),
+        TypeKey::Entropy => word(out, 19), TypeKey::Stop => word(out, 20), TypeKey::Str => word(out, 21),
+        TypeKey::Arguments => word(out, 22), TypeKey::Environment => word(out, 23), TypeKey::ExitStatus => word(out, 24),
+        TypeKey::ReadDirectory => word(out, 25), TypeKey::ReadFile => word(out, 26),
+        TypeKey::Image => word(out, 30), TypeKey::Channel => word(out, 31), TypeKey::Worker => word(out, 32), TypeKey::ReadRegion => word(out, 33),
+        TypeKey::ForeignCommand => word(out, 27), TypeKey::NullDevice => word(out, 28),
+        TypeKey::ForeignSession => word(out, 29),
+    }
+}
+fn take_key(input: &mut Reader<'_>) -> Option<TypeKey> {
+    Some(match input.word()? {
+        0 => TypeKey::Ref(input.word()?, input.word()? != 0),
+        1 => TypeKey::Slice(input.word()?, input.word()? != 0),
+        2 => TypeKey::Array(input.word()?, input.word()?),
+        34 => TypeKey::Constant(input.word()?),
+        39 => TypeKey::ConstantProduct(take_words(input)?),
+        35 => TypeKey::ConstantArray(input.word()?, input.word()?),
+        3 => TypeKey::Tuple(take_words(input)?), 4 => TypeKey::Vec(input.word()?),
+        5 => TypeKey::Box(input.word()?), 6 => TypeKey::Nominal(input.word()?, take_words(input)?),
+        7 => TypeKey::World, 8 => TypeKey::Stdout, 9 => TypeKey::Stdin, 10 => TypeKey::Stderr,
+        11 => TypeKey::Directory, 12 => TypeKey::File, 13 => TypeKey::Process, 14 => TypeKey::Clock,
+        36 => TypeKey::TcpPort,
+        37 => TypeKey::TemporaryFiles,
+        38 => {
+            let params = take_words(input)?; let result = input.word()?;
+            let count = input.count()?; let mut authority = Vec::new();
+            for _ in 0usize..count { authority.push(input.text()?); }
+            TypeKey::Function(params, result, authority)
+        }
+        15 => TypeKey::Child, 16 => TypeKey::Listener, 17 => TypeKey::Connector,
+        18 => TypeKey::Readiness, 19 => TypeKey::Entropy, 20 => TypeKey::Stop, 21 => TypeKey::Str,
+        22 => TypeKey::Arguments, 23 => TypeKey::Environment, 24 => TypeKey::ExitStatus,
+        25 => TypeKey::ReadDirectory, 26 => TypeKey::ReadFile,
+        30 => TypeKey::Image, 31 => TypeKey::Channel, 32 => TypeKey::Worker, 33 => TypeKey::ReadRegion,
+        27 => TypeKey::ForeignCommand, 28 => TypeKey::NullDevice,
+        29 => TypeKey::ForeignSession,
+        _ => return None,
+    })
+}
+pub(super) fn catalog(c: &Compiler<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    word(&mut out, c.type_names.len());
+    for (name, id) in &c.type_names { bytes(&mut out, name.as_bytes()); word(&mut out, *id); }
+    word(&mut out, c.type_keys.len());
+    for (value, id) in &c.type_keys { key(&mut out, value); word(&mut out, *id); }
+    word(&mut out, c.applications.len());
+    for (id, (name, args)) in &c.applications { word(&mut out, *id); bytes(&mut out, name.as_bytes()); words(&mut out, args); }
+    word(&mut out, c.instance_names.len());
+    for ((source, args), id) in &c.instance_names {
+        word(&mut out, *source); bindings(&mut out, args);
+        word(&mut out, *id);
+    }
+    word(&mut out, c.derived_functions.len());
+    for ((receiver, method), id) in &c.derived_functions {
+        word(&mut out, *receiver); bytes(&mut out, method.name().as_bytes()); word(&mut out, *id);
+    }
+    word(&mut out, c.return_inference.len());
+    for id in &c.return_inference { word(&mut out, *id); }
+    word(&mut out, c.closures.keys.len());
+    for ((expression, types, args), ty) in &c.closures.keys {
+        word(&mut out, *expression); words(&mut out, types);
+        bindings(&mut out, args); word(&mut out, *ty);
+    }
+    word(&mut out, c.closures.items.len());
+    for ((source, application), (ty, function)) in &c.closures.items {
+        word(&mut out, *source); words(&mut out, application);
+        word(&mut out, *ty); word(&mut out, *function);
+    }
+    out
+}
+fn restore(c: &mut Compiler<'_>, data: &[u8]) -> Option<()> {
+    let mut input = Reader::new(data);
+    c.type_names.clear();
+    for _ in 0..input.count()? { let name = input.text()?; let id = input.word()?; c.type_names.insert(name, id); }
+    for _ in 0..input.count()? { let value = take_key(&mut input)?; let id = input.word()?; c.type_keys.insert(value, id); }
+    for _ in 0..input.count()? { let id = input.word()?; let name = input.text()?; let args = take_words(&mut input)?; c.applications.insert(id, (name, args)); }
+    for _ in 0..input.count()? {
+        let source = input.word()?; let args = take_bindings(&mut input)?;
+        let id = input.word()?; c.instance_names.insert((source, args), id);
+    }
+    for _ in 0..input.count()? {
+        let receiver = input.word()?; let name = input.text()?;
+        let method = if name == "$order" { generic_check::BuiltinMethod::Order } else { generic_check::BuiltinMethod::named(&name)? };
+        let id = input.word()?; c.derived_functions.insert((receiver, method), id);
+    }
+    for _ in 0..input.count()? { c.return_inference.insert(input.word()?); }
+    for _ in 0..input.count()? {
+        let expression = input.word()?; let types = take_words(&mut input)?; let args = take_bindings(&mut input)?;
+        let ty = input.word()?;
+        if ty >= c.types.len() { return None; }
+        c.closures.keys.insert((expression, types, args), ty);
+    }
+    for _ in 0..input.count()? {
+        let source = input.word()?; let application = take_words(&mut input)?;
+        let ty = input.word()?; let function = input.word()?;
+        c.restore_function_item((source, application), ty, function)?;
+    }
+    if input.done() { Some(()) } else { None }
+}
+
+pub fn encode(fingerprint: &Fingerprint, catalog: &[u8], program: &ir::Program) -> Vec<u8> {
+    let mut out = b"VVAFRONT5"[..].to_vec();
+    bytes(&mut out, fingerprint.shape.as_bytes()); word(&mut out, fingerprint.bodies.len());
+    for body in &fingerprint.bodies { bytes(&mut out, body.as_bytes()); }
+    bytes(&mut out, catalog); bytes(&mut out, &ir_binary::write(program)); out
+}
+
+// The ordered storage/call skeleton proves that the old deterministic interning
+// catalog is still demanded in the same order. New locals/calls/types/control
+// structure fall back; literal and arithmetic changes do not redo peer bodies.
+fn skeleton(function: &ir::Function) -> ir::Function {
+    let mut function = function.clone();
+    // Names of non-parameter locals are diagnostic/source projections.
+    // Storage slots, types, mutability and every call/order constraint stay
+    // exact. The changed body is compiled with the new local names.
+    for index in function.params..function.locals.len() { function.locals[index].name.clear(); }
+    for index in 0..function.body.len() {
+        let instruction = &mut function.body[index];
+        match &mut instruction.op {
+            ir::Op::Int { value, .. } => *value = 0,
+            ir::Op::Float { bits, .. } => *bits = 0,
+            ir::Op::Text { bytes, .. } => bytes.clear(),
+            ir::Op::Binary { op, .. } => *op = ir::BinaryOp::Add,
+            ir::Op::Unary { op, .. } => *op = ir::UnaryOp::Neg,
+            ir::Op::Trap { message } => message.clear(),
+            _ => {}
+        }
+    }
+    function
+}
+fn same_skeleton(left: &ir::Function, right: &ir::Function) -> bool {
+    skeleton(left) == skeleton(right)
+}
+
+pub struct Resumed {
+    pub program: ir::Program,
+    pub inherited_returns: BTreeSet<usize>,
+    pub diagnostic_paths: Vec<String>,
+    pub catalog: Vec<u8>,
+    pub definitions: usize,
+    pub functions: usize,
+}
+pub fn resume<F: FnMut(&str)>(source: &a::Program, fingerprint: &Fingerprint, data: &[u8], mark: &mut F) -> Option<Resumed> {
+    if !data.starts_with(b"VVAFRONT5") { return None; }
+    let mut input = Reader::new(&data[9..]);
+    if input.text()? != fingerprint.shape || input.count()? != fingerprint.bodies.len() { return None; }
+    let mut changed = BTreeSet::new();
+    for (index, body) in fingerprint.bodies.iter().enumerate() {
+        if input.text()? != *body { changed.insert(index); }
+    }
+    let mut changed_methods = BTreeSet::new();
+    let mut changed_generics = BTreeSet::new();
+    for index in &changed {
+        let function = &source.functions[*index];
+        match source.function_owner(a::FunctionId { index: *index }) {
+            a::FunctionOwner::Free if !function.const_qualified => {
+                let site = source.blocks[function.body?].span;
+                for expression in &source.exprs {
+                    if expression.span.file == site.file && expression.span.start >= site.start && expression.span.end <= site.end
+                        && matches!(expression.kind, a::Expr::Closure { .. }) { return None; }
+                }
+                if function.generics.iter().any(|value: &a::GenericParam| !value.lifetime) {
+                    changed_generics.insert(*index);
+                }
+            }
+            a::FunctionOwner::Implementation(owner) => {
+                let implementation = &source.impls[owner.index];
+                // Const checking needs the pending-source catalog, which is not restored.
+                if function.const_qualified || !function.generics.is_empty() || !implementation.generics.is_empty() {
+                    return None;
+                }
+                changed_methods.insert(*index);
+            }
+            _ => return None,
+        }
+    }
+    let saved = input.bytes()?;
+    let original = ir_binary::read(&input.bytes()?)?;
+    if !original.dyn_witnesses.is_empty() || original.types.iter().any(|ty| matches!(ty.kind, ir::TypeKind::Dyn { .. })) { return None; }
+    if !input.done() { return None; }
+    let original_types = original.types.clone();
+    let original_destructors = original.destructors.clone();
+    let original_functions = original.functions.len();
+    let mut c = Compiler::new_with_capture(source, false).ok()?;
+    mark("front_restore");
+    let mut selected = Vec::new();
+    for index in &changed { selected.push(*index); }
+    let inferred = diagnostic_inference::infer_selected(source, &c.names, &c.implementations, &selected, false);
+    if !inferred.problems.is_empty() { return None; }
+    let (evidence, problems) = generic_check::validate_demand(source, &mut c, inferred.definitions).ok()?;
+    if !problems.is_empty() { return None; }
+    // Reuse the current declaration/implementation/use indexes, not the
+    // private verifier's transient abstract types or definition IR.
+    c.reset_definition_verification();
+    c.image_values.clear();
+    c.definition_types = evidence.types;
+    c.method_selections = evidence.methods;
+    c.closures.evidence = evidence.closures;
+    mark("type");
+    c.types = original.types; c.functions = original.functions; c.destructors = original.destructors;
+    restore(&mut c, &saved)?;
+    // A generic body is replayable here when a saved function item demands it.
+    // All saved instances of that declaration still need fresh bodies.
+    for (item, _) in c.closures.items.keys() {
+        // The saved call skeleton does not preserve a proof of the body's
+        // fixed calls. Reconstruct its scoped obligations on a cold pass.
+        if changed.contains(item) && super::closures::independent_item_input(source, *item) { return None; }
+        changed_generics.remove(item);
+    }
+    if !changed_generics.is_empty() { return None; }
+    if !changed_methods.is_empty() {
+        for (index, function) in c.functions.iter().enumerate() {
+            if function.name.starts_with("$closure:") || function.name.starts_with("$reference-call:") {
+                c.closures.replay_functions.insert(function.name.clone(), index);
+            }
+        }
+    }
+    mark("front_restore");
+    // The authenticated concrete state and fresh definition evidence are
+    // now both available. The old interning skeleton remains required.
+    let mut instances = Vec::new();
+    for ((source, args), id) in &c.instance_names {
+        if changed.contains(source) {
+            if c.return_inference.contains(id) { return None; }
+            changed_methods.remove(source);
+            let mut substitutions = BTreeMap::new();
+            for (name, value) in args { substitutions.insert(name.clone(), *value); }
+            instances.push((*id, super::Instance { source: *source, substitutions }));
+        }
+    }
+    // A dormant method has no saved concrete call skeleton to compare.
+    if !changed_methods.is_empty() { return None; }
+    let count = instances.len();
+    for (id, instance) in instances {
+        let before = c.functions[id].clone();
+        c.functions[id].body.clear();
+        let params = c.functions[id].params;
+        c.functions[id].locals.truncate(params);
+        let after = c.compile_function(id, &instance).ok()?;
+        if !same_skeleton(&before, &after) { return None; }
+        c.functions[id] = after;
+    }
+    if c.functions.len() != original_functions || c.types != original_types
+        || c.destructors != original_destructors || catalog(&c) != saved { return None; }
+    let mut roots = BTreeSet::new();
+    for id in c.scoped_bodies.keys() { roots.insert(*id); }
+    let (scopes, problems) = c.scoped_definitions(&roots);
+    if !problems.is_empty() { return None; }
+    let inherited_returns = if count == 0 { BTreeSet::new() } else { super::spec_discharge::inherited_returns(&c) };
+    let program = ir::Program { sources: super::source_paths(source), types: c.types, functions: c.functions, destructors: c.destructors, dyn_witnesses: c.dyns.witnesses };
+    if !super::closures::check_callable_returns(&program, &c.closures).is_empty() { return None; }
+    if !crate::check::scoped::check_definitions(&program, &scopes).is_empty() { return None; }
+    mark("build_ir");
+    Some(Resumed { program, inherited_returns, diagnostic_paths: c.file_paths,
+        catalog: saved, definitions: changed.len(), functions: count })
+}

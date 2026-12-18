@@ -1,0 +1,609 @@
+//! In-memory numeric facts shared by the source policy and checked IR queries.
+use crate::ir::{BinaryOp, Function, IntrinsicOp, Op, Place, Program, Projection, TypeKind};
+use std::collections::BTreeMap;
+
+pub(crate) mod affine;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Interval {
+    pub minimum: i128,
+    pub maximum: i128,
+}
+
+impl Interval {
+    pub(crate) fn literal(value: i128) -> Self {
+        Self { minimum: value, maximum: value }
+    }
+
+    pub(crate) fn exact(self) -> Option<i128> {
+        if self.minimum == self.maximum { Some(self.minimum) } else { None }
+    }
+
+    pub(crate) fn hull(self, other: Self) -> Self {
+        Self { minimum: self.minimum.min(other.minimum), maximum: self.maximum.max(other.maximum) }
+    }
+
+    pub(crate) fn intersect(self, other: Self) -> Option<Self> {
+        let minimum = self.minimum.max(other.minimum);
+        let maximum = self.maximum.min(other.maximum);
+        if minimum <= maximum { Some(Self { minimum, maximum }) } else { None }
+    }
+
+    fn contains(self, other: Self) -> bool {
+        self.minimum <= other.minimum && other.maximum <= self.maximum
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Integer {
+    bits: u8,
+    signed: bool,
+}
+
+impl Integer {
+    pub(crate) fn of(kind: &TypeKind) -> Option<Self> {
+        match kind {
+            TypeKind::Int { bits, signed } if matches!(*bits, 8 | 16 | 32 | 64) => {
+                Some(Self { bits: *bits, signed: *signed })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bounds(self) -> Interval {
+        let magnitude = 1i128 << ((self.bits - self.signed as u8) as i128);
+        Interval { minimum: if self.signed { -magnitude } else { 0i128 }, maximum: magnitude - 1i128 }
+    }
+
+    pub(crate) fn cast(self, value: Interval) -> Option<Interval> {
+        let bounds = self.bounds();
+        if bounds.contains(value) { return Some(value); }
+        let modulus = 1i128 << (self.bits as i128);
+        let bits = value.exact()? & (modulus - 1i128);
+        let normalized = if bits > bounds.maximum { bits - modulus } else { bits };
+        Some(Interval::literal(normalized))
+    }
+
+    pub(crate) fn arithmetic(self, op: BinaryOp, left: Interval, right: Interval) -> Option<Interval> {
+        let result = match op {
+            BinaryOp::Add => Interval {
+                minimum: left.minimum.checked_add(right.minimum)?,
+                maximum: left.maximum.checked_add(right.maximum)?,
+            },
+            BinaryOp::Sub => Interval {
+                minimum: left.minimum.checked_sub(right.maximum)?,
+                maximum: left.maximum.checked_sub(right.minimum)?,
+            },
+            BinaryOp::Mul => {
+                let low_low = left.minimum.checked_mul(right.minimum)?;
+                let low_high = left.minimum.checked_mul(right.maximum)?;
+                let high_low = left.maximum.checked_mul(right.minimum)?;
+                let high_high = left.maximum.checked_mul(right.maximum)?;
+                Interval {
+                    minimum: low_low.min(low_high).min(high_low).min(high_high),
+                    maximum: low_low.max(low_high).max(high_low).max(high_high),
+                }
+            }
+            _ => return None,
+        };
+        if self.bounds().contains(result) { Some(result) } else { None }
+    }
+}
+
+pub(crate) fn arithmetic(op: BinaryOp) -> bool {
+    matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+}
+
+pub(crate) fn comparison(op: BinaryOp) -> bool {
+    matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+}
+
+pub(crate) fn compare(op: BinaryOp, left: i128, right: i128) -> Option<bool> {
+    Some(match op {
+        BinaryOp::Eq => left == right,
+        BinaryOp::Ne => left != right,
+        BinaryOp::Lt => left < right,
+        BinaryOp::Le => left <= right,
+        BinaryOp::Gt => left > right,
+        BinaryOp::Ge => left >= right,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Root {
+    /// Immutable storage that lives for the entire module instance.
+    Static,
+    Local(usize),
+    Parameter(usize),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Storage {
+    pub(crate) root: Root,
+    pub(crate) projections: Vec<Projection>,
+}
+
+impl Storage {
+    pub(crate) fn local(local: usize) -> Self {
+        Self { root: Root::Local(local), projections: Vec::new() }
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.root == other.root && path_overlaps(&self.projections, &other.projections)
+    }
+
+    pub(crate) fn project(&self, path: &[Projection]) -> Self {
+        let mut result = self.clone();
+        result.projections.extend_from_slice(path);
+        result
+    }
+
+    fn overlaps_slot(&self, slot: &Place) -> bool {
+        self.root == Root::Local(slot.local) && path_overlaps(&self.projections, &slot.projections)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Term {
+    Value(Storage),
+    Length(Storage),
+    Snapshot(Place),
+}
+
+pub(crate) fn path_overlaps(a: &[Projection], b: &[Projection]) -> bool {
+    for i in 0usize..a.len().min(b.len()) {
+        if a[i] != b[i] {
+            // Dynamic indices can alias, and different variants can reuse
+            // payload storage. Distinct fields of one variant are disjoint.
+            return match (&a[i], &b[i]) {
+                (Projection::Field(_), Projection::Field(_)) => false,
+                (Projection::VariantField(left, _), Projection::VariantField(right, _)) if left == right => false,
+                _ => true,
+            };
+        }
+    }
+    true
+}
+
+impl Term {
+    pub(crate) fn overlaps(&self, target: &Storage) -> bool {
+        let storage = match self {
+            Self::Value(storage) | Self::Length(storage) => storage,
+            Self::Snapshot(_) => return false,
+        };
+        storage.overlaps(target)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Limit {
+    Constant(i128),
+    Live(Term),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Guard {
+    origin: Term,
+    limit: Limit,
+    upper_when_true: bool,
+    strict_when_true: bool,
+}
+
+impl Guard {
+    pub(crate) fn ordered(op: BinaryOp, left: &Value, right: &Value) -> Option<Self> {
+        let upper = match op {
+            BinaryOp::Lt | BinaryOp::Le => true,
+            BinaryOp::Gt | BinaryOp::Ge => false,
+            _ => return None,
+        };
+        let (origin, limit, upper_when_true) = match (left, right) {
+            (Value::Origin(origin), Value::Origin(bound)) => (origin, Limit::Live(bound.clone()), upper),
+            (Value::Origin(origin), bound) => (origin, Limit::Constant(bound.constant()?), upper),
+            (bound, Value::Origin(origin)) => (origin, Limit::Constant(bound.constant()?), !upper),
+            _ => return None,
+        };
+        let strict_when_true = matches!(op, BinaryOp::Lt | BinaryOp::Gt);
+        Some(Self { origin: origin.clone(), limit, upper_when_true, strict_when_true })
+    }
+
+    pub(crate) fn constant_limit(&self) -> bool { matches!(self.limit, Limit::Constant(_)) }
+
+    pub(crate) fn depends_on(&self, target: &Storage) -> bool {
+        if self.origin.overlaps(target) { return true; }
+        match &self.limit { Limit::Live(origin) => origin.overlaps(target), Limit::Constant(_) => false }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Order { lower: Term, upper: Term }
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Value {
+    Number(Interval),
+    Literal { number: i128, site: usize },
+    Call { callee: usize, site: usize },
+    Descriptor(Storage),
+    Origin(Term),
+    Guard(Guard),
+    Test(Box<Test>),
+    Bounded { interval: Interval, upper: Vec<Term> },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Test {
+    pub(crate) op: BinaryOp,
+    pub(crate) left: Value,
+    pub(crate) right: Value,
+    pub(crate) bounds: Interval,
+}
+
+impl Test {
+    pub(crate) fn truth(&self, state: &State) -> Option<bool> {
+        state.comparison(self.op, &self.left, &self.right, self.bounds)
+    }
+
+    pub(crate) fn assume(&self, state: &mut State, edge: bool) -> bool {
+        let op = if edge { Some(self.op) } else { self.opposite() };
+        let Some(op) = op else { return true; };
+        state.assume_comparison(op, &self.left, &self.right, self.bounds)
+    }
+
+    pub(crate) fn opposite(&self) -> Option<BinaryOp> {
+        match self.op {
+            BinaryOp::Lt => Some(BinaryOp::Ge),
+            BinaryOp::Le => Some(BinaryOp::Gt),
+            BinaryOp::Gt => Some(BinaryOp::Le),
+            BinaryOp::Ge => Some(BinaryOp::Lt),
+            BinaryOp::Eq => Some(BinaryOp::Ne),
+            BinaryOp::Ne => Some(BinaryOp::Eq),
+            _ => None,
+        }
+    }
+}
+
+impl Value {
+    pub(crate) fn constant(&self) -> Option<i128> {
+        match self {
+            Self::Number(interval) => interval.exact(),
+            Self::Literal { number, .. } => Some(*number),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn depends_on(&self, target: &Storage) -> bool {
+        match self {
+            Self::Origin(origin) => origin.overlaps(target),
+            Self::Descriptor(descriptor) => descriptor.overlaps(target),
+            Self::Guard(guard) => guard.depends_on(target),
+            Self::Test(test) => test.left.depends_on(target) || test.right.depends_on(target),
+            Self::Bounded { upper, .. } => upper.iter().any(|term: &Term| term.overlaps(target)),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct State {
+    values: BTreeMap<Place, Value>,
+    intervals: BTreeMap<Term, Interval>,
+    orders: BTreeMap<Order, bool>,
+}
+
+impl State {
+    pub(crate) fn new() -> Self {
+        Self { values: BTreeMap::new(), intervals: BTreeMap::new(), orders: BTreeMap::new() }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.values.clear();
+        self.intervals.clear();
+        self.orders.clear();
+    }
+
+    pub(crate) fn value(&self, place: &Place) -> Option<&Value> { self.values.get(place) }
+
+    pub(crate) fn set(&mut self, place: Place, value: Value) { self.values.insert(place, value); }
+
+    pub(crate) fn interval(&self, origin: &Term) -> Option<Interval> {
+        self.intervals.get(origin).copied()
+    }
+
+    pub(crate) fn constrain(&mut self, origin: Term, interval: Interval) -> bool {
+        let narrowed = if let Some(known) = self.interval(&origin) {
+            let Some(narrowed) = known.intersect(interval) else { return false; };
+            narrowed
+        } else { interval };
+        self.intervals.insert(origin, narrowed);
+        true
+    }
+
+    pub(crate) fn refine(&mut self, guard: &Guard, edge: bool, bounds: Interval) -> bool {
+        let Limit::Constant(endpoint) = &guard.limit else { return self.refine_order(guard, edge, bounds); };
+        let mut interval = bounds;
+        // Inclusive approximations keep both ordered edges valid, including
+        // signed endpoints. Clients can impose their own proof policy.
+        if guard.upper_when_true == edge { interval.maximum = interval.maximum.min(*endpoint); }
+        else { interval.minimum = interval.minimum.max(*endpoint); }
+        interval.minimum <= interval.maximum && self.constrain(guard.origin.clone(), interval)
+    }
+
+    pub(crate) fn refine_lower(&mut self, guard: &Guard, edge: bool, bounds: Interval) {
+        if matches!(guard.limit, Limit::Live(_)) || guard.upper_when_true != edge {
+            self.refine(guard, edge, bounds);
+        }
+    }
+
+    fn refine_order(&mut self, guard: &Guard, edge: bool, bounds: Interval) -> bool {
+        let Limit::Live(other) = &guard.limit else { return false; };
+        let (lower, upper) = if guard.upper_when_true == edge { (&guard.origin, other) }
+            else { (other, &guard.origin) };
+        let order = Order { lower: lower.clone(), upper: upper.clone() };
+        let strict = guard.strict_when_true == edge || self.orders.get(&order).copied().unwrap_or(false);
+        if lower == upper { return !strict; }
+        let offset = strict as i128;
+        let lhs = self.interval(lower).unwrap_or(bounds);
+        let rhs = self.interval(upper).unwrap_or(bounds);
+        let (Some(minimum), Some(maximum)) = (lhs.minimum.checked_add(offset), rhs.maximum.checked_sub(offset))
+            else { return false; };
+        if lhs.minimum > maximum { return false; }
+        self.constrain(lower.clone(), Interval { minimum: lhs.minimum, maximum: maximum.min(lhs.maximum) });
+        self.constrain(upper.clone(), Interval { minimum: minimum.max(rhs.minimum), maximum: rhs.maximum });
+        self.orders.insert(order, strict);
+        true
+    }
+
+    pub(crate) fn materialize(&self, value: &Value) -> Option<Interval> {
+        match value {
+            Value::Number(interval) => Some(*interval),
+            Value::Literal { number, .. } => Some(Interval::literal(*number)),
+            Value::Origin(origin) => self.interval(origin),
+            Value::Bounded { interval, .. } => Some(*interval),
+            _ => None,
+        }
+    }
+
+    fn proves_order(&self, lower: &Value, upper: &Value, strict: bool, bounds: Interval) -> bool {
+        if let (Value::Bounded { upper: known, .. }, Value::Origin(upper)) = (lower, upper) {
+            if !strict && known.contains(upper) { return true; }
+        }
+        if let (Value::Origin(lower), Value::Origin(upper)) = (lower, upper) {
+            if lower == upper { return !strict; }
+            if self.has_order(lower, upper, strict) { return true; }
+        }
+        let lower = self.materialize(lower).unwrap_or(bounds);
+        let upper = self.materialize(upper).unwrap_or(bounds);
+        lower.maximum < upper.minimum || (!strict && lower.maximum == upper.minimum)
+    }
+
+    pub(crate) fn upper_bounds(&self, value: &Value, strict: bool) -> Vec<Term> {
+        if let Value::Bounded { upper, .. } = value {
+            if !strict { return upper.clone(); }
+        }
+        let Value::Origin(origin) = value else { return Vec::new(); };
+        let mut upper = Vec::new();
+        for (order, known_strict) in &self.orders {
+            if order.lower == *origin && (!strict || *known_strict) { upper.push(order.upper.clone()); }
+        }
+        upper
+    }
+
+    // The strict relation bounds a unit increment at the operand width.
+    // The snapshot no longer depends on the old lower term after addition.
+    pub(crate) fn increment(&self, value: &Value, integer: Integer) -> Option<Value> {
+        let upper = self.upper_bounds(value, true);
+        if upper.is_empty() { return None; }
+        let bounds = integer.bounds();
+        let value = self.materialize(value).unwrap_or(bounds);
+        let capped = Interval { minimum: value.minimum, maximum: value.maximum.min(bounds.maximum - 1i128) };
+        if capped.minimum > capped.maximum { return None; }
+        let interval = integer.arithmetic(BinaryOp::Add, capped, Interval::literal(1i128))?;
+        Some(Value::Bounded { interval, upper })
+    }
+
+    pub(crate) fn bind_upper(&mut self, lower: Term, upper: Term) {
+        if lower != upper {
+            let order = Order { lower, upper };
+            if !self.orders.contains_key(&order) { self.orders.insert(order, false); }
+        }
+    }
+
+    pub(crate) fn has_order(&self, lower: &Term, upper: &Term, strict: bool) -> bool {
+        let order = Order { lower: lower.clone(), upper: upper.clone() };
+        self.orders.get(&order).is_some_and(|known| !strict || *known)
+    }
+
+    pub(crate) fn orders_within(&self, origins: &[Term]) -> Self {
+        let mut result = Self::new();
+        for (order, strict) in &self.orders {
+            if origins.contains(&order.lower) && origins.contains(&order.upper) {
+                result.orders.insert(order.clone(), *strict);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn comparison(&self, op: BinaryOp, left: &Value, right: &Value, bounds: Interval) -> Option<bool> {
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            let equal = if self.proves_order(left, right, false, bounds) && self.proves_order(right, left, false, bounds) {
+                true
+            } else if self.proves_order(left, right, true, bounds) || self.proves_order(right, left, true, bounds) {
+                false
+            } else { return None; };
+            return Some(equal == (op == BinaryOp::Eq));
+        }
+        let (lower, upper, strict) = match op {
+            BinaryOp::Lt => (left, right, true),
+            BinaryOp::Le => (left, right, false),
+            BinaryOp::Gt => (right, left, true),
+            BinaryOp::Ge => (right, left, false),
+            _ => return None,
+        };
+        if self.proves_order(lower, upper, strict, bounds) { Some(true) }
+        else if self.proves_order(upper, lower, !strict, bounds) { Some(false) }
+        else { None }
+    }
+
+    pub(crate) fn assume_comparison(&mut self, op: BinaryOp, left: &Value, right: &Value, bounds: Interval) -> bool {
+        if let Some(truth) = self.comparison(op, left, right, bounds) { return truth; }
+        match op {
+            BinaryOp::Eq => self.assume_order(BinaryOp::Le, left, right, bounds)
+                && self.assume_order(BinaryOp::Ge, left, right, bounds),
+            BinaryOp::Ne => {
+                if self.proves_order(left, right, false, bounds) { self.assume_order(BinaryOp::Lt, left, right, bounds) }
+                else if self.proves_order(right, left, false, bounds) { self.assume_order(BinaryOp::Gt, left, right, bounds) }
+                else { true }
+            }
+            _ => self.assume_order(op, left, right, bounds),
+        }
+    }
+
+    fn assume_order(&mut self, op: BinaryOp, left: &Value, right: &Value, bounds: Interval) -> bool {
+        let Some(guard) = Guard::ordered(op, left, right) else { return true; };
+        let Limit::Constant(endpoint) = guard.limit else { return self.refine_order(&guard, true, bounds); };
+        let mut interval = bounds;
+        let offset = guard.strict_when_true as i128;
+        if guard.upper_when_true {
+            let Some(maximum) = endpoint.checked_sub(offset) else { return false; };
+            interval.maximum = interval.maximum.min(maximum);
+        } else {
+            let Some(minimum) = endpoint.checked_add(offset) else { return false; };
+            interval.minimum = interval.minimum.max(minimum);
+        }
+        interval.minimum <= interval.maximum && self.constrain(guard.origin, interval)
+    }
+
+    pub(crate) fn number(&self, place: &Place) -> Option<Interval> {
+        self.materialize(self.value(place)?)
+    }
+
+    pub(crate) fn bind(&mut self, place: Place, value: Interval) { self.set(place, Value::Number(value)); }
+
+    pub(crate) fn take_value(&mut self, place: &Place) -> Option<Value> { self.values.remove(place) }
+
+    pub(crate) fn take(&mut self, place: &Place) -> Option<Interval> {
+        let value = self.take_value(place)?;
+        self.materialize(&value)
+    }
+
+    pub(crate) fn invalidate(&mut self, target: &Storage) {
+        self.values.retain(|slot: &Place, value: &mut Value| {
+            !target.overlaps_slot(slot) && !value.depends_on(target)
+        });
+        self.intervals.retain(|origin: &Term, _: &mut Interval| !origin.overlaps(target));
+        self.orders.retain(|order: &Order, _: &mut bool| !order.lower.overlaps(target) && !order.upper.overlaps(target));
+    }
+
+    pub(crate) fn kill(&mut self, eligible: &[bool], local: usize) {
+        if eligible[local] { self.invalidate(&Storage::local(local)); }
+    }
+
+    pub(crate) fn consume(&mut self, eligible: &[bool], places: &[usize]) {
+        for place in places { self.kill(eligible, *place); }
+    }
+
+    fn replace(&mut self, place: Place, value: Option<Interval>) {
+        self.replace_value(place, value.map(|interval| Value::Number(interval)));
+    }
+
+    fn replace_value(&mut self, place: Place, value: Option<Value>) {
+        if let Some(value) = value { self.set(place, value); }
+        else { self.take(&place); }
+    }
+
+    pub(crate) fn join(&mut self, other: &Self) {
+        let bounds = &self.intervals;
+        self.values.retain(|place: &Place, value: &mut Value| {
+            let Some(incoming) = other.value(place) else { return false; };
+            if incoming == &*value { return true; }
+            let left = match value {
+                Value::Number(interval) => Some(*interval),
+                Value::Literal { number, .. } => Some(Interval::literal(*number)),
+                Value::Origin(origin) => bounds.get(origin).copied(),
+                Value::Bounded { interval, .. } => Some(*interval),
+                _ => None,
+            };
+            let (Some(left), Some(right)) = (left, other.materialize(incoming)) else { return false; };
+            *value = Value::Number(left.hull(right));
+            true
+        });
+        self.intervals.retain(|origin: &Term, interval: &mut Interval| {
+            let Some(incoming) = other.interval(origin) else { return false; };
+            *interval = interval.hull(incoming);
+            true
+        });
+        self.orders.retain(|order: &Order, strict: &mut bool| {
+            let Some(incoming) = other.orders.get(order) else { return false; };
+            *strict = *strict && *incoming;
+            true
+        });
+    }
+}
+
+pub(crate) fn local_kind<'p>(program: &'p Program, function: &Function, local: usize) -> &'p TypeKind {
+    &program.types[function.locals[local].ty].kind
+}
+
+pub(crate) enum Transfer {
+    Applied,
+    Unsupported,
+    Overflow { left: i128, right: i128 },
+}
+
+// Whole-slot transfers are valid without the checker's loan-origin map.
+// Source policy forgets all facts at any unsupported instruction.
+pub(crate) fn transfer_local(program: &Program, function: &Function, op: &Op, state: &mut State) -> Transfer {
+    match op {
+        Op::Int { dst, value } => {
+            let literal = Interval::literal(*value as i128);
+            let value = match local_kind(program, function, *dst) {
+                TypeKind::Bool => Some(literal),
+                kind => Integer::of(kind).and_then(|ty| ty.cast(literal)),
+            };
+            if value.is_none() { return Transfer::Unsupported; }
+            state.replace(Place::local(*dst), value);
+        }
+        Op::Unit { dst } => state.replace(Place::local(*dst), None),
+        Op::Read { dst, place, moving } if place.projections.is_empty() => {
+            let value = if *moving { state.take_value(place) } else { state.value(place).cloned() };
+            state.replace_value(Place::local(*dst), value);
+        }
+        Op::Assign { place, src } if place.projections.is_empty() => {
+            let value = state.take_value(&Place::local(*src));
+            state.replace_value(place.clone(), value);
+        }
+        Op::Drop { place } | Op::DropIf { place } if place.projections.is_empty()
+            && (Integer::of(local_kind(program, function, place.local)).is_some()
+                || matches!(local_kind(program, function, place.local), TypeKind::Bool | TypeKind::Unit)) => {
+            state.take(place);
+        }
+        Op::Intrinsic { name: IntrinsicOp::Cast, dst, args } if args.len() == 1usize => {
+            let src = args[0];
+            let Some(ty) = Integer::of(local_kind(program, function, *dst)) else { return Transfer::Unsupported; };
+            if Integer::of(local_kind(program, function, src)).is_none() { return Transfer::Unsupported; }
+            let value = state.take(&Place::local(src)).and_then(|value| ty.cast(value));
+            state.replace(Place::local(*dst), value);
+        }
+        Op::Binary { dst, op, left, right } if arithmetic(*op) || comparison(*op) => {
+            let Some(ty) = Integer::of(local_kind(program, function, *left)) else { return Transfer::Unsupported; };
+            let left = state.take(&Place::local(*left));
+            let right = state.take(&Place::local(*right));
+            let destination = Place::local(*dst);
+            state.take(&destination);
+            if let (Some(left), Some(right)) = (left, right) {
+                if arithmetic(*op) {
+                    if let Some(value) = ty.arithmetic(*op, left, right) {
+                        state.bind(destination, value);
+                    } else if let (Some(left), Some(right)) = (left.exact(), right.exact()) {
+                        return Transfer::Overflow { left, right };
+                    }
+                } else if let (Some(left), Some(right)) = (left.exact(), right.exact()) {
+                    let value = compare(*op, left, right).unwrap();
+                    state.bind(destination, Interval::literal(value as i128));
+                }
+            }
+        }
+        _ => return Transfer::Unsupported,
+    }
+    Transfer::Applied
+}

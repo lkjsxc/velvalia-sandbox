@@ -1,0 +1,474 @@
+//! Complete parser-owned derive declarations and their exact source support.
+//! These records select source; ordinary definition/IR checking decides meaning.
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Entry {
+    pub owner: usize,
+    pub function: usize,
+    pub kind: String,
+}
+fn definition(program: &a::Program, item: a::Item) -> Option<(String, String, a::Span, Vec<a::Attribute>)> {
+    match item {
+        a::Item::Struct(index) => {
+            let value = &program.structs[index];
+            Some((value.module.clone(), value.name.clone(), value.span, value.attrs.clone()))
+        }
+        a::Item::Enum(index) => {
+            let value = &program.enums[index];
+            Some((value.module.clone(), value.name.clone(), value.span, value.attrs.clone()))
+        }
+        _ => None,
+    }
+}
+pub(super) fn entries(program: &a::Program, item: a::Item) -> Result<Vec<Entry>, String> {
+    let Some((module, name, span, attrs)) = definition(program, item) else { return Ok(Vec::new()); };
+    let mut requested: BTreeMap<String, a::Span> = BTreeMap::new();
+    for attr in &attrs {
+        if attr.name != "derive" { continue; }
+        for kind in &attr.args {
+            if !matches!(kind.as_str(), "Copy" | "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord"
+                | "Default" | "Debug" | "Hash") {
+                return Err(format!("nominal derive {kind} is not supported for replay"));
+            }
+            if kind == "Default" && matches!(item, a::Item::Enum(_)) {
+                return Err("nominal derive Default on an enum is not supported by the ordinary compiler".to_string());
+            }
+            if requested.insert(kind.clone(), attr.span).is_some() {
+                return Err(format!("nominal derive {kind} is requested more than once"));
+            }
+        }
+    }
+    let mut result: Vec<Entry> = Vec::new();
+    // This is the ordinary parser's source generation order, independent of the
+    // attribute order. Scalar derives introduce no source implementation.
+    for kind in vec!["Default".to_string(), "Debug".to_string(), "Hash".to_string()] {
+        let Some(request) = requested.get(&kind.to_string()) else { continue; };
+        let root = program.generated_library_root(crate::resolve::module(program, &module));
+        let trait_name = match kind.as_str() {
+            "Default" => format!("{root}::default::Default"),
+            "Debug" => format!("{root}::fmt::Debug"),
+            _ => format!("{root}::hash::Hash"),
+        };
+        let method_name: &str = match kind.as_str() { "Default" => "default", "Debug" => "fmt", _ => "hash" };
+        let method_span = if kind == "Hash" { *request } else { span };
+        let mut found: Option<Entry> = None;
+        for (owner, value) in program.impls.iter().enumerate() {
+            if value.authored.is_some() || value.span != span || value.module != module { continue; }
+            let Some(trait_ty) = value.trait_ty else { continue; };
+            if !matches!(&program.types[trait_ty].kind, a::Type::Path(path)
+                if plain_path(path) && path.name.as_str() == trait_name.as_str() && path.args.is_empty()) { continue; }
+            if found.is_some() || value.methods.len() != 1usize || !value.associated.is_empty()
+                || !value.constants.is_empty()
+                || !matches!(&program.types[value.target].kind, a::Type::Path(path)
+                    if plain_path(path) && path.name == name) {
+                return Err(format!("nominal derive {kind} has an incomplete or ambiguous generated owner"));
+            }
+            let function = value.methods[0usize];
+            let method = &program.functions[function];
+            if method.name.as_str() != method_name || method.span != method_span || method.module != module
+                || method.body.is_none() || method.const_qualified || !method.attrs.is_empty()
+                || method.public != a::Visibility::Public
+                || program.macro_expansions.iter().any(|origin|
+                    origin.implementations.contains(&owner) || origin.functions.contains(&function)) {
+                return Err(format!("nominal derive {kind} has an unproved generated member"));
+            }
+            found = Some(Entry { owner, function, kind: kind.to_string() });
+        }
+        let Some(entry) = found else {
+            return Err(format!("nominal derive {kind} has no complete generated implementation"));
+        };
+        result.push(entry);
+    }
+    for (owner, value) in program.impls.iter().enumerate() {
+        if value.authored.is_none() && value.span == span && value.module == module
+            && !result.iter().any(|entry: &Entry| entry.owner == owner) {
+            return Err("nominal declaration has an unrecognized generated implementation".to_string());
+        }
+    }
+    Ok(result)
+}
+
+impl<'a> Inspector<'a> {
+    pub(super) fn container_inherent_member(&self, item: a::Item, name: &str, plan: &Plan) -> bool {
+        self.program.impls.iter().any(|implementation|
+            library_scope(self.program, implementation.span.file) && implementation.trait_ty.is_none()
+                && implementation.generics.is_empty() && implementation.predicates.is_empty()
+                && self.nominal_type_item(implementation.target, plan, &mut Vec::new()) == Some(item)
+                && implementation.methods.iter().any(|method| {
+                    let function = &self.program.functions[*method];
+                    function.name == name && function.generics.is_empty() && function.predicates.is_empty()
+                }))
+    }
+    pub(super) fn container_known_providers(&self, plan: &Plan) -> Result<bool, Failure> {
+        // Known matching source providers must be replayed completely or remain
+        // blocked. The open-provider audit never erases their candidate presence.
+        // Include library-only helper owners, but only the plain nominals that
+        // the ordinary open-provider audit can reach. The shared predicate keeps
+        // unrelated Option<T>/Result<T, E> providers outside this footprint.
+        let mut audit = false;
+        for failure in self.failures {
+            if let Some(footprint) = &failure.declarations {
+                // A declaration that the probe found is a known candidate. The
+                // open-provider audit cannot erase a matching refused receiver.
+                if footprint.implementations.iter().any(|implementation|
+                    self.refused_library_candidate(implementation, plan)) {
+                    return Err(self.refused_coherence(failure));
+                }
+            }
+        }
+        for (owner, implementation) in self.program.impls.iter().enumerate() {
+            if library_scope(self.program, implementation.span.file) || plan.complete_impls.contains(&owner)
+                || plan.derived_impls.contains(&owner) { continue; }
+            let mut target = implementation.target;
+            while let a::Type::Ref { inner, .. } = self.program.types[target].kind { target = inner; }
+            let item = self.nominal_type_item(target, plan, &mut Vec::new());
+            // Generic aliases can erase their applied target (A<T> = T). Do not
+            // infer substitutions here or erase a known source implementation.
+            let unresolved_alias = item.is_none() && match &self.program.types[target].kind {
+                a::Type::Path(path) => matches!(self.lookup(self.program.types[target].scope, path,
+                    self.program.types[target].span, Namespace::Type), Ok((_, Some(a::Item::Alias(_))))),
+                _ => false,
+            };
+            // A generic inherent fallback can target any selected nominal. A
+            // qualified target can erase its owner just as an applied alias can.
+            // Known dependent candidates must not disappear before ordinary lookup.
+            // Only the receiver head is a blanket parameter: impl<T> Named<T>
+            // does not become a blanket provider merely by declaring T.
+            let unresolved_inherent = item.is_none() && implementation.trait_ty.is_none()
+                && matches!(&self.program.types[target].kind, a::Type::Path(path)
+                    if self.resolver.generic(self.program.types[target].span,
+                        path.name.as_str().split("::").next().unwrap_or(""))
+                        || path.qualification.is_some() || !path.bindings.is_empty());
+            let library = item.is_some_and(|item| library_item(self.program, item));
+            let relevant = unresolved_alias || unresolved_inherent || item.is_some_and(|item| plan.nominals.contains(&item) || (library
+                && crate::elaborate::container_replay::plain_nominal_item(self.program, item)));
+            // Omitting a known generic library provider requires the graph audit
+            // even if no unrelated tombstone already made coherence incomplete.
+            if library && !relevant { audit = true; }
+            // Canonical primitive/container operations are audited from their
+            // actual ordinary dispatch. An unrelated impl such as From<Token>
+            // for usize cannot supply the byte constructor's primitive '+'.
+            if !relevant { continue; }
+            for failure in self.failures {
+                if intersects(implementation.span, failure.span) {
+                    return Err(Failure { nominal: true,
+                        cause: located(self.program, failure.diagnostic.clone()),
+                        reason: format!("{} at {}:{}:{}",
+                            if unresolved_alias { "container dependency has a refused unresolved source implementation alias" }
+                            else if unresolved_inherent { "container dependency has a refused unresolved generic or qualified inherent target" }
+                            else { "container dependency has a known refused matching implementation" },
+                            self.program.files[implementation.span.file].path, implementation.span.line, implementation.span.column) });
+                }
+            }
+            return Err(self.boundary(&format!("{} at {}:{}:{}",
+                if unresolved_alias { "container dependency has an unresolved source implementation alias" }
+                else if unresolved_inherent { "container dependency has an unresolved generic or qualified inherent target" }
+                else { "container dependency has a known competing source implementation" },
+                self.program.files[implementation.span.file].path, implementation.span.line, implementation.span.column)));
+        }
+        Ok(audit)
+    }
+    pub(super) fn container_library(&self, plan: &mut Plan) -> Result<(), Failure> {
+        plan.library_support = true;
+        plan.structural = true;
+        for failure in self.failures {
+            if global(failure) || library_scope(self.program, failure.span.file) {
+                return Err(Failure { nominal: true, cause: located(self.program, failure.diagnostic.clone()),
+                    reason: "container library support depends on refused source".to_string() });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn container_trait_scope(&self, owner: usize, scope: usize, span: a::Span, plan: &mut Plan) -> Result<(), Failure> {
+        // An incomplete lexical namespace can introduce an anonymous trait
+        // import or hide a prelude trait without touching the nominal spelling.
+        for failure in self.failures {
+            if !failure.namespace { continue; }
+            let affected = if let Some(block) = failure.block {
+                block_within(self.program, scope, block)
+            } else {
+                let mut current = Some(module_scope(self.program, scope));
+                let mut found = false;
+                while let Some(module) = current {
+                    if module == failure.scope { found = true; }
+                    current = self.program.scopes[module].parent;
+                }
+                found
+            };
+            if affected {
+                return Err(Failure { nominal: true, cause: located(self.program, failure.diagnostic.clone()),
+                    reason: "container member trait scope depends on refused source".to_string() });
+            }
+        }
+        let available = self.resolver.diagnostic_trait_in_scope(scope, owner, span)
+            .ok_or_else(|| self.boundary("container member trait scope has no exact declaration"))?;
+        let observation = (scope, span, owner, available);
+        if !plan.library_traits.contains(&observation) { plan.library_traits.push(observation); }
+        Ok(())
+    }
+    pub(super) fn container_closure_audit(&self, selected: &[usize], plans: &[Option<Plan>]) -> Result<bool, Failure> {
+        let mut combined = Plan::default();
+        for index in selected {
+            let plan = plans[*index].as_ref().unwrap();
+            combined.library_support |= plan.library_support;
+            combined.provider_audit |= plan.provider_audit;
+            for item in &plan.nominals { if !combined.nominals.contains(item) { combined.nominals.push(*item); } }
+            for owner in &plan.complete_impls { combined.complete_impls.insert(*owner); }
+            for owner in &plan.derived_impls { combined.derived_impls.insert(*owner); }
+        }
+        if combined.library_support {
+            let providers = self.container_known_providers(&combined)?;
+            return Ok(providers || combined.provider_audit || self.derive_support_coherence(&combined).is_err());
+        }
+        Ok(false)
+    }
+    pub(super) fn derive_bindings(&self, item: a::Item, plan: &mut Plan) -> Result<(), Failure> {
+        let Some((_, _, span, attrs)) = definition(self.program, item) else { return Ok(()); };
+        let extent = attributed_span(span, &attrs);
+        // The generated source uses qualified standard paths. Authenticate their
+        // original lexical slots before complete library support can be supplied.
+        for node in &self.program.types {
+            if !contains(extent, node.span) { continue; }
+            let a::Type::Path(path) = &node.kind else { continue; };
+            if !path.name.starts_with("std::") { continue; }
+            self.derive_binding(node.scope, path, node.span, Namespace::Type, plan)?;
+        }
+        for node in &self.program.exprs {
+            if !contains(extent, node.span) { continue; }
+            let a::Expr::Path(path) = &node.kind else { continue; };
+            if !path.name.starts_with("std::") { continue; }
+            self.derive_binding(node.scope, path, node.span, Namespace::Value, plan)?;
+        }
+        for failure in self.failures {
+            if global(failure) || library_scope(self.program, failure.span.file) {
+                return Err(Failure { nominal: true, cause: located(self.program, failure.diagnostic.clone()),
+                    reason: "nominal derive library support depends on refused source".to_string() });
+            }
+        }
+        Ok(())
+    }
+    fn derive_binding(&self, scope: usize, path: &a::Path, span: a::Span, namespace: Namespace,
+        plan: &mut Plan) -> Result<(), Failure> {
+        self.binding(scope, path, span, namespace, plan)?;
+        if !plan.lookups.last().is_some_and(|lookup|
+            lookup.result.as_ref().is_some_and(|(name, item)| name.starts_with("$std::") && item.is_some())) {
+            return Err(self.boundary("nominal derive standard path is shadowed or unresolved"));
+        }
+        Ok(())
+    }
+    pub(super) fn derived_function(&self, index: usize) -> Result<Option<Plan>, Failure> {
+        let Some(owner) = self.program.impls.iter().position(|value| value.authored.is_none()
+            && value.methods.contains(&index)) else { return Ok(None); };
+        let implementation = &self.program.impls[owner];
+        let node = &self.program.types[implementation.target];
+        let a::Type::Path(path) = &node.kind else { return Ok(None); };
+        let (_, Some(item)) = self.lookup(node.scope, path, node.span, Namespace::Type)? else { return Ok(None); };
+        let entries = entries(self.program, item).map_err(|reason: String| {
+            let mut failure = self.boundary(&reason); failure.nominal = true; failure
+        })?;
+        if !entries.iter().any(|entry| entry.owner == owner && entry.function == index) { return Ok(None); }
+        let mut plan = Plan::default(); plan.nominal_mode = true;
+        if let Err(mut failure) = self.nominal(item, &mut plan) {
+            failure.nominal = true;
+            return Err(failure);
+        }
+        Ok(Some(plan))
+    }
+    pub(super) fn derive_support_coherence(&self, plan: &Plan) -> Result<(), Failure> {
+        if plan.library_support {
+            for failure in self.failures {
+                if !failure.coherence { continue; }
+                if let Some(footprint) = &failure.declarations {
+                    if footprint.implementations.iter().any(|implementation| self.refused_library(implementation, plan)) {
+                        return Err(self.refused_coherence(failure));
+                    }
+                    continue;
+                }
+                let Some(owner) = self.recovery_owner(failure) else { return Err(self.refused_coherence(failure)); };
+                let mut target = owner.target;
+                while let a::Type::Ref { inner, .. } = &self.program.types[target].kind { target = *inner; }
+                let node = &self.program.types[target];
+                let unrelated = if let a::Type::Path(path) = &node.kind {
+                    match self.lookup(node.scope, path, node.span, Namespace::Type) {
+                        Ok((name, Some(item))) if matches!(item, a::Item::Struct(_) | a::Item::Enum(_)) => {
+                            definition(self.program, item).is_some_and(|(module, label, span, _)|
+                                !library_scope(self.program, span.file) && !plan.nominals.contains(&item)
+                                    && name == crate::names::qualified(&module, &label))
+                        }
+                        _ => false,
+                    }
+                } else { false };
+                if !unrelated { return Err(self.refused_coherence(failure)); }
+            }
+        }
+        // Support bodies are exact library source, but user implementations can
+        // change their concrete providers. Only a distinct direct source nominal
+        // proves irrelevance; aliases and generic/primitive/library targets do not.
+        for (owner, value) in self.program.impls.iter().enumerate() {
+            if library_scope(self.program, value.span.file) || plan.derived_impls.contains(&owner)
+                || plan.complete_impls.contains(&owner) { continue; }
+            let mut target = value.target;
+            while let a::Type::Ref { inner, .. } = &self.program.types[target].kind { target = *inner; }
+            let node = &self.program.types[target];
+            let mut source_nominal = false;
+            let unrelated = if let a::Type::Path(path) = &node.kind {
+                match self.lookup(node.scope, path, node.span, Namespace::Type) {
+                    Ok((name, Some(item))) if matches!(item, a::Item::Struct(_) | a::Item::Enum(_)) => {
+                        match definition(self.program, item) {
+                            Some((module, label, span, _)) => {
+                                source_nominal = !library_scope(self.program, span.file)
+                                    && name == crate::names::qualified(&module, &label);
+                                source_nominal && !plan.nominals.contains(&item)
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                }
+            } else { false };
+            if unrelated { continue; }
+            if let Some(ty) = value.trait_ty {
+                if let Some(TraitIdentity::Declared(index)) = self.trait_head(ty) {
+                    if !library_scope(self.program, self.program.traits[index].span.file) { continue; }
+                    if source_nominal {
+                        let mut requested = false;
+                        for generated in &plan.derived_impls {
+                            if self.program.impls[*generated].trait_ty.and_then(|ty| self.trait_head(ty))
+                                == Some(TraitIdentity::Declared(index)) { requested = true; }
+                        }
+                        // A user nominal cannot be a library helper receiver.
+                        // An unrelated declared trait does not supply a derived field operation.
+                        if !requested && !plan.library_support { continue; }
+                    }
+                }
+                return Err(self.boundary(if plan.library_support { "container library support has an unproved source trait implementation" }
+                    else { "nominal derive support has an unproved source trait implementation" }));
+            }
+            return Err(self.boundary(if plan.library_support { "container library support has an unproved source inherent implementation" }
+                else { "nominal derive support has an unproved source inherent implementation" }));
+        }
+        Ok(())
+    }
+    pub(super) fn derive_competitor(&self, owner: usize, entries: &[Entry]) -> bool {
+        let value = &self.program.impls[owner];
+        let Some(ty) = value.trait_ty else { return false; };
+        // A generated impl targets an owned nominal, never a reference.
+        if matches!(&self.program.types[value.target].kind, a::Type::Ref { .. }) { return false; }
+        let actual = self.trait_head(ty);
+        for entry in entries {
+            let expected = self.program.impls[entry.owner].trait_ty.and_then(|ty| self.trait_head(ty));
+            if actual.is_none() || actual == expected { return true; }
+        }
+        false
+    }
+}
+
+pub(super) fn replay_members(original: &a::Program, projected: &mut a::Program,
+    item: a::Item, expected: a::Item, before: usize, source_indices: &mut Vec<usize>) -> Result<(), String> {
+    let old = entries(original, item)?;
+    let new = entries(projected, expected)?;
+    if old.len() != new.len() { return Err("nominal derive implementation population changed during replay".to_string()); }
+    let mut members = Vec::new();
+    for (offset, entry) in old.iter().enumerate() {
+        let next = &new[offset];
+        if entry.kind != next.kind || next.function != before + offset
+            || original.impls[entry.owner].span != projected.impls[next.owner].span {
+            return Err("nominal derive owner identity changed during replay".to_string());
+        }
+        members.push(entry.function);
+    }
+    super::replay_members(original, projected, before, &members, source_indices, true)
+}
+
+#[derive(Clone)]
+pub(super) struct Support {
+    pub program: a::Program,
+    pub functions: Vec<usize>,
+    pub imports: BTreeSet<usize>,
+    pub expansions: Vec<usize>,
+}
+fn item_span(program: &a::Program, item: a::Item) -> Option<(a::Span, String)> {
+    match item {
+        a::Item::Function(index) => { let v = &program.functions[index]; Some((attributed_span(v.span, &v.attrs), v.module.clone())) }
+        a::Item::Struct(index) => { let v = &program.structs[index]; Some((attributed_span(v.span, &v.attrs), v.module.clone())) }
+        a::Item::Enum(index) => { let v = &program.enums[index]; Some((attributed_span(v.span, &v.attrs), v.module.clone())) }
+        a::Item::Trait(index) => { let v = &program.traits[index]; Some((v.span, v.module.clone())) }
+        a::Item::Impl(index) => { let v = &program.impls[index]; Some((v.span, v.module.clone())) }
+        a::Item::Alias(index) => { let v = &program.aliases[index]; Some((v.span, v.module.clone())) }
+        a::Item::Constant(index) => { let v = &program.constants[index]; Some((v.span, v.module.clone())) }
+        _ => None,
+    }
+}
+pub(super) fn library_item(program: &a::Program, item: a::Item) -> bool {
+    item_span(program, item).is_some_and(|(span, _)| library_scope(program, span.file))
+}
+fn map_functions(original: &a::Program, projected: &mut a::Program,
+    before: usize, source_indices: &mut Vec<usize>) -> Result<(), String> {
+    for index in before..projected.functions.len() {
+        let next = &mut projected.functions[index];
+        let mut found = None;
+        for (source, old) in original.functions.iter().enumerate() {
+            if old.name == next.name && old.module == next.module && old.span == next.span {
+                if found.is_some() || source_indices.contains(&source) {
+                    return Err("derive support has ambiguous function identity".to_string());
+                }
+                if old.attrs != next.attrs || old.const_qualified != next.const_qualified
+                    || old.body.is_some() != next.body.is_some() {
+                    return Err("derive support changed a function declaration".to_string());
+                }
+                next.public = old.public;
+                found = Some(source);
+            }
+        }
+        let Some(source) = found else { return Err("derive support function has no original identity".to_string()); };
+        source_indices.push(source);
+    }
+    Ok(())
+}
+pub(super) fn library(source: &SourceReport, original: &a::Program) -> Result<Support, String> {
+    let mut program = a::Program::default();
+    program.configuration = original.configuration;
+    program.files = original.files.clone(); program.scopes = original.scopes.clone();
+    program.loaded_modules = original.loaded_modules.clone();
+    for module in &original.modules {
+        let root = original.scopes[module.scope].crate_root;
+        if original.scopes.get(root).is_none_or(|scope| scope.path != "$std") { continue; }
+        let mut copy = module.clone(); copy.items.clear(); copy.external = false;
+        copy.generated_at = None;
+        let index = program.modules.len(); program.modules.push(copy); program.items.push(a::Item::Module(index));
+    }
+    let mut selected = original.items.clone();
+    for module in &original.modules { selected.extend_from_slice(&module.items); }
+    let mut functions = Vec::new();
+    for item in selected {
+        let Some((span, module)) = item_span(original, item) else { continue; };
+        if !library_scope(original, span.file) { continue; }
+        let before = program.functions.len();
+        let parsed = parse_extent(source, &mut program, span, &module)?;
+        if parsed.len() != 1usize { return Err("derive support did not replay one complete library declaration".to_string()); }
+        let actual = parsed[0usize];
+        match (item, actual) {
+            (a::Item::Function(_), a::Item::Function(_)) | (a::Item::Impl(_), a::Item::Impl(_)) => (),
+            (a::Item::Struct(old), a::Item::Struct(new)) => program.structs[new].public = original.structs[old].public,
+            (a::Item::Enum(old), a::Item::Enum(new)) => program.enums[new].public = original.enums[old].public,
+            (a::Item::Trait(old), a::Item::Trait(new)) => program.traits[new].public = original.traits[old].public,
+            (a::Item::Alias(old), a::Item::Alias(new)) => program.aliases[new].public = original.aliases[old].public,
+            (a::Item::Constant(old), a::Item::Constant(new)) => program.constants[new].public = original.constants[old].public,
+            _ => return Err("derive support changed a library declaration kind".to_string()),
+        }
+        map_functions(original, &mut program, before, &mut functions)?;
+        program.items.push(actual);
+    }
+    let mut imports = BTreeSet::new();
+    for (index, input) in original.uses.iter().enumerate() {
+        if library_scope(original, input.span.file) { imports.insert(index); }
+    }
+    super::replay_imports(source, original, &mut program, &imports)?;
+    let mut expansions = Vec::new();
+    for (index, origin) in original.macro_expansions.iter().enumerate() {
+        if library_scope(original, original.macro_invocations[origin.invocation].span.file) { expansions.push(index); }
+    }
+    Ok(Support { program, functions, imports, expansions })
+}

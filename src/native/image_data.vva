@@ -1,0 +1,113 @@
+//! Lay out checked image objects before the ELF writable segment.
+use super::{Assembler, Diagnostic, Layouts, Op, Program, TypeKind, ir, platform};
+
+struct Contents<'a> {
+    program: &'a Program,
+    layout: &'a Layouts,
+    bytes: Vec<u8>,
+    base: usize,
+    fixed_address: bool,
+}
+
+impl Contents<'_> {
+    fn reserve(&mut self, size: usize, alignment: usize) -> usize {
+        while (self.base + self.bytes.len()) % alignment != 0usize { self.bytes.push(0u8); }
+        let start = self.bytes.len();
+        for _ in 0usize..size.max(1usize) { self.bytes.push(0u8); }
+        start
+    }
+
+    fn write(&mut self, start: usize, value: u64, size: usize) {
+        for index in 0usize..size {
+            self.bytes[start + index] = (value >> (index * 8usize)) as u8;
+        }
+    }
+
+    fn value(&mut self, ty: usize, storage: usize, encoded: &[u8], at: &mut usize) -> bool {
+        match self.program.types[ty].kind.clone() {
+            TypeKind::Unit => { *at += 1usize; }
+            TypeKind::Struct { fields, .. } => {
+                *at += 1usize;
+                for (index, field) in fields.iter().enumerate() {
+                    let offset = self.layout.storage(ty).fields[index] as usize;
+                    if !self.value(field.ty, storage + offset, encoded, at) { return false; }
+                }
+            }
+            TypeKind::Array { inner, len } => {
+                *at += 1usize;
+                let stride = self.layout.storage(inner).bytes as usize;
+                for index in 0usize..len {
+                    if !self.value(inner, storage + index * stride, encoded, at) { return false; }
+                }
+            }
+            TypeKind::Ref { inner, .. } => {
+                if !self.fixed_address { return false; }
+                let referent = match self.program.types[inner].kind {
+                    TypeKind::Str => {
+                        let length = ir::image_word(encoded, at).unwrap() as usize;
+                        let referent = self.reserve(length, 1usize);
+                        for index in 0usize..length { self.bytes[referent + index] = encoded[*at + index]; }
+                        *at += length;
+                        self.write(storage + 8usize, length as u64, 8usize);
+                        referent
+                    }
+                    TypeKind::Slice { inner, .. } => {
+                        let length = ir::image_word(encoded, at).unwrap() as usize;
+                        let stride = self.layout.storage(inner).bytes as usize;
+                        let alignment = self.layout.storage(inner).alignment as usize;
+                        let referent = self.reserve(length * stride, alignment);
+                        for index in 0usize..length {
+                            if !self.value(inner, referent + index * stride, encoded, at) { return false; }
+                        }
+                        self.write(storage + 8usize, length as u64, 8usize);
+                        referent
+                    }
+                    _ => {
+                        let size = self.layout.storage(inner).bytes as usize;
+                        let alignment = self.layout.storage(inner).alignment as usize;
+                        let referent = self.reserve(size, alignment);
+                        if !self.value(inner, referent, encoded, at) { return false; }
+                        referent
+                    }
+                };
+                let address = platform::IMAGE_BASE + (platform::CODE_OFFSET + self.base + referent) as u64;
+                self.write(storage, address, 8usize);
+            }
+            _ => {
+                let low = ir::image_word(encoded, at).unwrap();
+                let size = self.layout.storage(ty).bytes as usize;
+                self.write(storage, low, size.min(8usize));
+                if size == 16usize {
+                    let high = ir::image_word(encoded, at).unwrap();
+                    self.write(storage + 8usize, high, 8usize);
+                }
+            }
+        }
+        true
+    }
+}
+
+pub(super) fn emit(a: &mut Assembler, program: &Program, layout: &Layouts, namespace: usize,
+    fixed_address: bool) -> Result<(), Diagnostic> {
+    let mut data = Contents { program, layout, bytes: Vec::new(), base: a.bytes.len(), fixed_address };
+    for function in &program.functions {
+        for instruction in &function.body {
+            let Op::ImageRef { dst, name, bytes } = &instruction.op else { continue; };
+            let Some(label) = a.used_image_label(namespace, name) else { continue; };
+            if a.position(label).is_some() { continue; }
+            let TypeKind::Ref { inner, .. } = program.types[function.locals[*dst].ty].kind else { unreachable!() };
+            let size = layout.storage(inner).bytes as usize;
+            let alignment = layout.storage(inner).alignment as usize;
+            let slot = data.reserve(size, alignment);
+            a.data_label(label, data.base + slot);
+            let mut at = 0usize;
+            if !data.value(inner, slot, bytes, &mut at) {
+                let site = crate::diagnostic::Span { file: instruction.file.unwrap_or(function.file),
+                    line: instruction.line, column: instruction.column, ..crate::diagnostic::Span::default() };
+                return Err(Diagnostic::new(site, "E_EMIT", "unit image references require linked read-only relocations"));
+            }
+        }
+    }
+    if !data.bytes.is_empty() { a.raw(&data.bytes); }
+    Ok(())
+}

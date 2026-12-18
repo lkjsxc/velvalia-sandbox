@@ -1,0 +1,397 @@
+//! Independent complete source-origin validation for ordinary Hash derivation.
+use super::*;
+
+fn ensure(value: bool, detail: &str) -> Result<(), String> {
+    if value { Ok(()) } else { Err(failure("Hash", detail)) }
+}
+fn context(program: &a::Program, function: usize, scope: usize, block: Option<usize>) -> Result<(), String> {
+    let a::FunctionOwner::Implementation(owner) = program.function_owner(a::FunctionId { index: function }) else {
+        return Err(failure("Hash", "generated node has no implementation owner"));
+    };
+    let target = &program.types[program.impls[owner.index].target];
+    ensure(scope == target.scope && block == target.block, "generated node lookup context differs")
+}
+fn block_context(program: &a::Program, function: usize, scope: usize, parent: Option<usize>) -> Result<(), String> {
+    let a::FunctionOwner::Implementation(owner) = program.function_owner(a::FunctionId { index: function }) else {
+        return Err(failure("Hash", "generated block has no implementation owner"));
+    };
+    let target = &program.types[program.impls[owner.index].target];
+    ensure(scope == crate::resolve::module_scope(program, target.scope) && parent == target.block,
+        "generated block lookup context differs")
+}
+fn expression<'a>(program: &'a a::Program, index: usize, span: a::Span,
+    function: usize, origins: &mut Origins) -> Result<&'a a::Expr, String> {
+    let node = program.exprs.get(index).ok_or_else(|| -> String { failure("Hash", "generated expression is absent") })?;
+    ensure(same_span(node.span, span), "generated expression has a different definition anchor")?;
+    context(program, function, node.scope, node.block)?;
+    mark(&mut origins.expressions, index, function)?;
+    Ok(&node.kind)
+}
+fn local(program: &a::Program, index: usize, name: &str, span: a::Span,
+    function: usize, origins: &mut Origins) -> Result<(), String> {
+    let a::Expr::Path(path) = expression(program, index, span, function, origins)? else {
+        return Err(failure("Hash", "generated local is not a path"));
+    };
+    ensure(path.name == name && path.declaration.is_none() && path.args.is_empty()
+        && path.bindings.is_empty() && path.qualification.is_none(), "generated local binding differs")
+}
+fn binding(program: &a::Program, index: usize, name: &str, mutable: bool, span: a::Span,
+    function: usize, origins: &mut Origins) -> Result<(), String> {
+    let node = program.patterns.get(index).ok_or_else(|| -> String { failure("Hash", "generated binding is absent") })?;
+    ensure(same_span(node.span, span), "generated binding has a different definition anchor")?;
+    ensure(matches!(&node.kind, a::Pattern::Bind { name: actual, mutable: m, by_ref, ref_mut }
+        if actual == name && *m == mutable && !*by_ref && !*ref_mut), "generated binding shape differs")?;
+    context(program, function, node.scope, node.block)?;
+    mark(&mut origins.patterns, index, function)
+}
+fn standard(program: &a::Program, resolver: &crate::resolve::Resolver<'_>, index: usize,
+    name: &str, span: a::Span, function: usize, origins: &mut Origins) -> Result<(), String> {
+    let node = program.types.get(index).ok_or_else(|| -> String { failure("Hash", "generated standard type is absent") })?;
+    let a::Type::Path(path) = &node.kind else { return Err(failure("Hash", "generated standard type is not a path")); };
+    let expected = resolver.library_type("hash", name, node.span)
+        .map_err(|_| -> String { failure("Hash", "canonical standard type does not resolve") })?;
+    ensure(same_span(node.span, span) && path.declaration.is_some() && path.declaration == expected.declaration
+        && path.name == expected.name && path.args.is_empty() && path.bindings.is_empty() && path.qualification.is_none(),
+        "generated standard type does not retain canonical identity")?;
+    context(program, function, node.scope, node.block)?;
+    mark(&mut origins.types, index, function)
+}
+fn reference(program: &a::Program, index: usize, inner: usize, mutable: bool, span: a::Span,
+    function: usize, origins: &mut Origins) -> Result<(), String> {
+    let node = program.types.get(index).ok_or_else(|| -> String { failure("Hash", "generated reference type is absent") })?;
+    ensure(same_span(node.span, span) && matches!(&node.kind,
+        a::Type::Ref { mutable: actual, lifetime, inner: target }
+        if *actual == mutable && lifetime.is_empty() && *target == inner), "generated reference type differs")?;
+    mark(&mut origins.types, index, function)
+}
+fn variant_pattern(program: &a::Program, resolver: &crate::resolve::Resolver<'_>, index: usize,
+    definition: &a::Enum, variant: &a::Variant, function: usize, origins: &mut Origins) -> Result<(), String> {
+    let node = program.patterns.get(index).ok_or_else(|| -> String { failure("Hash", "generated variant pattern is absent") })?;
+    ensure(same_span(node.span, variant.span), "generated variant has a different definition anchor")?;
+    context(program, function, node.scope, node.block)?;
+    mark(&mut origins.patterns, index, function)?;
+    let mut patterns = Vec::new();
+    let path = match (&node.kind, variant.style) {
+        (a::Pattern::Path(path), a::VariantStyle::Unit) => path,
+        (a::Pattern::Variant { path, fields }, a::VariantStyle::Tuple) => {
+            patterns.extend_from_slice(fields); path
+        }
+        (a::Pattern::Struct { path, fields, rest: false }, a::VariantStyle::Named) => {
+            ensure(fields.len() == variant.fields.len(), "generated named variant field count differs")?;
+            for (at, field) in fields.iter().enumerate() {
+                ensure(field.0 == variant.fields[at].name, "generated named variant field order differs")?;
+                patterns.push(field.1);
+            }
+            path
+        }
+        _ => return Err(failure("Hash", "generated variant pattern shape differs")),
+    };
+    let expected = a::Path { qualification: None, declaration: None,
+        name: format!("{}::{}", definition.name, variant.name), args: Vec::new(), bindings: Vec::new() };
+    let expected = resolver.value_path(node.scope, &expected, node.span)
+        .map_err(|_| -> String { failure("Hash", "defining variant does not resolve") })?;
+    ensure(path.declaration.is_some() && path.declaration == expected.declaration
+        && path.name == expected.name && path.args.is_empty() && path.bindings.is_empty()
+        && path.qualification.is_none() && patterns.len() == variant.fields.len(),
+        "generated variant path differs from its defining variant")?;
+    for (at, pattern) in patterns.iter().enumerate() {
+        binding(program, *pattern, &format!("$hash_field{at}"), false, variant.fields[at].span, function, origins)?;
+    }
+    Ok(())
+}
+
+fn qualified(program: &a::Program, expression_id: usize, receiver: usize, bound: usize,
+    name: &str, span: a::Span, function: usize, origins: &mut Origins) -> Result<(), String> {
+    let a::Expr::Path(path) = expression(program, expression_id, span, function, origins)? else {
+        return Err(failure("Hash", "generated callee is not a qualified trait member"));
+    };
+    let Some(qualification) = &path.qualification else {
+        return Err(failure("Hash", "generated callee has no explicit trait qualification"));
+    };
+    ensure(path.name == name && path.declaration.is_none() && path.args.is_empty()
+        && path.bindings.is_empty() && qualification.receiver == receiver
+        && qualification.trait_ty == Some(bound) && same_span(qualification.member_span, span),
+        "generated callee differs from its exact trait and receiver")
+}
+fn state(program: &a::Program, index: usize, span: a::Span,
+    function: usize, origins: &mut Origins) -> Result<(), String> {
+    let a::Expr::Borrow { mutable: true, value } = expression(program, index, span, function, origins)? else {
+        return Err(failure("Hash", "generated state is not an exclusive reborrow"));
+    };
+    let a::Expr::Unary { op, value } = expression(program, *value, span, function, origins)? else {
+        return Err(failure("Hash", "generated state reborrow has no dereference"));
+    };
+    ensure(op == "*", "generated state operator differs")?;
+    local(program, *value, "$hash_state", span, function, origins)
+}
+fn discriminant(program: &a::Program, index: usize, representation: &str, explicit: Option<usize>,
+    ordinal: usize, offset: usize, span: a::Span, function: usize, origins: &mut Origins) -> Result<(), String> {
+    if let Some(authored) = explicit {
+        if offset == 0usize {
+            // This is the actual authored expression, not generated source.
+            return ensure(index == authored, "generated discriminant differs from its authored expression");
+        }
+        let a::Expr::Method { receiver, name, types, args } = expression(program, index, span, function, origins)? else {
+            return Err(failure("Hash", "generated implicit discriminant is not a wrapping offset"));
+        };
+        ensure(name == "wrapping_add" && types.is_empty() && args.len() == 1usize,
+            "generated offset method differs")?;
+        let increment = args[0usize];
+        let a::Expr::Method { receiver, name, types, args } = expression(program, *receiver, span, function, origins)? else {
+            return Err(failure("Hash", "generated discriminant has no primitive anchor"));
+        };
+        ensure(name == "wrapping_add" && types.is_empty() && args == &vec![authored],
+            "generated discriminant base differs")?;
+        ensure(matches!(expression(program, *receiver, span, function, origins)?, a::Expr::Int(value)
+            if value == &format!("0{representation}")), "generated discriminant primitive anchor differs")?;
+        let width = match representation { "i8" | "u8" => 8usize, "i16" | "u16" => 16usize,
+            "i32" | "u32" => 32usize, _ => 64usize };
+        let mask = 18446744073709551615u64 >> (64usize - width);
+        let residue = (offset as u64) & mask;
+        let negative = representation.starts_with('i') && residue > mask / 2u64;
+        let magnitude = if negative { (mask - residue) + 1u64 } else { residue };
+        let literal = if negative {
+            let a::Expr::Unary { op, value } = expression(program, increment, span, function, origins)? else {
+                return Err(failure("Hash", "generated signed offset has no negation"));
+            };
+            ensure(op == "-", "generated signed offset operator differs")?;
+            *value
+        } else { increment };
+        ensure(matches!(expression(program, literal, span, function, origins)?, a::Expr::Int(value)
+            if value == &format!("{magnitude}{representation}")), "generated discriminant offset differs")
+    } else {
+        ensure(matches!(expression(program, index, span, function, origins)?, a::Expr::Int(value)
+            if value == &format!("{ordinal}{representation}")), "generated ordinal discriminant differs")
+    }
+}
+fn hash_body(program: &a::Program, body_expression: usize, fields: &[a::Field], matched: bool,
+    bound: usize, tag: bool, representation: &str, explicit: Option<usize>, ordinal: usize, offset: usize,
+    hasher_type: usize, hasher_bound: usize, span: a::Span, function: usize,
+    origins: &mut Origins) -> Result<(), String> {
+    let a::Expr::Block(block) = expression(program, body_expression, span, function, origins)? else {
+        return Err(failure("Hash", "generated hash body is not a block"));
+    };
+    let body = program.blocks.get(*block).ok_or_else(|| -> String { failure("Hash", "generated hash block is absent") })?;
+    let first = if tag { 1usize } else { 0usize };
+    ensure(same_span(body.span, span) && body.statements.len() == fields.len() + first && body.tail.is_none(),
+        "generated hash statement shape differs")?;
+    block_context(program, function, body.scope, body.parent)?;
+    mark(&mut origins.blocks, *block, function)?;
+    if tag {
+        let a::Stmt::Expr { value, semicolon: true } = body.statements[0usize] else {
+            return Err(failure("Hash", "generated discriminant is not a completed statement"));
+        };
+        let a::Expr::Call { callee, args } = expression(program, value, span, function, origins)? else {
+            return Err(failure("Hash", "generated discriminant is not a trait call"));
+        };
+        ensure(args.len() == 2usize, "generated discriminant arguments differ")?;
+        qualified(program, *callee, hasher_type, hasher_bound, &format!("write_{representation}"), span, function, origins)?;
+        state(program, args[0usize], span, function, origins)?;
+        discriminant(program, args[1usize], representation, explicit, ordinal, offset, span, function, origins)?;
+    }
+    for (index, field) in fields.iter().enumerate() {
+        let a::Stmt::Expr { value, semicolon: true } = body.statements[index + first] else {
+            return Err(failure("Hash", "generated field is not a completed statement"));
+        };
+        let a::Expr::Call { callee, args } = expression(program, value, field.span, function, origins)? else {
+            return Err(failure("Hash", "generated field is not a qualified trait call"));
+        };
+        ensure(args.len() == 2usize, "generated field arguments differ")?;
+        // The receiver type remains the exact authored field type. It is not
+        // marked generated and cannot be replaced by a lookalike type node.
+        qualified(program, *callee, field.ty, bound, "hash", field.span, function, origins)?;
+        state(program, args[1usize], field.span, function, origins)?;
+        if matched {
+            local(program, args[0usize], &format!("$hash_field{index}"), field.span, function, origins)?;
+        } else {
+            let a::Expr::Borrow { mutable: false, value } = expression(program, args[0usize], field.span, function, origins)? else {
+                return Err(failure("Hash", "generated field is not an immutable borrow"));
+            };
+            let a::Expr::Field { value, name } = expression(program, *value, field.span, function, origins)? else {
+                return Err(failure("Hash", "generated field is not the defining projection"));
+            };
+            ensure(name == &field.name, "generated field order or projection differs")?;
+            local(program, *value, "self", field.span, function, origins)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate(program: &a::Program, resolver: &crate::resolve::Resolver<'_>, written: &Written,
+    implementation: usize, origins: &mut Origins) -> Result<Origin, String> {
+    let value = &program.impls[implementation];
+    let target = program.types.get(value.target).ok_or_else(|| -> String { failure("Hash", "generated target is absent") })?;
+    let a::Type::Path(path) = &target.kind else { return Err(failure("Hash", "generated target is not nominal")); };
+    let declaration = path.declaration.ok_or_else(|| -> String { failure("Hash", "generated target is unresolved") })?;
+    let declaration_value = &program.declarations[declaration];
+    let (name, module, generics, predicates, attrs, span) = match declaration_value.item {
+        a::Item::Struct(index) if written.structures.contains(&index) => {
+            let definition = &program.structs[index];
+            (&definition.name, &definition.module, &definition.generics, &definition.predicates, &definition.attrs, definition.span)
+        }
+        a::Item::Enum(index) if written.enumerations.contains(&index) => {
+            let definition = &program.enums[index];
+            (&definition.name, &definition.module, &definition.generics, &definition.predicates, &definition.attrs, definition.span)
+        }
+        _ => return Err(failure("Hash", "generated target has no parsed nominal definition")),
+    };
+    // The parsed item container anchors every generated context. Comparing
+    // generated nodes only with each other would allow coherent relocation.
+    let owner_block = match declaration_value.item {
+        a::Item::Struct(index) => written.structure_blocks.get(&index).copied(),
+        a::Item::Enum(index) => written.enumeration_blocks.get(&index).copied(),
+        _ => None,
+    };
+    let expected_scope = if let Some(block) = owner_block {
+        ensure(resolver.block_path(block) == Some(module),
+            "defining declaration block context differs")?;
+        program.scopes.len() + block
+    } else {
+        ensure(program.scopes.get(declaration_value.scope).is_some_and(|scope| scope.path == *module),
+            "defining declaration module context differs")?;
+        declaration_value.scope
+    };
+    ensure(declaration_value.scope == expected_scope, "defining declaration scope differs")?;
+    ensure(target.scope == expected_scope && target.block == owner_block,
+        "generated target differs from its parsed item container")?;
+    let expected_target = crate::resolve::semantic_type_path(resolver, target.scope, name, span)
+        .map_err(|_| -> String { failure("Hash", "defining nominal type does not resolve") })?;
+    ensure(path.name == expected_target.name && path.declaration == expected_target.declaration
+        && path.bindings.is_empty() && path.qualification.is_none() && value.authored.is_none(),
+        "generated target is not the exact unwritten nominal implementation")?;
+    let mut requests = 0usize;
+    let mut request_span = span;
+    for attr in attrs {
+        if attr.name == "derive" {
+            for name in &attr.args { if name == "Hash" { requests += 1usize; request_span = attr.span; } }
+        }
+    }
+    let method_span = request_span;
+    ensure(requests == 1usize && same_span(value.span, span) && same_span(target.span, span)
+        && value.module == *module && value.methods.len() == 1usize && value.associated.is_empty() && value.constants.is_empty()
+        && value.generics.len() == generics.len() && path.args.len() == generics.len()
+        && value.predicates.len() == predicates.len(), "unwritten implementation differs from its defining Hash request")?;
+    for (at, predicate) in predicates.iter().enumerate() {
+        let copied = &value.predicates[at];
+        ensure(copied.target == predicate.target && copied.bounds == predicate.bounds
+            && same_span(copied.span, predicate.span), "generated where predicate differs")?;
+    }
+    let function = value.methods[0usize];
+    let method = program.functions.get(function).ok_or_else(|| -> String { failure("Hash", "generated method is absent") })?;
+    ensure(program.function_owner(a::FunctionId { index: function }) == a::FunctionOwner::Implementation(a::ImplId { index: implementation })
+        && method.name == "hash" && method.module == *module && !method.const_qualified
+        && method.generics.len() == 1usize && method.predicates.is_empty() && method.outlives.is_empty()
+        && method.params.len() == 2usize && method.attrs.is_empty() && method.public == a::Visibility::Public
+        && same_span(method.span, method_span), "generated Hash method signature differs")?;
+    let bound = value.trait_ty.ok_or_else(|| -> String { failure("Hash", "generated Hash trait is absent") })?;
+    standard(program, resolver, bound, "Hash", span, function, origins)?;
+    ensure(value.target == bound + generics.len() + 1usize, "generated target does not follow fresh argument types")?;
+    for (index, parameter) in generics.iter().enumerate() {
+        let argument = path.args[index];
+        let node = program.types.get(argument).ok_or_else(|| -> String { failure("Hash", "generated parameter argument is absent") })?;
+        let a::Type::Path(argument_path) = &node.kind else { return Err(failure("Hash", "generated parameter argument is not a path")); };
+        let copied = &value.generics[index];
+        let extra = if parameter.lifetime || parameter.constant { 0usize } else { 1usize };
+        ensure(argument == bound + index + 1usize && same_span(node.span, parameter.span)
+            && argument_path.name == parameter.name && argument_path.declaration.is_none()
+            && argument_path.args.is_empty() && argument_path.bindings.is_empty() && argument_path.qualification.is_none()
+            && copied.name == parameter.name && copied.lifetime == parameter.lifetime && copied.constant == parameter.constant
+            && copied.implicit == parameter.implicit && copied.default.is_none()
+            && same_span(copied.span, parameter.span)
+            && copied.bounds.len() == parameter.bounds.len() + extra, "generated generic argument or contract differs")?;
+        for (at, original) in parameter.bounds.iter().enumerate() {
+            ensure(*original < bound && copied.bounds[at] == *original, "generated bound aliases or changes an authored bound")?;
+        }
+        if extra != 0usize { ensure(copied.bounds[parameter.bounds.len()] == bound, "generated generic is missing its Hash bound")?; }
+        mark(&mut origins.types, argument, function)?;
+    }
+    mark(&mut origins.types, value.target, function)?;
+    let self_type = value.target + 1usize;
+    let hasher_bound = value.target + 2usize;
+    let hasher_type = value.target + 3usize;
+    let state_type = value.target + 4usize;
+    let result = value.target + 5usize;
+    reference(program, self_type, value.target, false, span, function, origins)?;
+    standard(program, resolver, hasher_bound, "Hasher", span, function, origins)?;
+    let parameter = &method.generics[0usize];
+    ensure(parameter.name == "$hash_hasher" && parameter.bounds == vec![hasher_bound]
+        && parameter.default.is_none() && !parameter.lifetime && !parameter.constant && !parameter.implicit
+        && same_span(parameter.span, request_span), "generated hasher parameter contract differs")?;
+    let node = program.types.get(hasher_type).ok_or_else(|| -> String { failure("Hash", "generated hasher type is absent") })?;
+    ensure(same_span(node.span, request_span) && matches!(&node.kind, a::Type::Path(path)
+        if path.name == "$hash_hasher" && path.declaration.is_none() && path.args.is_empty()
+            && path.bindings.is_empty() && path.qualification.is_none()), "generated hasher type differs")?;
+    mark(&mut origins.types, hasher_type, function)?;
+    reference(program, state_type, hasher_type, true, span, function, origins)?;
+    let node = program.types.get(result).ok_or_else(|| -> String { failure("Hash", "generated result type is absent") })?;
+    ensure(same_span(node.span, span) && matches!(&node.kind, a::Type::Tuple(fields) if fields.is_empty()),
+        "generated hash result is not unit")?;
+    mark(&mut origins.types, result, function)?;
+    ensure(method.result == result && method.params[0usize].name == "self" && method.params[0usize].ty == self_type
+        && method.params[1usize].name == "$hash_state" && method.params[1usize].ty == state_type,
+        "generated Hash parameter identities differ")?;
+    for parameter in &method.params {
+        ensure(!parameter.mutable && same_span(parameter.span, span), "generated Hash parameter differs")?;
+    }
+    let block = method.body.ok_or_else(|| -> String { failure("Hash", "generated Hash body is absent") })?;
+    let body = program.blocks.get(block).ok_or_else(|| -> String { failure("Hash", "generated Hash block is absent") })?;
+    ensure(body.statements.is_empty() && same_span(body.span, span), "generated outer Hash body differs")?;
+    block_context(program, function, body.scope, body.parent)?;
+    mark(&mut origins.blocks, block, function)?;
+    let tail = body.tail.ok_or_else(|| -> String { failure("Hash", "generated Hash body has no result") })?;
+    match declaration_value.item {
+        a::Item::Struct(index) => {
+            let definition = &program.structs[index];
+            hash_body(program, tail, &definition.fields, false, bound, false, "", None, 0usize, 0usize,
+                hasher_type, hasher_bound, span, function, origins)?;
+        }
+        a::Item::Enum(index) => {
+            let definition = &program.enums[index];
+            let mut representation = "isize".to_string();
+            for attr in attrs {
+                if attr.name == "repr" {
+                    for argument in &attr.args {
+                        if matches!(argument.as_str(), "u8" | "u16" | "u32" | "u64" | "usize"
+                            | "i8" | "i16" | "i32" | "i64" | "isize") {
+                            representation = argument.clone();
+                        }
+                        ensure(!matches!(argument.as_str(), "u128" | "i128"),
+                            "generated enum has an unsupported discriminant representation")?;
+                    }
+                }
+            }
+            if definition.variants.is_empty() {
+                let fields: Vec<a::Field> = Vec::new();
+                hash_body(program, tail, &fields, true, bound, false, "", None, 0usize, 0usize,
+                    hasher_type, hasher_bound, span, function, origins)?;
+            } else {
+                let a::Expr::Match { value, arms } = expression(program, tail, span, function, origins)? else {
+                    return Err(failure("Hash", "generated enum body is not a match"));
+                };
+                ensure(arms.len() == definition.variants.len(), "generated enum does not cover exactly its variants")?;
+                local(program, *value, "self", span, function, origins)?;
+                let mut explicit: Option<usize> = None;
+                let mut offset = 0usize;
+                for (index, variant) in definition.variants.iter().enumerate() {
+                    if let Some(value) = variant.discriminant { explicit = Some(value); offset = 0usize; }
+                    let arm = &arms[index];
+                    ensure(arm.guard.is_none() && same_span(arm.span, variant.span), "generated enum arm differs")?;
+                    variant_pattern(program, resolver, arm.pattern, definition, variant, function, origins)?;
+                    hash_body(program, arm.value, &variant.fields, true, bound, definition.variants.len() > 1usize,
+                        &representation, explicit, index, offset, hasher_type, hasher_bound, variant.span, function, origins)?;
+                    offset += 1usize;
+                }
+            }
+        }
+        _ => return Err(failure("Hash", "generated Hash target changed kind")),
+    }
+    // Type nodes are the producer's contiguous fresh span; field and where
+    // types remain authored. Visit this implementation's nodes only.
+    for index in bound..=result {
+        let node = &program.types[index];
+        context(program, function, node.scope, node.block)?;
+    }
+    let origin = Origin { declaration: Some(declaration), expansion: Expansion::Hash };
+    origins.functions[function] = Some(origin);
+    Ok(origin)
+}

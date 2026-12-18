@@ -1,0 +1,594 @@
+//! Diagnostic-only construction footprints from ordinary checked lowering.
+//! These facts never authorize execution or certify an omitted provider.
+use super::{a, ir, semantic, Compiler, Instance, TypeKey, definition_types};
+use crate::check as ir_check;
+use std::collections::{BTreeMap, BTreeSet};
+
+struct FunctionEvidence {
+    source: usize,
+    substitutions: BTreeMap<String, usize>,
+    expressions: BTreeMap<a::ExprId, usize>,
+}
+
+#[derive(Default)]
+pub(crate) struct Evidence {
+    functions: BTreeMap<usize, FunctionEvidence>,
+    calls: BTreeMap<(usize, a::ExprId), Option<usize>>,
+    paths: BTreeMap<(usize, a::ExprId), Option<a::Path>>,
+    nominals: BTreeMap<usize, (a::DeclarationId, Vec<usize>)>,
+    tuples: BTreeSet<usize>,
+}
+
+pub(super) fn record(
+    evidence: &mut Option<Evidence>, function: usize, instance: &Instance,
+    inferred: &definition_types::Types,
+) {
+    if let Some(evidence) = evidence.as_mut() {
+        evidence.functions.insert(function, FunctionEvidence {
+            source: instance.source,
+            substitutions: instance.substitutions.clone(),
+            expressions: inferred.expressions.clone(),
+        });
+    }
+}
+
+/// Value paths are resolved lazily after local/import precedence. Keep that
+/// exact ordinary path instead of inferring bindings from the stored AST.
+pub(super) fn path(
+    evidence: &mut Option<Evidence>, owner: Option<usize>, expression: a::ExprId, path: &a::Path,
+) {
+    let Some(owner) = owner else { return; };
+    if let Some(evidence) = evidence.as_mut() {
+        let key = (owner, expression);
+        let selected = match evidence.paths.get(&key) {
+            Some(Some(previous)) if previous == path => Some(path.clone()),
+            Some(_) => None,
+            None => Some(path.clone()),
+        };
+        evidence.paths.insert(key, selected);
+    }
+}
+
+/// Preserve the final ordinary source selection before its IR Call is emitted.
+/// An expression selecting different sources across instances is unavailable.
+pub(super) fn call(
+    evidence: &mut Option<Evidence>, owner: Option<usize>, expression: a::ExprId, target: usize,
+) {
+    let Some(owner) = owner else { return; };
+    if let Some(evidence) = evidence.as_mut() {
+        let key = (owner, expression);
+        let selected = match evidence.calls.get(&key) {
+            Some(Some(previous)) if *previous == target => Some(target),
+            Some(_) => None,
+            None => Some(target),
+        };
+        evidence.calls.insert(key, selected);
+    }
+}
+
+pub(super) fn finish(compiler: &mut Compiler<'_>) -> Option<Evidence> {
+    let mut evidence = compiler.container_evidence.take()?;
+    for (key, ty) in &compiler.type_keys {
+        match key {
+            TypeKey::Nominal(declaration, arguments) => {
+                evidence.nominals.insert(*ty, (*declaration, arguments.clone()));
+            }
+            TypeKey::Tuple(_) => { evidence.tuples.insert(*ty); }
+            _ => {}
+        }
+    }
+    Some(evidence)
+}
+
+fn refusal(span: a::Span, message: &str) -> a::Diagnostic {
+    a::Diagnostic::new(span, "E_CONTAINER_CLOSURE", message)
+}
+
+/// Shared with source selection: the open-provider footprint cannot reach a
+/// generic or predicate-bearing nominal, even through a loaded library helper.
+pub(crate) fn plain_nominal_item(source: &a::Program, item: a::Item) -> bool {
+    match item {
+        a::Item::Struct(index) => source.structs[index].generics.is_empty()
+            && source.structs[index].predicates.is_empty(),
+        a::Item::Enum(index) => source.enums[index].generics.is_empty()
+            && source.enums[index].predicates.is_empty(),
+        _ => false,
+    }
+}
+
+fn plain_nominal(source: &a::Program, declaration: a::DeclarationId) -> bool {
+    plain_nominal_item(source, source.declarations[declaration].item)
+}
+
+/// Ordinary type materialization erases alias/projection dependencies. Retain
+/// only written concrete type forms; this neither resolves nor infers a type.
+fn source_type(
+    source: &a::Program, first: usize, nominal_self: Option<usize>,
+) -> Result<(), a::Diagnostic> {
+    let mut pending = vec![first];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        let node = &source.types[ty];
+        match &node.kind {
+            a::Type::Ref { inner, .. } | a::Type::Slice(inner) => pending.push(*inner),
+            a::Type::Tuple(fields) => pending.extend_from_slice(fields),
+            a::Type::Path(path) => {
+                if path.qualification.is_some() || !path.bindings.is_empty() {
+                    return Err(refusal(node.span, "container type has an associated projection requirement"));
+                }
+                if let Some(declaration) = path.declaration {
+                    if !path.args.is_empty() || !plain_nominal(source, declaration)
+                        || path.name != source.declarations[declaration].name {
+                        return Err(refusal(node.span, "container type requires an alias, generic or trait declaration"));
+                    }
+                } else if path.name == "Vec" && path.args.len() == 1usize {
+                    pending.push(path.args[0usize]);
+                } else if !path.args.is_empty() || !(matches!(path.name.as_str(),
+                    "bool" | "char" | "str" | "i8" | "i16" | "i32" | "i64"
+                    | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "f32" | "f64")
+                    || (path.name == "Self" && nominal_self.is_some())) {
+                    return Err(refusal(node.span, "container type has an unproved symbolic requirement"));
+                }
+            }
+            _ => return Err(refusal(node.span, "container type has a callable, inferred or constant-dependent form")),
+        }
+    }
+    Ok(())
+}
+
+/// This inspects declaration requirements, not body typing or method lookup.
+fn source_owner(source: &a::Program, index: usize) -> Result<Option<usize>, a::Diagnostic> {
+    let function = &source.functions[index];
+    let span = function.span;
+    if !function.generics.is_empty() || !function.predicates.is_empty()
+        || !function.outlives.is_empty() || function.const_qualified
+        || source.impl_traits.contains_key(&function.result)
+        || source.function_patterns.get(&index).is_some_and(|patterns| !patterns.is_empty()) {
+        return Err(refusal(span, "container dependency has generic, opaque, constant or patterned requirements"));
+    }
+    for parameter in &function.params {
+        if source.impl_traits.contains_key(&parameter.ty) {
+            return Err(refusal(span, "container dependency has an opaque parameter requirement"));
+        }
+    }
+    match source.function_owner(a::FunctionId { index }) {
+        a::FunctionOwner::Free => Ok(None),
+        a::FunctionOwner::Implementation(owner) => {
+            let implementation = &source.impls[owner.index];
+            if implementation.trait_ty.is_some() || !implementation.generics.is_empty()
+                || !implementation.predicates.is_empty() || !implementation.associated.is_empty() {
+                return Err(refusal(span, "container dependency selects a trait or generic implementation"));
+            }
+            let a::Type::Path(path) = &source.types[implementation.target].kind else {
+                return Err(refusal(span, "container method target is not a direct nominal declaration"));
+            };
+            if path.qualification.is_some() || !path.args.is_empty() || !path.bindings.is_empty() {
+                return Err(refusal(span, "container method target has dependent type arguments"));
+            }
+            let declaration = path.declaration
+                .filter(|declaration| plain_nominal(source, *declaration)
+                    && path.name == source.declarations[*declaration].name)
+                .ok_or_else(|| refusal(span, "container method target is not a complete nongeneric nominal"))?;
+            Ok(Some(declaration))
+        }
+        a::FunctionOwner::Trait(_) =>
+            Err(refusal(span, "container dependency selects a trait declaration")),
+    }
+}
+
+fn byte_type(program: &ir::Program, ty: usize) -> bool {
+    matches!(program.types[ty].kind, ir::TypeKind::Int { bits: 8, signed: false })
+}
+
+/// Types are the ordinary concrete IR types. References are traversed here to
+/// exclude hidden callable/capability/generic signatures, not to model cleanup.
+fn concrete_types(
+    source: &a::Program, program: &ir::Program, evidence: &Evidence,
+    first: usize, span: a::Span,
+) -> Result<(), a::Diagnostic> {
+    let mut pending = vec![first];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        if let Some((declaration, arguments)) = evidence.nominals.get(&ty) {
+            if !arguments.is_empty() || !plain_nominal(source, *declaration) {
+                return Err(refusal(span, "container dependency has a generic nominal requirement"));
+            }
+            match source.declarations[*declaration].item {
+                a::Item::Struct(index) => {
+                    for field in &source.structs[index].fields {
+                        source_type(source, field.ty, Some(*declaration))?;
+                    }
+                }
+                a::Item::Enum(index) => {
+                    for variant in &source.enums[index].variants {
+                        for field in &variant.fields { source_type(source, field.ty, Some(*declaration))?; }
+                    }
+                }
+                _ => return Err(refusal(span, "container nominal type lost its source declaration")),
+            }
+        }
+        match &program.types[ty].kind {
+            ir::TypeKind::Unit | ir::TypeKind::Bool | ir::TypeKind::Char
+            | ir::TypeKind::Int { .. } | ir::TypeKind::F32 | ir::TypeKind::F64 | ir::TypeKind::Str => {}
+            ir::TypeKind::Ref { inner, .. } => pending.push(*inner),
+            ir::TypeKind::Vec { inner } | ir::TypeKind::Slice { inner, .. } => {
+                if !byte_type(program, *inner) {
+                    return Err(refusal(span, "container dependency requires a non-byte collection"));
+                }
+            }
+            ir::TypeKind::Struct { fields, .. } => {
+                if !evidence.nominals.contains_key(&ty) && !evidence.tuples.contains(&ty) {
+                    return Err(refusal(span, "container dependency has an unauthenticated aggregate type"));
+                }
+                for field in fields { pending.push(field.ty); }
+            }
+            ir::TypeKind::Enum { variants, .. } => {
+                if !evidence.nominals.contains_key(&ty) {
+                    return Err(refusal(span, "container dependency has an unauthenticated enum type"));
+                }
+                for variant in variants {
+                    for field in &variant.fields { pending.push(field.ty); }
+                }
+            }
+            _ => return Err(refusal(span, "container dependency has a callable, capability or unsupported owned type")),
+        }
+    }
+    Ok(())
+}
+
+/// Ordinary ownership has already made every destruction explicit. A reference
+/// is a descriptor boundary; its referent is never part of this owned tree.
+fn cleanup(
+    program: &ir::Program, evidence: &Evidence, first: usize, span: a::Span,
+) -> Result<(), a::Diagnostic> {
+    let mut pending = vec![first];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        if evidence.nominals.contains_key(&ty) {
+            return Err(refusal(span, "container dependency destroys an owned nominal value"));
+        }
+        match &program.types[ty].kind {
+            ir::TypeKind::Unit | ir::TypeKind::Bool | ir::TypeKind::Char
+            | ir::TypeKind::Int { .. } | ir::TypeKind::F32 | ir::TypeKind::F64 | ir::TypeKind::Ref { .. } => {}
+            ir::TypeKind::Vec { inner } if byte_type(program, *inner) => {}
+            ir::TypeKind::Struct { fields, .. } if evidence.tuples.contains(&ty) => {
+                for field in fields { pending.push(field.ty); }
+            }
+            _ => return Err(refusal(span, "container dependency has unproved owned cleanup")),
+        }
+    }
+    Ok(())
+}
+
+fn expression_type(
+    facts: &FunctionEvidence, expression: usize, span: a::Span,
+) -> Result<usize, a::Diagnostic> {
+    facts.expressions.get(&expression).copied()
+        .ok_or_else(|| refusal(span, "container operation has no complete ordinary type evidence"))
+}
+
+fn literal_text_path(source: &a::Program, evidence: &Evidence, owner: usize, expression: usize) -> bool {
+    let Some(Some(path)) = evidence.paths.get(&(owner, expression)) else { return false; };
+    if path.qualification.is_some() || !path.args.is_empty() || !path.bindings.is_empty() { return false; }
+    let Some(declaration) = path.declaration else { return false; };
+    let declaration = &source.declarations[declaration];
+    let a::Item::Constant(index) = declaration.item else { return false; };
+    let constant = &source.constants[index];
+    path.name == declaration.name && constant.owner.is_none()
+        && matches!(source.exprs[constant.value].kind, a::Expr::String(_))
+        && matches!(source.types[constant.ty].kind, a::Type::Ref { inner, mutable: false, .. }
+            if matches!(&source.types[inner].kind, a::Type::Path(path)
+                if path.name == "str" && path.declaration.is_none() && path.args.is_empty()
+                    && path.qualification.is_none() && path.bindings.is_empty()))
+}
+
+fn primitive_type(program: &ir::Program, evidence: &Evidence, ty: usize) -> bool {
+    !evidence.nominals.contains_key(&ty) && matches!(program.types[ty].kind,
+        ir::TypeKind::Bool | ir::TypeKind::Char | ir::TypeKind::Int { .. } | ir::TypeKind::F32 | ir::TypeKind::F64)
+}
+
+fn base_type(program: &ir::Program, mut ty: usize) -> usize {
+    while let ir::TypeKind::Ref { inner, .. } = program.types[ty].kind { ty = inner; }
+    ty
+}
+
+fn block_roots(
+    source: &a::Program, block: usize, roots: &mut Vec<usize>, nominal_self: Option<usize>,
+) -> Result<(), a::Diagnostic> {
+    for statement in &source.blocks[block].statements {
+        match statement {
+            a::Stmt::Let { pattern, value, span, ty } => {
+                if let Some(ty) = ty { source_type(source, *ty, nominal_self)?; }
+                if !matches!(source.patterns[*pattern].kind, a::Pattern::Bind { .. } | a::Pattern::Wild) {
+                    return Err(refusal(*span, "container dependency has a nontrivial binding pattern"));
+                }
+                if let Some(value) = value { roots.push(*value); }
+            }
+            a::Stmt::Expr { value, .. } => roots.push(*value),
+            _ => return Err(refusal(source.blocks[block].span, "container dependency contains a nested declaration producer")),
+        }
+    }
+    if let Some(tail) = source.blocks[block].tail { roots.push(tail); }
+    Ok(())
+}
+
+/// Only identifies operation origins using recorded ordinary choices/types.
+/// It does not infer expression types, borrow lifetimes, moves, or overloads.
+fn source_calls(
+    source: &a::Program, program: &ir::Program, evidence: &Evidence,
+    semantic: &semantic::Evidence, facts: &FunctionEvidence,
+) -> Result<(BTreeSet<usize>, BTreeSet<String>), a::Diagnostic> {
+    let function = &source.functions[facts.source];
+    let body = function.body
+        .ok_or_else(|| refusal(function.span, "container dependency has no source body"))?;
+    let nominal_self = source_owner(source, facts.source)?;
+    let mut roots = Vec::new();
+    block_roots(source, body, &mut roots, nominal_self)?;
+    let mut expressions = BTreeSet::new();
+    for root in roots {
+        for expression in a::walk::expressions(source, root) { expressions.insert(expression); }
+    }
+    let mut callees = BTreeSet::new();
+    for expression in &expressions {
+        if let a::Expr::Call { callee, .. } = source.exprs[*expression].kind {
+            callees.insert(callee);
+        }
+    }
+    let mut calls = BTreeSet::new();
+    let mut intrinsics = BTreeSet::new();
+    for expression in expressions {
+        let node = &source.exprs[expression];
+        let span = node.span;
+        match &node.kind {
+            a::Expr::Call { callee, .. } => {
+                if !matches!(source.exprs[*callee].kind, a::Expr::Path(_)) {
+                    return Err(refusal(span, "container dependency has an indirect call"));
+                }
+                let Some(Some(path)) = evidence.paths.get(&(facts.source, *callee)) else {
+                    return Err(refusal(span, &format!(
+                        "container call lacks ordinary lexical path evidence in {} at {}:{}",
+                        function.name, span.line, span.column)));
+                };
+                if path.qualification.is_some() || !path.args.is_empty() || !path.bindings.is_empty() {
+                    return Err(refusal(span, "container call has explicit generic or qualified requirements"));
+                }
+                if path.declaration.is_none() && path.name == "Vec::new" {
+                    let result = expression_type(facts, expression, span)?;
+                    if evidence.nominals.contains_key(&result)
+                        || !matches!(program.types[result].kind, ir::TypeKind::Vec { inner } if byte_type(program, inner)) {
+                        return Err(refusal(span, "container constructor is not the canonical byte vector"));
+                    }
+                    intrinsics.insert("vec_new".to_string());
+                } else if let Some(Some(target)) = evidence.calls.get(&(facts.source, *callee)) {
+                    if let Some(owner) = source_owner(source, *target)? {
+                        let expected = format!("{}::{}", source.declarations[owner].name, source.functions[*target].name);
+                        if path.declaration != Some(owner) || path.name != expected {
+                            return Err(refusal(span, "container associated receiver is not its exact direct nominal owner"));
+                        }
+                    } else {
+                        let exact = path.declaration.is_some_and(|declaration|
+                            path.name == source.declarations[declaration].name
+                                && source.declarations[declaration].item == a::Item::Function(*target));
+                        if !exact {
+                            return Err(refusal(span, "container free call differs from its exact ordinary declaration"));
+                        }
+                    }
+                    calls.insert(*target);
+                } else {
+                    return Err(refusal(span, &format!(
+                        "container call lacks a fixed ordinary source selection: {} in {} at {}:{}",
+                        path.name, function.name, span.line, span.column)));
+                }
+            }
+            a::Expr::Method { receiver, name, types, .. } => {
+                if !types.is_empty() {
+                    return Err(refusal(span, "container method has generic arguments"));
+                }
+                if name == "to_string" {
+                    // Only ordinary direct str lowering records a call under
+                    // the method expression itself. It checks the concrete
+                    // receiver and result against this constructor contract.
+                    if let Some(Some(target)) = evidence.calls.get(&(facts.source, expression)) {
+                        let owner = source_owner(source, *target)?
+                            .ok_or_else(|| refusal(span, "text conversion lacks a direct nominal constructor"))?;
+                        if source.declarations[owner].name != "$std::string::String"
+                            || source.functions[*target].module != "$std::string"
+                            || source.functions[*target].name != "from_str" {
+                            return Err(refusal(span, "text conversion does not select the canonical String constructor"));
+                        }
+                        calls.insert(*target);
+                        continue;
+                    }
+                }
+                let base = base_type(program, expression_type(facts, *receiver, span)?);
+                match semantic.methods.get(&expression) {
+                    Some(semantic::MethodTarget::Source(target)) => {
+                        let owner = source_owner(source, *target)?
+                            .ok_or_else(|| refusal(span, "container method lacks an inherent source owner"))?;
+                        if !evidence.nominals.get(&base).is_some_and(|entry| entry.0 == owner && entry.1.is_empty()) {
+                            return Err(refusal(span, "container method receiver differs from its direct nominal owner"));
+                        }
+                        calls.insert(*target);
+                    }
+                    None | Some(semantic::MethodTarget::Builtin) => {
+                        // Scalar method ranking can be changed by added autoref
+                        // providers. Only these non-scalar direct sites are fixed.
+                        if evidence.nominals.contains_key(&base) {
+                            return Err(refusal(span, "container builtin receiver is a source nominal application"));
+                        }
+                        let intrinsic = match (&program.types[base].kind, name.as_str()) {
+                            (ir::TypeKind::Str, "as_bytes") => "str_as_bytes",
+                            (ir::TypeKind::Vec { inner }, "push") if byte_type(program, *inner) => "vec_push",
+                            (ir::TypeKind::Vec { inner } | ir::TypeKind::Slice { inner, .. }, "len")
+                                if byte_type(program, *inner) => "vec_len",
+                            _ => return Err(refusal(span, "container method has an unproved builtin dispatch footprint")),
+                        };
+                        intrinsics.insert(intrinsic.to_string());
+                    }
+                    _ => return Err(refusal(span, "container method depends on a trait or instance-dependent selection")),
+                }
+            }
+            a::Expr::Path(_) if callees.contains(&expression) => {}
+            a::Expr::Path(_) => {
+                if !matches!(semantic.locals.get(&expression),
+                    Some(semantic::LocalTarget::Parameter(_)) | Some(semantic::LocalTarget::Pattern(_)))
+                    && !literal_text_path(source, evidence, facts.source, expression) {
+                    return Err(refusal(span, "container dependency has a nonlocal value or constant lookup"));
+                }
+            }
+            a::Expr::Struct { path, base, .. } => {
+                if base.is_some() || path.qualification.is_some() || !path.args.is_empty() || !path.bindings.is_empty()
+                    || !path.declaration.is_some_and(|declaration| plain_nominal(source, declaration)
+                        && path.name == source.declarations[declaration].name) {
+                    return Err(refusal(span, "container construction has dependent nominal requirements"));
+                }
+            }
+            a::Expr::Binary { left, right, .. } => {
+                let left = expression_type(facts, *left, span)?;
+                let right = expression_type(facts, *right, span)?;
+                if !primitive_type(program, evidence, left) || !primitive_type(program, evidence, right) {
+                    return Err(refusal(span, "container binary operation has a nonprimitive provider footprint"));
+                }
+            }
+            a::Expr::Unary { op, value } => {
+                let ty = expression_type(facts, *value, span)?;
+                if (op != "-" && op != "!") || !primitive_type(program, evidence, ty) {
+                    return Err(refusal(span, "container unary operation has an unproved provider footprint"));
+                }
+            }
+            a::Expr::Assign { op, .. } => {
+                if op != "=" {
+                    return Err(refusal(span, "container dependency has a compound assignment provider"));
+                }
+            }
+            a::Expr::Index { value, index } => {
+                let base = base_type(program, expression_type(facts, *value, span)?);
+                let offset = expression_type(facts, *index, span)?;
+                if evidence.nominals.contains_key(&offset)
+                    || !matches!(program.types[offset].kind, ir::TypeKind::Int { bits: 64, signed: false }) {
+                    return Err(refusal(span, "container index lacks ordinary usize evidence"));
+                }
+                if evidence.nominals.contains_key(&base)
+                    || !matches!(program.types[base].kind,
+                        ir::TypeKind::Vec { inner } | ir::TypeKind::Slice { inner, .. } if byte_type(program, inner)) {
+                    return Err(refusal(span, "container index operation is not a canonical byte collection"));
+                }
+            }
+            a::Expr::Cast { value, ty } => {
+                source_type(source, *ty, nominal_self)?;
+                let input = expression_type(facts, *value, span)?;
+                let output = expression_type(facts, expression, span)?;
+                if !primitive_type(program, evidence, input) || !primitive_type(program, evidence, output) {
+                    return Err(refusal(span, "container cast lacks primitive ordinary type evidence"));
+                }
+            }
+            a::Expr::Block(block) | a::Expr::Loop { body: block }
+            | a::Expr::While { body: block, .. } | a::Expr::If { then_block: block, .. } => {
+                block_roots(source, *block, &mut Vec::new(), nominal_self)?;
+            }
+            a::Expr::Int(_) | a::Expr::Float(_) | a::Expr::Bool(_) | a::Expr::String(_)
+            | a::Expr::Char(_) | a::Expr::Bytes(_) | a::Expr::Tuple(_)
+            | a::Expr::Borrow { .. } | a::Expr::Field { .. }
+            | a::Expr::Return(_) | a::Expr::Break(_) | a::Expr::Continue => {}
+            _ => return Err(refusal(span, "container dependency contains an operation outside the fixed construction footprint")),
+        }
+    }
+    Ok((calls, intrinsics))
+}
+
+pub(crate) fn check(
+    source: &a::Program, checked: &crate::check::CheckedProgram, evidence: &Evidence,
+    semantic: &semantic::Evidence, roots: &[usize],
+) -> Result<(), a::Diagnostic> {
+    let fallback = source.functions.first().map(|function| function.span).unwrap_or(a::Span::default());
+    if roots.len() != 1usize || roots[0usize] >= source.functions.len() {
+        return Err(refusal(fallback, "container replay requires one exact source root"));
+    }
+    let root = roots[0usize];
+    let span = source.functions[root].span;
+    let mut root_instances = Vec::new();
+    for (function, facts) in &evidence.functions {
+        if facts.source == root { root_instances.push(*function); }
+    }
+    if root_instances.len() != 1usize {
+        return Err(refusal(span, "container source root has no unique concrete lowering origin"));
+    }
+    let program = checked.program();
+    let mut pending = root_instances;
+    let mut seen = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if !seen.insert(index) { continue; }
+        let facts = evidence.functions.get(&index)
+            .ok_or_else(|| refusal(span, "container call reaches a generated or unavailable source origin"))?;
+        let owner = source_owner(source, facts.source)?;
+        let source_function = &source.functions[facts.source];
+        source_type(source, source_function.result, owner)?;
+        for parameter in &source_function.params { source_type(source, parameter.ty, owner)?; }
+        let function = &program.functions[index];
+        let declaration_span = source.functions[facts.source].span;
+        // prepare_associated records the exact enclosing implementation even
+        // when it has no associated types or generic requirements.
+        let implementation_key = match source.function_owner(a::FunctionId { index: facts.source }) {
+            a::FunctionOwner::Implementation(owner) => format!("$family::implementation:{}", owner.index),
+            _ => String::new(),
+        };
+        for (name, ty) in &facts.substitutions {
+            if (name != "Self" && name != &implementation_key) || !owner.is_some_and(|owner|
+                evidence.nominals.get(ty).is_some_and(|entry| entry.0 == owner && entry.1.is_empty())) {
+                return Err(refusal(declaration_span, "container dependency carries a generic or dictionary substitution"));
+            }
+        }
+        concrete_types(source, program, evidence, function.result, declaration_span)?;
+        for local in &function.locals {
+            concrete_types(source, program, evidence, local.ty, declaration_span)?;
+        }
+        let (expected_calls, expected_intrinsics) = source_calls(source, program, evidence, semantic, facts)?;
+        let mut calls = BTreeSet::new();
+        let mut intrinsics = BTreeSet::new();
+        for instruction in &function.body {
+            let site = a::Span {
+                file: instruction.file.unwrap_or(function.file),
+                line: instruction.line, column: instruction.column,
+                ..a::Span::default()
+            };
+            match &instruction.op {
+                ir::Op::Call { function: called, .. } => {
+                    let target = evidence.functions.get(called)
+                        .ok_or_else(|| refusal(site, "container call reaches a generated or unavailable source origin"))?;
+                    if !expected_calls.contains(&target.source) {
+                        return Err(refusal(site, "container call has no fixed ordinary source selection"));
+                    }
+                    calls.insert(target.source);
+                    pending.push(*called);
+                }
+                ir::Op::Bind { .. } | ir::Op::Invoke { .. } | ir::Op::DynBind { .. } | ir::Op::DynCall { .. } =>
+                    return Err(refusal(site, "container dependency has a callable or dynamic invocation")),
+                ir::Op::Intrinsic { name, .. } => {
+                    if !matches!(*name, ir::IntrinsicOp::Cast | ir::IntrinsicOp::StrAsBytes
+                        | ir::IntrinsicOp::VecNew | ir::IntrinsicOp::VecLen | ir::IntrinsicOp::VecPush) {
+                        return Err(refusal(site, "container dependency has an unproved intrinsic dispatch footprint"));
+                    }
+                    intrinsics.insert(name.as_str().to_string());
+                }
+                ir::Op::Drop { place } | ir::Op::DropIf { place } => {
+                    let ty = ir_check::place_type(&program.types, function, place)
+                        .ok_or_else(|| refusal(site, "container cleanup has no checked place type"))?;
+                    cleanup(program, evidence, ty, site)?;
+                }
+                _ => {}
+            }
+        }
+        if calls != expected_calls {
+            return Err(refusal(declaration_span, "container source calls differ from the concrete lowering graph"));
+        }
+        for intrinsic in expected_intrinsics {
+            if !intrinsics.contains(&intrinsic) {
+                return Err(refusal(declaration_span, "container builtin source operation lacks its ordinary lowering"));
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,119 @@
+//! Check a sealed byte cursor on the same admitted program as its callers.
+pub(crate) mod execute;
+pub(crate) mod words;
+
+use crate::ir::{self, Op, TypeKind};
+use super::{seal_instruction, CheckedProgram};
+use self::execute::{shared_bytes, Replay, Value, WorldState};
+use self::words::{initial_cursor, input_length, request_word, Word, WordProof};
+
+pub(crate) fn input() -> Value { Value::Buffer(Word::literal(0u64), input_length()) }
+
+pub(crate) fn reader_at_symbolic_cursor(cursor: usize) -> Value {
+    let mut fields = vec![input(), input()];
+    fields[cursor] = Value::Word(initial_cursor());
+    Value::Product(fields)
+}
+
+pub(crate) fn invariant_position(value: &Value, cursor: usize, guards: &[Word]) -> Result<Word, String> {
+    let Value::Product(fields) = value else { return Err("expected the reader product".to_string()); };
+    let zero = Word::literal(0u64);
+    let Value::Buffer(first, last) = fields[1usize - cursor] else { return Err("reader lost its input loan".to_string()); };
+    if !first.proves_equal(zero, guards) || !last.proves_equal(input_length(), guards) {
+        return Err("reader changed the input extent".to_string());
+    }
+    let word = fields[cursor].word()?;
+    if !word.proves_nonnegative(guards) || !input_length().minus(word).proves_nonnegative(guards) {
+        return Err("reader cursor left its representation domain".to_string());
+    }
+    Ok(word)
+}
+
+pub(crate) struct Proof {
+    pub(crate) representation: usize,
+    pub(crate) constructors: Vec<usize>,
+    pub(crate) transitions: Vec<usize>,
+    pub(crate) representation_sites: Vec<(usize, usize)>,
+}
+
+fn closed_representation(checked: &CheckedProgram, repr: usize, cursor: usize, buffer: usize) -> Option<Proof> {
+    let program = checked.program();
+    let mut denied = vec![false; program.types.len()];
+    denied[repr] = true;
+    let mut proof = Proof { representation: repr, constructors: Vec::new(),
+        transitions: Vec::new(), representation_sites: Vec::new() };
+    let replay = Replay { program, imports: None, reader: Some(repr), cursor: Some(cursor) };
+    for (id, f) in program.functions.iter().enumerate() {
+        // An admitted shared access can observe these two fields but cannot
+        // change them. Apply the same exhaustive seal gate to all other
+        // producers, projected writes and writable-loan formation.
+        if !program.types[repr].seal_member(id) { continue; }
+        let before = proof.representation_sites.len();
+        for (site, row) in f.body.iter().enumerate() {
+            if !matches!(row.op, Op::Read { moving: false, .. } | Op::Borrow { mutable: false, .. }
+                | Op::SliceBorrow { mutable: false, .. } | Op::ViewRange { mutable: false, .. })
+                && seal_instruction(program, f, &denied, row).is_err() {
+                proof.representation_sites.push((id, site));
+            }
+        }
+        if before == proof.representation_sites.len() { continue; }
+        if f.params == 1usize && f.locals[0usize].ty == buffer && f.result == repr {
+            let exits = replay.run(id, vec![input()], WorldState::new(Value::Unit)).ok()?;
+            if exits.is_empty() { return None; }
+            for exit in &exits {
+                let guards = &exit.world.guards;
+                let word = invariant_position(&exit.value, cursor, guards).ok()?;
+                if !word.proves_equal(Word::literal(0u64), guards) { return None; }
+            }
+            proof.constructors.push(id);
+        } else {
+            if f.params == 0usize || f.params > 2usize ||
+                !matches!(program.types[f.locals[0usize].ty].kind, TypeKind::Ref { inner, mutable: true } if inner == repr) {
+                return None;
+            }
+            // The replay proves the receiver and permits only an ordinary
+            // optional payload. A temporary representation cannot escape.
+            let payload = ir::package_option(&program.types[f.result])?;
+            if payload != ir::U8 && payload != ir::U64 && payload != ir::BOOL && payload != buffer {
+                return None;
+            }
+            let mut args = vec![Value::Receiver];
+            if f.params == 2usize {
+                if f.locals[1usize].ty != ir::U64 { return None; }
+                args.push(Value::Word(request_word()));
+            }
+            let world = WorldState::new(reader_at_symbolic_cursor(cursor));
+            let exits = replay.run(id, args, world).ok()?;
+            if exits.is_empty() { return None; }
+            for exit in &exits { invariant_position(&exit.world.receiver, cursor, &exit.world.guards).ok()?; }
+            proof.transitions.push(id);
+        }
+    }
+    if proof.constructors.is_empty() || proof.transitions.is_empty() { return None; }
+    Some(proof)
+}
+
+pub(crate) fn prove(checked: &CheckedProgram, entry: usize) -> Vec<Proof> {
+    let program = checked.program();
+    let root = &program.functions[entry];
+    // The invocation has no external receiver, indirect callee or initialized
+    // state besides the supplied immutable bytes.
+    if root.params != 1usize || !shared_bytes(program, root.locals[0usize].ty) {
+        return Vec::new();
+    }
+    if program.functions.iter().any(|f| f.body.iter().any(|row| matches!(row.op, Op::Invoke { .. } | Op::DynCall { .. }))) {
+        return Vec::new();
+    }
+    let mut proofs = Vec::new();
+    for (repr, ty) in program.types.iter().enumerate() {
+        let TypeKind::Struct { fields, must_consume: false, .. } = &ty.kind else { continue; };
+        if !ty.sealed() || fields.len() != 2usize || program.destructors.iter().any(|(target, _)| *target == repr) {
+            continue;
+        }
+        let cursor = if fields[0usize].ty == ir::U64 { 0usize } else { 1usize };
+        let buffer = fields[1usize - cursor].ty;
+        if fields[cursor].ty != ir::U64 || !shared_bytes(program, buffer) { continue; }
+        if let Some(proof) = closed_representation(checked, repr, cursor, buffer) { proofs.push(proof); }
+    }
+    proofs
+}

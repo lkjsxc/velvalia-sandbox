@@ -1,0 +1,157 @@
+//! Codec contracts over stand-in programs. These never enter a worker's memo.
+use super::*;
+use crate::syntax::parse_file_report;
+
+const FIXTURE: &str = r#"
+mod nested {
+    pub(super) struct Packet { pub value: usize }
+    pub(super) fn read(p: Packet) -> usize { p.value }
+}
+trait Get { fn get(self) -> usize; }
+fn split((left, right): (usize, usize)) -> usize { left + right }
+fn consume(v: impl Get, values: [usize; 2]) -> usize {
+    let Some(x): Option<usize> = Some(v.get()) else { return 0; };
+    let names = ("$let_else999999", "$impl:999999", "$block77");
+    let mut sum = 0usize;
+    for n in values { sum += n; }
+    x + sum
+}
+"#;
+
+fn mounted(root: &str, extra: bool, text: &str) -> Program {
+    let mut p = Program::default();
+    p.scopes.push(ModuleScope { path: String::new(), parent: None, crate_root: 0usize });
+    p.scopes.push(ModuleScope { path: "$std".to_string(), parent: None, crate_root: 1usize });
+    p.files.push(SourceFile { path: "root.vva".to_string(), crate_root: 0usize, byte_len: root.len() });
+    p.loaded_modules.push(LoadedModule { scope: 0usize, file: 0usize, alternate: String::new() });
+    let report = parse_file_report(&mut p, root, 0usize, 0usize);
+    assert!(report.diagnostics.is_empty());
+    p.items = report.items;
+    if extra {
+        let child = "pub fn plus(n: usize) -> usize { n + 1 }";
+        let scope = p.modules[0usize].scope;
+        p.files.push(SourceFile { path: "a.vva".to_string(), crate_root: 0usize, byte_len: child.len() });
+        p.loaded_modules.push(LoadedModule { scope, file: 1usize, alternate: "a/mod.vva".to_string() });
+        let parsed = parse_file_report(&mut p, child, 1usize, scope);
+        assert!(parsed.diagnostics.is_empty());
+        p.modules[0usize].items = parsed.items;
+    }
+    let file = p.files.len();
+    p.files.push(SourceFile { path: "$std/lib.vva".to_string(), crate_root: 1usize, byte_len: text.len() });
+    p.loaded_modules.push(LoadedModule { scope: 1usize, file, alternate: String::new() });
+    p
+}
+
+fn rejected(p: &mut Program, current: &Site, data: &[u8]) {
+    let before = p.clone();
+    assert!(install(p, current, data).is_none());
+    assert!(*p == before);
+}
+
+pub(crate) fn run() {
+    let mut old = mounted("fn main() {}", false, FIXTURE);
+    let first = site(&old, FIXTURE, 1usize, 1usize).unwrap();
+    let report = parse_file_report(&mut old, FIXTURE, 1usize, 1usize);
+    assert!(report.diagnostics.is_empty() && !old.impl_traits.is_empty());
+    assert!(!old.array_length_spans.is_empty() && !old.function_patterns.is_empty());
+    assert!(old.patterns.iter().any(|p| matches!(&p.kind, Pattern::Bind { name, .. }
+        if name.starts_with("$let_else"))));
+    let data = capture(&old, &first, &report).unwrap();
+    let mut current = mounted("mod a; fn main() { let pair = (1usize, 2usize); }", true, FIXTURE);
+    let second = site(&current, FIXTURE, 2usize, 1usize).unwrap();
+    assert!(first.key == second.key && first.start != second.start);
+    assert!(site(&current, FIXTURE, 0usize, 0usize).is_none());
+    let mut flip = current.clone();
+    flip.configuration.debug_assertions = !flip.configuration.debug_assertions;
+    assert!(site(&flip, FIXTURE, 2usize, 1usize).unwrap().key != second.key);
+    flip = current.clone();
+    flip.loaded_modules[2usize].alternate = "$std/mod.vva".to_string();
+    assert!(site(&flip, FIXTURE, 2usize, 1usize).unwrap().key != second.key);
+    flip = current.clone();
+    flip.macros_expanded = true;
+    assert!(site(&flip, FIXTURE, 2usize, 1usize).is_none());
+    flip = current.clone();
+    flip.for_patterns.insert(0usize, 0usize);
+    assert!(site(&flip, FIXTURE, 2usize, 1usize).is_none());
+    flip = current.clone();
+    flip.types[1usize].kind = Type::Never;
+    assert!(site(&flip, FIXTURE, 2usize, 1usize).is_none());
+    let changed = format!(" {}", &FIXTURE[1usize..]);
+    assert!(site(&current, &changed, 2usize, 1usize).unwrap().key != second.key);
+
+    rejected(&mut current, &second, &data[..data.len() - 1usize]);
+    let mut trailing = data.clone();
+    trailing.push(0u8);
+    rejected(&mut current, &second, &trailing);
+
+    // Even a valid wire frame with a late invalid typed edge must roll back.
+    let mut local = scratch(&current, &second);
+    let prefix = Stamp::new(&local);
+    let mut parsed = super::super::restore(&mut local, &prefix, &data).unwrap();
+    // A different in-range number on the producing row must fail before
+    // appending. A decimal rebasing rule alone would accept this edit.
+    let mut wrong = local.clone();
+    let mut changed = false;
+    for i in 0usize..wrong.exprs.len() {
+        if let Expr::Path(path) = &mut wrong.exprs[i].kind {
+            if path.name.starts_with("$let_else") {
+                assert!(i > 0usize);
+                path.name = "$let_else0".to_string();
+                changed = true;
+            }
+        }
+    }
+    assert!(changed);
+    rejected(&mut current, &second, &super::super::encode(&wrong, &prefix, &parsed).unwrap());
+    wrong = local.clone();
+    changed = false;
+    for i in 0usize..wrong.types.len() {
+        if let Type::Path(path) = &mut wrong.types[i].kind {
+            if path.name.starts_with("$impl:") {
+                path.name = format!("$impl:{}", if i == 2usize { 3usize } else { 2usize });
+                changed = true;
+            }
+        }
+    }
+    assert!(changed);
+    rejected(&mut current, &second, &super::super::encode(&wrong, &prefix, &parsed).unwrap());
+
+    // Both patterns have the same length. Their raw binding maps belong to
+    // the current root. Neither is a legal context for a private fragment.
+    for root in vec!["fn main() { let (x @ y, z) = (1, 2); }".to_string(),
+        "fn main() { let (x, y @ z) = (1, 2); }".to_string()] {
+        let with_at = mounted(&root, false, FIXTURE);
+        assert!(with_at.macro_pattern_bindings.len() == 1usize);
+        assert!(site(&with_at, FIXTURE, 1usize, 1usize).is_none());
+    }
+    let mut malformed = prefix;
+    malformed.exprs += 1usize;
+    rejected(&mut current, &second, &super::super::encode(&local, &malformed, &parsed).unwrap());
+    let mut invalid = local.clone();
+    invalid.function_patterns.insert(invalid.functions.len(), Vec::new());
+    rejected(&mut current, &second, &super::super::encode(&invalid, &prefix, &parsed).unwrap());
+    let saved = local.blocks[0usize].scope;
+    local.blocks[0usize].scope = local.scopes.len();
+    rejected(&mut current, &second, &super::super::encode(&local, &prefix, &parsed).unwrap());
+    local.blocks[0usize].scope = saved;
+    parsed.items.push(Item::Function(local.functions.len()));
+    rejected(&mut current, &second, &super::super::encode(&local, &prefix, &parsed).unwrap());
+    parsed.items.pop();
+    local.scopes[prefix.scopes].parent = Some(prefix.scopes);
+    rejected(&mut current, &second, &super::super::encode(&local, &prefix, &parsed).unwrap());
+    local.scopes[prefix.scopes].parent = Some(0usize);
+    local.functions[0usize].span.end = FIXTURE.len() + 1usize;
+    rejected(&mut current, &second, &super::super::encode(&local, &prefix, &parsed).unwrap());
+
+    let mut expected = current.clone();
+    let fresh = parse_file_report(&mut expected, FIXTURE, 2usize, 1usize);
+    assert!(capture(&expected, &second, &fresh).unwrap() == data);
+    let replay = install(&mut current, &second, &data).unwrap();
+    assert!(replay.items == fresh.items && current == expected);
+    rejected(&mut current, &second, &data);
+    let bad = "fn broken() { let ; }";
+    let mut failed = mounted("fn main() {}", false, bad);
+    let position = site(&failed, bad, 1usize, 1usize).unwrap();
+    let report = parse_file_report(&mut failed, bad, 1usize, 1usize);
+    assert!(!report.diagnostics.is_empty() && capture(&failed, &position, &report).is_none());
+}

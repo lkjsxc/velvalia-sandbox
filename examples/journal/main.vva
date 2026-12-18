@@ -1,0 +1,144 @@
+//! Crash-durable journal service using the shared readiness-based HTTP engine.
+use std::http_protocol;
+use std::http_policy;
+use std::http_server;
+mod contract;
+mod journal_store;
+mod journal_sessions;
+use http_protocol::Request;
+use contract::{Route, route, request_text};
+use http_server::{Body, Handler, Reply};
+use journal_store::{Entry, Store};
+use journal_sessions::Sessions;
+use std::json::{self, Value};
+
+fn number(value: usize) -> Value { Value::Number(format!("{value}")) }
+fn entry_value(entry: &Entry) -> Value {
+    Value::Object(vec![
+        ("id".to_string(), number(entry.id)),
+        ("revision".to_string(), number(entry.revision)),
+        ("text".to_string(), Value::String(entry.text.clone())),
+    ])
+}
+fn response(status: u16, value: Value) -> Reply {
+    let text = match json::stringify(&value) {
+        Ok(text) => text,
+        Err(problem) => panic!("journal response JSON: {}", problem.message),
+    };
+    Reply::new(status, "application/json", Body::Message(format!("{text}\n")))
+}
+fn error(status: u16, message: &str) -> Reply {
+    response(status, Value::Object(vec![("error".to_string(), Value::String(message.to_string()))]))
+}
+struct Journal { store: Store, sessions: Sessions }
+impl Journal {
+    fn read(&self, route: Route) -> Reply {
+        match route {
+            Route::Status => response(200u16, Value::Object(vec![
+                ("entries".to_string(), number(self.store.entries().len())),
+                ("next_id".to_string(), number(self.store.next_id())),
+                ("revision".to_string(), number(self.store.revision())),
+            ])),
+            Route::One(id) => match self.store.get(id) {
+                Some(entry) => response(200u16, entry_value(entry)),
+                None => error(404u16, "entry not found"),
+            },
+            Route::All => self.range(1usize, self.store.next_id()),
+            Route::Range(first, end) => self.range(first, end),
+            Route::Missing => error(404u16, "route not found"),
+        }
+    }
+    fn range(&self, first: usize, end: usize) -> Reply {
+        let mut values: Vec<Value> = Vec::new();
+        for entry in self.store.entries() {
+            if entry.id >= first && entry.id < end { values.push(entry_value(entry)); }
+        }
+        response(200u16, Value::Object(vec![("entries".to_string(), Value::Array(values))]))
+    }
+}
+impl Handler for Journal {
+    fn event_interval(&self) -> usize { 0usize }
+    fn event_revision(&self) -> usize { 0usize }
+    fn event_refresh(&mut self, _now: i64) -> Result<bool, String> { Ok(false) }
+    fn event_after(&mut self, _cursor: &str, _now: i64) -> Result<(String, String), String> {
+        Err("this HTTP application has no event stream".to_string())
+    }
+    fn methods(&self) -> &'static str { "GET, HEAD, POST, PUT" }
+    fn retain_body(&self, request: &Request) -> bool {
+        request.method == "POST" || request.method == "PUT"
+    }
+    fn finish(&mut self) -> Result<(), String> { self.store.sync() }
+    fn preflight(&mut self, request: &Request, now: i64) -> Option<Reply> {
+        if request.method == "POST" || request.method == "PUT" {
+            let authorization = match &request.authorization {
+                Some(text) => text.as_str(),
+                None => "",
+            };
+            if !self.sessions.authorize(authorization, now) {
+                return Some(error(401u16, "a valid unexpired session token is required")
+                    .header("WWW-Authenticate", "Bearer realm=\"journal\""));
+            }
+        }
+        None
+    }
+    fn respond(&mut self, request: &Request, body: Vec<u8>, now: i64) -> Result<Reply, String> {
+        // A token can expire while an admitted body is arriving.
+        if let Some(reply) = self.preflight(request, now) { return Ok(reply); }
+        let route = match route(&request.path) {
+            Ok(route) => route,
+            Err(message) => return Ok(error(400u16, &message)),
+        };
+        if request.method == "GET" || request.method == "HEAD" { return Ok(self.read(route)); }
+        let id = match route {
+            Route::All if request.method == "POST" => 0usize,
+            Route::One(id) if request.method == "PUT" => {
+                if self.store.get(id).is_none() { return Ok(error(404u16, "entry not found")); }
+                id
+            }
+            Route::Missing => return Ok(error(404u16, "route not found")),
+            _ => return Ok(error(405u16, "method is not supported for this route")),
+        };
+        let text = match request_text(&body) {
+            Ok(text) => text,
+            Err(message) => return Ok(error(400u16, &message)),
+        };
+        // An uncertain storage failure stops the process. Recovery resolves its
+        // tail before any further mutation or successful HTTP response.
+        let (status, id) = if id == 0usize {
+            match self.store.append(text) {
+                Ok(id) => (201u16, id),
+                Err(problem) => return Err(format!("journal append: {problem}")),
+            }
+        } else {
+            match self.store.replace(id, text) {
+                Ok(()) => (200u16, id),
+                Err(problem) => return Err(format!("journal replace: {problem}")),
+            }
+        };
+        Ok(response(status, entry_value(self.store.get(id).unwrap())))
+    }
+}
+pub fn main(mut output: Stdout, mut root: Directory, listener: Listener,
+    clock: Clock, ready: Readiness, stop: Stop, mut entropy: Entropy) {
+    let policy = match http_policy::read(&mut root) {
+        Ok(policy) => policy,
+        Err(problem) => panic!("{problem}"),
+    };
+    let mut store = match Store::open(root, &mut output) {
+        Ok(store) => store,
+        Err(problem) => {
+            output.write(format!("journal error: {problem}\n").as_bytes());
+            panic!("journal recovery failed");
+        }
+    };
+    let opened = { Sessions::open(store.directory(), &mut entropy) };
+    let sessions = match opened {
+        Ok(sessions) => sessions,
+        Err(problem) => {
+            output.write(format!("journal sessions: {problem}\n").as_bytes());
+            panic!("journal session initialization failed");
+        }
+    };
+    output.write(format!("ready {} {}\n", store.revision(), store.entries().len()).as_bytes());
+    http_server::serve(output, listener, clock, ready, stop, policy, Journal { store, sessions });
+}

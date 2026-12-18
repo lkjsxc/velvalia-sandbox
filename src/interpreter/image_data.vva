@@ -1,0 +1,108 @@
+//! Decode static storage directly into immutable interpreter cells.
+use super::{Access, Host, Interpreter, Location, RunError, Slot, Span, TypeKind, Value, ir, scalar};
+
+pub(super) fn image_access(cell: Location, ty: usize) -> Access {
+    Access { callable: Slot::none(), witness: Slot::none(), extent: Span::none(), cell, ty, permissions: Vec::new(), writable: false }
+}
+
+impl<H: Host> Interpreter<'_, H> {
+    pub(super) fn image_object(&mut self, ty: usize, name: String, bytes: Vec<u8>) -> Result<Location, RunError> {
+        if let Some((previous, data, cell)) = self.images.get(&name) {
+            if *previous != ty || *data != bytes {
+                return Err(self.invalid("conflicting definitions of an image object"));
+            }
+            return Ok(*cell);
+        }
+        let mut at = 0usize;
+        let cell = self.image_cell(ty, &bytes, &mut at)?;
+        if at != bytes.len() { return Err(self.invalid("trailing image initializer bytes")); }
+        self.images.insert(name, (ty, bytes, cell));
+        Ok(cell)
+    }
+
+    fn image_cell(&mut self, ty: usize, bytes: &[u8], at: &mut usize) -> Result<Location, RunError> {
+        let malformed = "image initializer does not match its declared type";
+        if self.program.destructors.iter().any(|(owner, _)| *owner == ty) {
+            return Err(self.invalid("image data requires inert storage"));
+        }
+        let kind = self.kind(ty)?.clone();
+        let value = match kind {
+            TypeKind::Unit => {
+                if !ir::image_marker(bytes, at) { return Err(self.invalid(malformed)); }
+                Value::Unit
+            }
+            TypeKind::Struct { fields, .. } => {
+                if !ir::image_marker(bytes, at) { return Err(self.invalid(malformed)); }
+                let mut cells = Vec::new();
+                for field in fields { cells.push(self.image_cell(field.ty, bytes, at)?); }
+                Value::Aggregate { variant: None, fields: cells }
+            }
+            TypeKind::Array { inner, len } => {
+                if !ir::image_marker(bytes, at) { return Err(self.invalid(malformed)); }
+                Value::Sequence(self.image_sequence(inner, len, bytes, at)?)
+            }
+            TypeKind::Ref { inner, mutable: false } => {
+                let inner_kind = self.kind(inner)?.clone();
+                let cell = match inner_kind {
+                    TypeKind::Str => {
+                        let count = self.image_word(bytes, at)? as usize;
+                        if count > bytes.len() - *at { return Err(self.invalid(malformed)); }
+                        let text = &bytes[*at..*at + count];
+                        if std::str::from_utf8(text).is_err() { return Err(self.invalid(malformed)); }
+                        let mut fields = Vec::new();
+                        for byte in text {
+                            fields.push(self.allocate(ir::U8, Some(Value::Bits(*byte as u64)), true)?);
+                        }
+                        *at += count;
+                        self.allocate(inner, Some(Value::Sequence(fields)), true)?
+                    }
+                    TypeKind::Slice { inner: element, mutable: false } => {
+                        if element != ir::U8 && !matches!(self.kind(element)?, TypeKind::Ref { inner, mutable: false }
+                            if matches!(self.kind(*inner)?, TypeKind::Str)) {
+                            return Err(self.invalid("image data requires inert storage"));
+                        }
+                        let count = self.image_word(bytes, at)? as usize;
+                        let fields = self.image_sequence(element, count, bytes, at)?;
+                        self.allocate(inner, Some(Value::Sequence(fields)), true)?
+                    }
+                    TypeKind::Array { inner: element, .. } if element == ir::U8 => self.image_cell(inner, bytes, at)?,
+                    _ => return Err(self.invalid("image data requires inert storage")),
+                };
+                self.borrow(&image_access(cell, inner), inner, false)?
+            }
+            TypeKind::Int { bits: 128, .. } => {
+                let low = self.image_word(bytes, at)?;
+                let high = self.image_word(bytes, at)?;
+                Value::Wide(scalar::Wide { low, high })
+            }
+            kind => {
+                let bits = self.image_word(bytes, at)?;
+                let valid = match kind {
+                    TypeKind::Bool => bits <= 1u64,
+                    TypeKind::Char => bits <= 0x10ffffu64 && (bits < 0xd800u64 || bits > 0xdfffu64),
+                    TypeKind::Int { bits: width, signed } if matches!(width, 8 | 16 | 32 | 64) =>
+                        scalar::normalize(bits, width, signed) == bits,
+                    TypeKind::F32 => bits <= 0xffff_ffffu64
+                        && (bits & 0x7fff_ffffu64 <= 0x7f80_0000u64 || bits == 0x7fc0_0000u64),
+                    TypeKind::F64 => bits & 0x7fff_ffff_ffff_ffffu64 <= 0x7ff0_0000_0000_0000u64
+                        || bits == 0x7ff8_0000_0000_0000u64,
+                    _ => false,
+                };
+                if !valid { return Err(self.invalid(malformed)); }
+                Value::Bits(bits)
+            }
+        };
+        self.allocate(ty, Some(value), true)
+    }
+
+    fn image_word(&self, bytes: &[u8], at: &mut usize) -> Result<u64, RunError> {
+        ir::image_word(bytes, at).ok_or_else(|| self.invalid("truncated image initializer"))
+    }
+
+    fn image_sequence(&mut self, ty: usize, count: usize, bytes: &[u8], at: &mut usize) -> Result<Vec<Location>, RunError> {
+        if count > bytes.len() - *at { return Err(self.invalid("truncated image sequence")); }
+        let mut fields = Vec::new();
+        for _ in 0usize..count { fields.push(self.image_cell(ty, bytes, at)?); }
+        Ok(fields)
+    }
+}

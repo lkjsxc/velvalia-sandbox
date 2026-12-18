@@ -1,0 +1,210 @@
+//! Invocation grants are explicit CLI data, validated before any program starts.
+use crate::ir::{EntryGrant, Program, TypeKind};
+use std::collections::BTreeMap;
+
+fn problem(message: &str) -> String { format!("E_ENTRY {message}") }
+fn valid_name(name: &str) -> bool {
+    if name.is_empty() { return false; }
+    for byte in name.as_bytes() {
+        if *byte <= 32 || *byte == 127 || *byte == b'=' { return false; }
+    }
+    true
+}
+pub fn validate(program: &Program, entry: usize) -> Result<(), String> {
+    let function = program.functions.get(entry).ok_or_else(|| problem("unknown entry function"))?;
+    let result = program.types.get(function.result).ok_or_else(|| problem("entry result type is missing"))?;
+    if !matches!(result.kind, TypeKind::Unit | TypeKind::Bool | TypeKind::Char | TypeKind::Int { .. } | TypeKind::F32 | TypeKind::F64) {
+        return Err(problem("host entry result must be unit or a scalar"));
+    }
+    if function.params > function.locals.len() { return Err(problem("entry parameters are missing")); }
+    let mut names: Vec<String> = Vec::new();
+    for parameter in 0..function.params {
+        let local = &function.locals[parameter];
+        let ty = program.types.get(local.ty).ok_or_else(|| problem("entry parameter type is missing"))?;
+        if matches!(ty.kind, TypeKind::World) && function.params == 1 { continue; }
+        if matches!(ty.kind, TypeKind::ReadFile) {
+            return Err(problem(&format!("File parameter {} cannot be granted; accept Directory and open the file inside the entry", local.name)));
+        }
+        if !matches!(ty.kind, TypeKind::File | TypeKind::Arguments | TypeKind::Environment | TypeKind::ExitStatus | TypeKind::Stdout | TypeKind::Stdin | TypeKind::Stderr | TypeKind::Clock | TypeKind::Process | TypeKind::Directory | TypeKind::ReadDirectory | TypeKind::ForeignCommand | TypeKind::Image | TypeKind::NullDevice | TypeKind::Listener | TypeKind::Connector | TypeKind::TcpPort | TypeKind::TemporaryFiles | TypeKind::Readiness | TypeKind::Entropy | TypeKind::Stop) {
+            return Err(problem(&format!("parameter {} requires an owned grantable capability; World must be the only parameter", local.name)));
+        }
+        if !valid_name(&local.name) || names.contains(&local.name) {
+            return Err(problem("grant parameter names must be distinct, nonempty and contain no whitespace or equals sign"));
+        }
+        names.push(local.name.clone());
+    }
+    Ok(())
+}
+fn decimal(text: &str, maximum: u64) -> Result<u64, String> {
+    if text.is_empty() { return Err(problem("empty decimal address component")); }
+    let mut value = 0u64;
+    for byte in text.as_bytes() {
+        if *byte < b'0' || *byte > b'9' { return Err(problem("network grant requires numeric IPv4:port")); }
+        value = value * 10 + (*byte - b'0') as u64;
+        if value > maximum { return Err(problem("network address component is out of range")); }
+    }
+    Ok(value)
+}
+fn address(endpoint: &str) -> Result<Vec<u8>, String> {
+    let bytes = endpoint.as_bytes();
+    let mut colon = None;
+    for index in 0..bytes.len() {
+        if bytes[index] == b':' {
+            if colon.is_some() { return Err(problem("network grant requires numeric IPv4:port")); }
+            colon = Some(index);
+        }
+    }
+    let at = colon.ok_or_else(|| problem("network grant requires numeric IPv4:port"))?;
+    let port = decimal(&endpoint[at + 1..], 65535)?;
+    let mut output = vec![0u8; 16];
+    output[0] = 2;
+    output[2] = (port >> 8) as u8;
+    output[3] = port as u8;
+    let mut begin = 0usize;
+    let mut part = 0usize;
+    for end in 0..=at {
+        if end == at || bytes[end] == b'.' {
+            if part >= 4 { return Err(problem("network grant needs four IPv4 octets")); }
+            output[4 + part] = decimal(&endpoint[begin..end], 255)? as u8;
+            part += 1;
+            begin = end + 1;
+        }
+    }
+    if part != 4 { return Err(problem("network grant needs four IPv4 octets")); }
+    Ok(output)
+}
+/// Canonical numeric endpoint for a validated grant; no host lookup is needed.
+pub fn endpoint(grant: &EntryGrant) -> Option<String> {
+    let address = match grant {
+        EntryGrant::Listener(address) | EntryGrant::Connector(address) => address,
+        _ => return None,
+    };
+    if address.len() != 16 || address[0] != 2 || address[1] != 0 { return None; }
+    let port = (address[2] as u16) * 256u16 + address[3] as u16;
+    Some(format!("{}.{}.{}.{}:{port}", address[4], address[5], address[6], address[7]))
+}
+pub fn prepare(program: &Program, entry: usize, supplied: &[String]) -> Result<Vec<EntryGrant>, String> {
+    validate(program, entry)?;
+    let function = &program.functions[entry];
+    if function.params == 1 && matches!(program.types[function.locals[0].ty].kind, TypeKind::World) {
+        if !supplied.is_empty() { return Err(problem("sole World entry already declares full authority; named grants are unused")); }
+        return Ok(vec![EntryGrant::World]);
+    }
+    let mut supplied_by_name: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for grant in supplied {
+        let mut equals = None;
+        for index in 0..grant.len() {
+            if grant.as_bytes()[index] == b'=' { equals = Some(index); break; }
+        }
+        let name = match equals { Some(at) => grant[..at].to_string(), None => grant.clone() };
+        let value = match equals { Some(at) => Some(grant[at + 1..].to_string()), None => None };
+        if !valid_name(&name) { return Err(problem("invalid grant name")); }
+        let mut known = false;
+        for parameter in 0..function.params {
+            if function.locals[parameter].name == name { known = true; }
+        }
+        if !known { return Err(problem(&format!("unknown grant {name}"))); }
+        if supplied_by_name.insert(name.clone(), value).is_some() {
+            return Err(problem(&format!("duplicate grant {name}")));
+        }
+    }
+    let mut result: Vec<EntryGrant> = Vec::new();
+    for parameter in 0..function.params {
+        let local = &function.locals[parameter];
+        let value = supplied_by_name.get(&local.name).ok_or_else(|| problem(&format!("missing --grant {}", local.name)))?;
+        let kind = &program.types[local.ty].kind;
+        let grant = match kind {
+            TypeKind::File => {
+                let value = value.as_ref().ok_or_else(|| problem(&format!("--grant {} requires unix:/absolute/path or unix:env:VARIABLE", local.name)))?;
+                if !value.starts_with("unix:") { return Err(problem("File entry requires explicit unix: socket authority; ordinary file paths are not grants")); }
+                let path = &value[5..];
+                if path.is_empty() || path.as_bytes().contains(&0u8) { return Err(problem("Unix socket grant is empty or contains NUL")); }
+                if path.starts_with("env:") {
+                    let name = &path[4..];
+                    if !valid_name(name) { return Err(problem("Unix socket environment grant needs one nonempty variable name")); }
+                    let mut key = name.as_bytes().to_vec(); key.push(0); EntryGrant::UnixStreamEnvironment(key)
+                } else {
+                    if !path.starts_with('/') || path.len() >= 108 { return Err(problem("Unix socket grant needs an absolute pathname shorter than 108 bytes")); }
+                    let mut bytes = path.as_bytes().to_vec(); bytes.push(0); EntryGrant::UnixStream(bytes)
+                }
+            }
+            TypeKind::TcpPort => {
+                let value = value.as_ref().ok_or_else(|| problem(&format!("--grant {} requires one outbound TCP port", local.name)))?;
+                let port = decimal(value, 65535).map_err(|_| problem("TcpPort grant requires a decimal port from 1 to 65535"))?;
+                if port == 0 { return Err(problem("TcpPort grant requires a decimal port from 1 to 65535")); }
+                EntryGrant::TcpPort(port as u16)
+            }
+            TypeKind::Environment => {
+                let name = value.as_ref().ok_or_else(|| problem(&format!("--grant {} requires one environment name", local.name)))?;
+                if !valid_name(name) || name.as_bytes().contains(&0u8) {
+                    return Err(problem("environment grant requires one nonempty name without whitespace, equals or NUL"));
+                }
+                let mut name = name.as_bytes().to_vec();
+                name.push(0);
+                EntryGrant::Environment(name)
+            }
+            TypeKind::Image => {
+                let value = value.as_ref().ok_or_else(|| problem(&format!("--grant {} requires an authenticated child image path", local.name)))?;
+                if value.is_empty() || value.as_bytes().contains(&0u8) { return Err(problem("image path is empty or contains NUL")); }
+                let mut path = value.as_bytes().to_vec(); path.push(0); EntryGrant::ImagePath(path)
+            }
+            TypeKind::ForeignCommand => {
+                let value = value.as_ref().ok_or_else(|| problem(&format!("--grant {} requires one absolute executable path", local.name)))?;
+                if !value.starts_with('/') || value.as_bytes().contains(&0u8) {
+                    return Err(problem("foreign command grant requires one absolute path without NUL; no environment selector"));
+                }
+                let mut path = value.as_bytes().to_vec();
+                path.push(0);
+                EntryGrant::ForeignCommand(path)
+            }
+            TypeKind::Directory | TypeKind::ReadDirectory | TypeKind::Listener | TypeKind::Connector => {
+                let value = value.as_ref().ok_or_else(|| problem(&format!("--grant {} requires a value", local.name)))?;
+                if value.is_empty() { return Err(problem("grant path or address is empty")); }
+                for byte in value.as_bytes() {
+                    if *byte == 0 { return Err(problem("grant path or address contains a zero byte")); }
+                }
+                if matches!(kind, TypeKind::Directory | TypeKind::ReadDirectory) {
+                    // Root selection happens at startup. Both executors acquire
+                    // its components without symlinks and retain the resulting fd.
+                    if value.starts_with("env:") {
+                        let name = &value[4..];
+                        if !valid_name(name) { return Err(problem("directory environment grant needs one nonempty variable name")); }
+                        let mut key = name.as_bytes().to_vec();
+                        key.push(0);
+                        if matches!(kind, TypeKind::ReadDirectory) { EntryGrant::ReadDirectoryEnvironment(key) }
+                        else { EntryGrant::DirectoryEnvironment(key) }
+                    } else {
+                        let mut path = value.as_bytes().to_vec();
+                        path.push(0);
+                        if matches!(kind, TypeKind::ReadDirectory) { EntryGrant::ReadDirectory(path) }
+                        else { EntryGrant::Directory(path) }
+                    }
+                } else if matches!(kind, TypeKind::Connector) {
+                    EntryGrant::Connector(address(value)?)
+                } else {
+                    EntryGrant::Listener(address(value)?)
+                }
+            }
+            _ => {
+                if value.is_some() { return Err(problem(&format!("--grant {} takes no value", local.name))); }
+                match kind {
+                    TypeKind::Arguments => EntryGrant::Arguments,
+                    TypeKind::ExitStatus => EntryGrant::ExitStatus,
+                    TypeKind::Stdout => EntryGrant::Stdout,
+                    TypeKind::Stdin => EntryGrant::Stdin,
+                    TypeKind::Stderr => EntryGrant::Stderr,
+                    TypeKind::Clock => EntryGrant::Clock,
+                    TypeKind::Process => EntryGrant::Process,
+                    TypeKind::Readiness => EntryGrant::Readiness,
+                    TypeKind::TemporaryFiles => EntryGrant::TemporaryFiles,
+                    TypeKind::Entropy => EntryGrant::Entropy,
+                    TypeKind::Stop => EntryGrant::Stop,
+                    TypeKind::NullDevice => EntryGrant::NullDevice,
+                    _ => return Err(problem("ungrantable entry capability")),
+                }
+            }
+        };
+        result.push(grant);
+    }
+    Ok(result)
+}

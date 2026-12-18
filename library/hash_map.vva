@@ -1,0 +1,389 @@
+//! A deterministic hash table with insertion-order iteration. Bucket chains
+//! contain indices, never views. Deletion leaves an empty owned slot; stable
+//! compaction when holes exceed live entries bounds retained slot storage.
+use crate::hash::{BuildHasher, Hash, Hasher, RandomState};
+use crate::borrow::Borrow;
+use crate::iter::{IntoIterator, Iterator};
+use crate::Option;
+use crate::Option::{None, Some};
+
+pub struct HashMap<K, V, S = RandomState> {
+    slots: Vec<Slot<K, V>>,
+    buckets: Vec<usize>,
+    length: usize,
+    builder: S,
+}
+struct Pair<K, V> { key: K, value: V }
+struct Slot<K, V> { entry: Option<Pair<K, V>>, hash: u64, next: usize }
+
+impl<K, V> HashMap<K, V> {
+    pub fn new() -> Self { Self::with_hasher(RandomState::new()) }
+    pub fn with_capacity(capacity: usize) -> Self { Self::with_capacity_and_hasher(capacity, RandomState::new()) }
+}
+impl<K, V, S> HashMap<K, V, S> {
+    pub fn with_hasher(builder: S) -> Self {
+        Self { slots: Vec::new(), buckets: Vec::new(), length: 0, builder }
+    }
+    pub fn with_capacity_and_hasher(capacity: usize, builder: S) -> Self {
+        let mut result = Self::with_hasher(builder);
+        result.reserve(capacity);
+        result
+    }
+    pub fn len(&self) -> usize { self.length }
+    pub fn is_empty(&self) -> bool { self.length == 0 }
+    pub fn capacity(&self) -> usize { self.buckets.len() - self.buckets.len() / 4 }
+    pub fn hasher(&self) -> &S { &self.builder }
+    pub fn reserve(&mut self, additional: usize) {
+        let required = self.length + additional;
+        if required <= self.capacity() { return; }
+        let mut size = if self.buckets.len() == 0 { 8usize } else { self.buckets.len() };
+        while size - size / 4 < required { size = size * 2; }
+        self.rehash(size);
+    }
+    fn rehash(&mut self, size: usize) {
+        let mut buckets: Vec<usize> = Vec::new();
+        while buckets.len() < size { buckets.push(0); }
+        let mut index = 0usize;
+        while index < self.slots.len() {
+            if self.slots[index].entry.is_some() {
+                let bucket = (self.slots[index].hash % size as u64) as usize;
+                self.slots[index].next = buckets[bucket];
+                buckets[bucket] = index + 1;
+            }
+            index += 1;
+        }
+        self.buckets = buckets;
+    }
+    fn compact(&mut self) {
+        let size = self.buckets.len();
+        if size == 0 { return; }
+        let old = std::mem::replace(&mut self.slots, Vec::new());
+        // Every occupied bucket points into old. Clear just those buckets,
+        // including removed slots, before linking the stable compacted order.
+        for slot in old {
+            self.buckets[(slot.hash % size as u64) as usize] = 0;
+            if slot.entry.is_some() { self.slots.push(slot); }
+        }
+        let mut index = 0usize;
+        while index < self.slots.len() {
+            let bucket = (self.slots[index].hash % size as u64) as usize;
+            self.slots[index].next = self.buckets[bucket];
+            self.buckets[bucket] = index + 1;
+            index += 1;
+        }
+    }
+    fn append(&mut self, key: K, value: V, hash: u64) -> usize {
+        self.reserve(1);
+        let bucket = (hash % self.buckets.len() as u64) as usize;
+        let index = self.slots.len();
+        self.slots.push(Slot { entry: Some(Pair { key, value }), hash, next: self.buckets[bucket] });
+        self.buckets[bucket] = index + 1;
+        self.length += 1;
+        index
+    }
+    fn pair(&self, index: usize) -> &Pair<K, V> { self.slots[index].entry.as_ref().unwrap() }
+    fn pair_mut(&mut self, index: usize) -> &mut Pair<K, V> { self.slots[index].entry.as_mut().unwrap() }
+    fn remove_slot(&mut self, index: usize) -> Pair<K, V> {
+        let bucket = (self.slots[index].hash % self.buckets.len() as u64) as usize;
+        let mut current = self.buckets[bucket];
+        let mut previous = 0usize;
+        while current != index + 1 {
+            previous = current;
+            current = self.slots[current - 1].next;
+        }
+        let next = self.slots[index].next;
+        if previous == 0 { self.buckets[bucket] = next; }
+        else { self.slots[previous - 1].next = next; }
+        let removed = self.slots[index].entry.take().unwrap();
+        self.length -= 1;
+        if self.length == 0 { self.slots = Vec::new(); }
+        else if self.slots.len() - self.length > self.length { self.compact(); }
+        removed
+    }
+    pub fn clear(&mut self) {
+        let mut index = 0usize;
+        while index < self.slots.len() { self.slots[index].entry.take(); index += 1; }
+        self.slots = Vec::new();
+        index = 0;
+        while index < self.buckets.len() { self.buckets[index] = 0; index += 1; }
+        self.length = 0;
+    }
+    pub fn iter<'a>(&'a self) -> Iter<'a, K, V> { Iter { slots: self.slots.as_slice(), index: 0, remaining: self.length } }
+    pub fn keys<'a>(&'a self) -> Keys<'a, K, V> { Keys { inner: self.iter() } }
+    pub fn values<'a>(&'a self) -> Values<'a, K, V> { Values { inner: self.iter() } }
+    pub fn drain<'a>(&'a mut self) -> Drain<'a, K, V, S> {
+        let slots = std::mem::replace(&mut self.slots, Vec::new());
+        let remaining = self.length;
+        self.clear();
+        Drain { map: self, inner: IntoIter { slots: slots.into_iter(), remaining } }
+    }
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut predicate: F) {
+        let original_length = self.length;
+        let mut index = 0usize;
+        while index < self.slots.len() {
+            let remove = match &mut self.slots[index].entry {
+                Some(entry) => !predicate(&entry.key, &mut entry.value),
+                None => false,
+            };
+            if remove { self.slots[index].entry.take(); self.length -= 1; }
+            index += 1;
+        }
+        if self.length != original_length { self.compact(); }
+    }
+}
+impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
+    fn hash_key<Q: ?Sized + Hash>(&self, key: &Q) -> u64 {
+        let mut state = self.builder.build_hasher();
+        key.hash(&mut state);
+        state.finish()
+    }
+    fn find<Q: ?Sized + Hash + Eq>(&self, key: &Q, hash: u64) -> usize where K: Borrow<Q> {
+        if self.buckets.len() == 0 { return 0; }
+        let mut current = self.buckets[(hash % self.buckets.len() as u64) as usize];
+        while current != 0 {
+            let slot = &self.slots[current - 1];
+            if slot.hash == hash {
+                let entry = slot.entry.as_ref().unwrap();
+                let borrowed: &Q = entry.key.borrow();
+                if borrowed == key { return current; }
+            }
+            current = slot.next;
+        }
+        0
+    }
+    pub fn contains_key<Q: ?Sized + Hash + Eq>(&self, key: &Q) -> bool where K: Borrow<Q> {
+        self.find(key, self.hash_key(key)) != 0
+    }
+    pub fn get<Q: ?Sized + Hash + Eq>(&self, key: &Q) -> Option<&V> where K: Borrow<Q> {
+        let index = self.find(key, self.hash_key(key));
+        if index == 0 { None } else { Some(&self.pair(index - 1).value) }
+    }
+    pub fn get_mut<Q: ?Sized + Hash + Eq>(&mut self, key: &Q) -> Option<&mut V> where K: Borrow<Q> {
+        let index = self.find(key, self.hash_key(key));
+        if index == 0 { None } else { Some(&mut self.pair_mut(index - 1).value) }
+    }
+    pub fn get_key_value<Q: ?Sized + Hash + Eq>(&self, key: &Q) -> Option<(&K, &V)> where K: Borrow<Q> {
+        let index = self.find(key, self.hash_key(key));
+        if index == 0 { None } else { let entry = self.pair(index - 1); Some((&entry.key, &entry.value)) }
+    }
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let hash = self.hash_key(&key);
+        let index = self.find(&key, hash);
+        if index != 0 { Some(std::mem::replace(&mut self.pair_mut(index - 1).value, value)) }
+        else { self.append(key, value, hash); None }
+    }
+    pub fn remove<Q: ?Sized + Hash + Eq>(&mut self, key: &Q) -> Option<V> where K: Borrow<Q> {
+        match self.remove_entry(key) { Some((_, value)) => Some(value), None => None }
+    }
+    pub fn remove_entry<Q: ?Sized + Hash + Eq>(&mut self, key: &Q) -> Option<(K, V)> where K: Borrow<Q> {
+        let index = self.find(key, self.hash_key(key));
+        if index == 0 { None } else { let entry = self.remove_slot(index - 1); Some((entry.key, entry.value)) }
+    }
+    pub fn entry<'a>(&'a mut self, key: K) -> Entry<'a, K, V, S> {
+        let hash = self.hash_key(&key);
+        let index = self.find(&key, hash);
+        if index == 0 { Entry::Vacant(VacantEntry { map: self, key, hash }) }
+        else { Entry::Occupied(OccupiedEntry { map: self, index: index - 1 }) }
+    }
+}
+impl<K, V, S: crate::prelude::Default> crate::prelude::Default for HashMap<K, V, S> {
+    fn default() -> Self { Self::with_hasher(S::default()) }
+}
+impl<K: Clone, V: Clone> Clone for Pair<K, V> {
+    fn clone(&self) -> Self { Self { key: self.key.clone(), value: self.value.clone() } }
+}
+impl<K: Clone, V: Clone> Clone for Slot<K, V> {
+    fn clone(&self) -> Self { Self { entry: self.entry.clone(), hash: self.hash, next: self.next } }
+}
+impl<K: Clone, V: Clone, S: Clone> Clone for HashMap<K, V, S> {
+    fn clone(&self) -> Self {
+        Self { slots: self.slots.clone(), buckets: self.buckets.clone(), length: self.length, builder: self.builder.clone() }
+    }
+}
+impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() { return false; }
+        for (key, value) in self {
+            match other.get(key) { Some(other_value) => if !(value == other_value) { return false; }, None => return false }
+        }
+        true
+    }
+}
+impl<K: Eq + Hash, V: Eq, S: BuildHasher> Eq for HashMap<K, V, S> {}
+impl<K: crate::fmt::Debug, V: crate::fmt::Debug, S> crate::fmt::Debug for HashMap<K, V, S> {
+    fn fmt(&self, formatter: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        let mut builder = formatter.debug_map();
+        for (key, value) in self { builder.entry(key, value); }
+        builder.finish()
+    }
+}
+
+pub struct Iter<'a, K, V> { slots: &'a [Slot<K, V>], index: usize, remaining: usize }
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+    fn next(&mut self) -> Option<(&'a K, &'a V)> {
+        while self.index < self.slots.len() {
+            let index = self.index; self.index += 1;
+            match &self.slots[index].entry {
+                Some(entry) => { self.remaining -= 1; return Some((&entry.key, &entry.value)); },
+                None => (),
+            }
+        }
+        None
+    }
+}
+impl<'a, K, V> IntoIterator for Iter<'a, K, V> { type IntoIter = Self; fn into_iter(self) -> Self { self } }
+impl<'a, K, V> crate::iter::ExactSizeIterator for Iter<'a, K, V> { fn len(&self) -> usize { self.remaining } }
+impl<'a, K, V, S> IntoIterator for &'a HashMap<K, V, S> {
+    type IntoIter = Iter<'a, K, V>;
+    fn into_iter(self) -> Iter<'a, K, V> { self.iter() }
+}
+pub struct Keys<'a, K, V> { inner: Iter<'a, K, V> }
+impl<'a, K, V> Iterator for Keys<'a, K, V> {
+    type Item = &'a K;
+    fn next(&mut self) -> Option<&'a K> { match self.inner.next() { Some((key, _)) => Some(key), None => None } }
+}
+impl<'a, K, V> IntoIterator for Keys<'a, K, V> { type IntoIter = Self; fn into_iter(self) -> Self { self } }
+impl<'a, K, V> crate::iter::ExactSizeIterator for Keys<'a, K, V> { fn len(&self) -> usize { self.inner.len() } }
+pub struct Values<'a, K, V> { inner: Iter<'a, K, V> }
+impl<'a, K, V> Iterator for Values<'a, K, V> {
+    type Item = &'a V;
+    fn next(&mut self) -> Option<&'a V> { match self.inner.next() { Some((_, value)) => Some(value), None => None } }
+}
+impl<'a, K, V> IntoIterator for Values<'a, K, V> { type IntoIter = Self; fn into_iter(self) -> Self { self } }
+impl<'a, K, V> crate::iter::ExactSizeIterator for Values<'a, K, V> { fn len(&self) -> usize { self.inner.len() } }
+
+pub struct IntoIter<K, V> { slots: crate::iter::IntoIter<Slot<K, V>>, remaining: usize }
+impl<K, V> Iterator for IntoIter<K, V> {
+    type Item = (K, V);
+    fn next(&mut self) -> Option<(K, V)> {
+        while let Some(slot) = self.slots.next() {
+            if let Some(entry) = slot.entry { self.remaining -= 1; return Some((entry.key, entry.value)); }
+        }
+        None
+    }
+}
+impl<K, V> IntoIterator for IntoIter<K, V> { type IntoIter = Self; fn into_iter(self) -> Self { self } }
+impl<K, V> crate::iter::ExactSizeIterator for IntoIter<K, V> { fn len(&self) -> usize { self.remaining } }
+impl<K, V, S> IntoIterator for HashMap<K, V, S> {
+    type IntoIter = IntoIter<K, V>;
+    fn into_iter(self) -> IntoIter<K, V> { IntoIter { slots: self.slots.into_iter(), remaining: self.length } }
+}
+pub struct Drain<'a, K, V, S> { map: &'a mut HashMap<K, V, S>, inner: IntoIter<K, V> }
+impl<'a, K, V, S> Iterator for Drain<'a, K, V, S> {
+    type Item = (K, V);
+    fn next(&mut self) -> Option<(K, V)> { self.inner.next() }
+}
+impl<'a, K, V, S> IntoIterator for Drain<'a, K, V, S> { type IntoIter = Self; fn into_iter(self) -> Self { self } }
+impl<'a, K, V, S> crate::iter::ExactSizeIterator for Drain<'a, K, V, S> { fn len(&self) -> usize { self.inner.len() } }
+
+pub enum Entry<'a, K, V, S> {
+    Occupied(OccupiedEntry<'a, K, V, S>),
+    Vacant(VacantEntry<'a, K, V, S>),
+}
+pub struct OccupiedEntry<'a, K, V, S> { map: &'a mut HashMap<K, V, S>, index: usize }
+pub struct VacantEntry<'a, K, V, S> { map: &'a mut HashMap<K, V, S>, key: K, hash: u64 }
+impl<'a, K, V, S> Entry<'a, K, V, S> {
+    pub fn key(&self) -> &K { match self { Entry::Occupied(entry) => entry.key(), Entry::Vacant(entry) => entry.key() } }
+    pub fn or_insert(self, value: V) -> &'a mut V {
+        match self { Entry::Occupied(entry) => entry.into_mut(), Entry::Vacant(entry) => entry.insert(value) }
+    }
+    pub fn or_insert_with<F: FnOnce() -> V>(self, create: F) -> &'a mut V {
+        match self { Entry::Occupied(entry) => entry.into_mut(), Entry::Vacant(entry) => entry.insert(create()) }
+    }
+    pub fn or_default(self) -> &'a mut V where V: crate::prelude::Default { match self { Entry::Occupied(entry) => entry.into_mut(), Entry::Vacant(entry) => entry.insert(V::default()) } }
+    pub fn and_modify<F: FnOnce(&mut V)>(mut self, modify: F) -> Self {
+        match &mut self { Entry::Occupied(entry) => modify(entry.get_mut()), Entry::Vacant(_) => () }
+        self
+    }
+}
+impl<'a, K, V, S> OccupiedEntry<'a, K, V, S> {
+    pub fn key(&self) -> &K { &self.map.pair(self.index).key }
+    pub fn get(&self) -> &V { &self.map.pair(self.index).value }
+    pub fn get_mut(&mut self) -> &mut V { &mut self.map.pair_mut(self.index).value }
+    pub fn into_mut(self) -> &'a mut V { let OccupiedEntry { map, index } = self; &mut map.pair_mut(index).value }
+    pub fn insert(&mut self, value: V) -> V { std::mem::replace(&mut self.map.pair_mut(self.index).value, value) }
+    pub fn remove(self) -> V { self.map.remove_slot(self.index).value }
+    pub fn remove_entry(self) -> (K, V) { let pair = self.map.remove_slot(self.index); (pair.key, pair.value) }
+}
+impl<'a, K, V, S> VacantEntry<'a, K, V, S> {
+    pub fn key(&self) -> &K { &self.key }
+    pub fn into_key(self) -> K { self.key }
+    pub fn insert(self, value: V) -> &'a mut V {
+        let VacantEntry { map, key, hash } = self;
+        let index = map.append(key, value, hash);
+        &mut map.pair_mut(index).value
+    }
+}
+impl<K: Eq + Hash, V, S: BuildHasher + crate::prelude::Default> crate::iter::FromIterator<(K, V)> for HashMap<K, V, S> {
+    fn from_iter<I: IntoIterator>(values: I) -> Self where I::IntoIter: Iterator<Item = (K, V)> {
+        let mut map = Self::default();
+        for (key, value) in values { map.insert(key, value); }
+        map
+    }
+}
+impl<K: Eq + Hash, V, S: BuildHasher> crate::iter::Extend<(K, V)> for HashMap<K, V, S> {
+    fn extend<I: IntoIterator>(&mut self, values: I) where I::IntoIter: Iterator<Item = (K, V)> {
+        for (key, value) in values { self.insert(key, value); }
+    }
+}
+
+/// Mutable traversal lends one item until the next call. A shared key and an
+/// exclusive value cannot escape together through the current return contract;
+/// the item therefore exposes separate key/get/get_mut methods.
+pub struct IterMut<'a, K, V, S> { map: &'a mut HashMap<K, V, S>, index: usize }
+pub struct ValueMut<'a, K, V> { entry: &'a mut Pair<K, V> }
+impl<'a, K, V> ValueMut<'a, K, V> {
+    pub fn key(&self) -> &K { &self.entry.key }
+    pub fn get(&self) -> &V { &self.entry.value }
+    pub fn get_mut(&mut self) -> &mut V { &mut self.entry.value }
+}
+impl<K, V, S> HashMap<K, V, S> {
+    pub fn iter_mut<'a>(&'a mut self) -> IterMut<'a, K, V, S> { IterMut { map: self, index: 0 } }
+    pub fn values_mut<'a>(&'a mut self) -> ValuesMut<'a, K, V, S> { ValuesMut { map: self, index: 0 } }
+}
+impl<'a, K, V, S> IterMut<'a, K, V, S> {
+    pub fn next(&mut self) -> Option<ValueMut<K, V>> {
+        while self.index < self.map.slots.len() {
+            let index = self.index; self.index += 1;
+            if self.map.slots[index].entry.is_some() { return Some(ValueMut { entry: self.map.pair_mut(index) }); }
+        }
+        None
+    }
+    pub fn for_each<F: FnMut(&K, &mut V)>(mut self, mut function: F) {
+        while self.index < self.map.slots.len() {
+            let index = self.index; self.index += 1;
+            if let Some(entry) = &mut self.map.slots[index].entry { function(&entry.key, &mut entry.value); }
+        }
+    }
+}
+pub struct ValuesMut<'a, K, V, S> { map: &'a mut HashMap<K, V, S>, index: usize }
+impl<'a, K, V, S> ValuesMut<'a, K, V, S> {
+    pub fn next(&mut self) -> Option<&mut V> {
+        while self.index < self.map.slots.len() {
+            let index = self.index; self.index += 1;
+            if self.map.slots[index].entry.is_some() { return Some(&mut self.map.pair_mut(index).value); }
+        }
+        None
+    }
+    pub fn for_each<F: FnMut(&mut V)>(mut self, mut function: F) {
+        while let Some(value) = self.next() { function(value); }
+    }
+}
+
+// A private adapter gives reference keys a uniform type parameter without
+// adding overlapping blanket implementations to the existing public Deref.
+// Borrow still supplies the stored-key lookup and its ordinary obligations.
+trait IndexKey {
+    type Target: ?Sized;
+    fn key(&self) -> &Self::Target;
+}
+impl<'a, T: ?Sized> IndexKey for &'a T { type Target = T; fn key(&self) -> &T { *self } }
+impl<'a, T: ?Sized> IndexKey for &'a mut T { type Target = T; fn key(&self) -> &T { &**self } }
+impl<K: Eq + Hash, V, S: BuildHasher, I: IndexKey> crate::ops::Index<I> for HashMap<K, V, S>
+where K: Borrow<<I as IndexKey>::Target>, <I as IndexKey>::Target: Hash + Eq {
+    type Output = V;
+    fn index(&self, index: I) -> &V {
+        match self.get(index.key()) { Some(value) => value, None => panic!("no entry found for key") }
+    }
+}

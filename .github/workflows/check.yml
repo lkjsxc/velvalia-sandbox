@@ -1,0 +1,186 @@
+name: check
+on:
+  push:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+  workflow_call:
+jobs:
+  gate-plan:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.partition.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generated IR effect tables match tools/ir-effects.table
+        run: sh tools/ir-effects.sh --check
+      - name: Verify exact suite partition
+        id: partition
+        run: |
+          matrix=$(bash tools/check.sh --matrix)
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+          bash tools/check.sh --list-suites
+          bash tools/gate-plan-test.sh
+          python3 tools/ci-change-scope-test.py
+          sh tools/package-release.sh /bin/true "$(mktemp -d)"
+  gate-shard:
+    if: github.event_name != 'workflow_dispatch'
+    needs: gate-plan
+    runs-on: ubuntu-latest
+    # Job caps keep a stuck step from holding the verdict until GitHub's 6 h limit.
+    # Main runs to 2026-12-10 took at most 138 min per shard, 16 min for host
+    # tools and 21 min for the certificate.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.gate-plan.outputs.matrix) }}
+    container: debian:bookworm-slim
+    steps:
+      - name: Gate dependencies
+        # C builds syscall witnesses, the projector host bridge, and the narrow syscall inventory adapter; the compiler bootstraps from its seed.
+        # jq checks the schedule and unit certificate JSON assertions.
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates gcc libc6-dev time jq
+      - uses: actions/checkout@v4
+      - name: Native gate
+        env:
+          VELVALIA_GATE_SHARD: ${{ matrix.shard }}
+          VELVALIA_GATE_JOBS: '4'
+          # Hosted runners exhausted the shorter suite watchdogs during passing work.
+          VELVALIA_GATE_WATCHDOG_SCALE: '4'
+        run: |
+          for tool in cargo rustc curl node nodejs; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              printf 'unexpected gate tool: %s\n' "$tool" >&2
+              exit 1
+            fi
+            printf 'gate tool absent: %s\n' "$tool"
+          done
+          # The gate checks its roots and closure, then bootstraps and verifies the fixed point.
+          test ! -e target/store
+          bash tools/check.sh --shard "$VELVALIA_GATE_SHARD"
+      - name: Record compiler identities
+        run: |
+          printf '%s\n' "$GITHUB_SHA"
+          sha256sum target/velvalia seed/velvalia.gz
+  # The release verifier and required checks keep the stable gate job name.
+  gate:
+    if: ${{ always() && github.event_name != 'workflow_dispatch' }}
+    needs: [gate-plan, gate-shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require the partition and every native shard
+        env:
+          PLAN_RESULT: ${{ needs.gate-plan.result }}
+          SHARDS_RESULT: ${{ needs.gate-shard.result }}
+        run: |
+          test "$PLAN_RESULT" = success
+          test "$SHARDS_RESULT" = success
+  real-program-host-tools:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: debian:bookworm-slim
+    steps:
+      - name: Host-tool dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates gcc libc6-dev time
+      - uses: actions/checkout@v4
+      - name: Checked Git projection and production probe
+        run: |
+          for tool in node nodejs; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              printf 'unexpected host-tool dependency: %s\n' "$tool" >&2
+              exit 1
+            fi
+          done
+          sh tools/bootstrap.sh
+          bash tools/real-programs/project-test.sh target/velvalia
+      - name: Beyond-Rust census verdicts
+        run: tools/real-programs/beyond-census.sh --check
+  change-certificate:
+    # A manual dispatch lets reviewers opt in on a branch without rerunning gates.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: debian:bookworm-slim
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Review dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates gcc libc6-dev time
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Select first-parent compiler change
+        id: inputs
+        run: |
+          printf '## Checked change certificate\n\n' >> "$GITHUB_STEP_SUMMARY"
+          git config --global --add safe.directory "$PWD"
+          commit=$(git cat-file -p HEAD)
+          parent=$(printf '%s\n' "$commit" | sed -n '1,/^$/s/^parent //p' | head -n 1)
+          if [ -z "$parent" ]; then
+            echo 'Skipped: HEAD has no parent.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git rev-parse --verify HEAD^ >/dev/null
+          if ! git cat-file -e HEAD^:src/main.vva; then
+            echo 'Skipped: the first parent uses the predecessor source format.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          changes=$(git diff --name-only HEAD^ HEAD -- src/ library/)
+          if [ -z "$changes" ]; then
+            echo 'Skipped: no changes under src/ or library/ relative to the first parent.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo 'review=true' >> "$GITHUB_OUTPUT"
+      - name: Seed-only compiler bootstrap
+        if: steps.inputs.outputs.review == 'true'
+        run: sh tools/bootstrap.sh
+      - name: Report bootstrap failure
+        if: failure() && steps.inputs.outputs.review == 'true'
+        run: |
+          echo "Certificate unavailable: compiler bootstrap failed. See job logs." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Review checked compiler change
+        if: steps.inputs.outputs.review == 'true'
+        shell: bash
+        run: |
+          mkdir -p target/change-certificate
+          # usize::MAX on the x86-64 compiler displays every human review row.
+          # Keep the artifact unabridged; bound only the Markdown preview.
+          status=0
+          bash tools/review-commit.sh HEAD^ target/velvalia 18446744073709551615 \
+            > target/change-certificate/review.txt \
+            2> target/change-certificate/stderr.txt || status=$?
+          cat target/change-certificate/review.txt
+          cat target/change-certificate/stderr.txt >&2
+          {
+            echo 'First parent:'
+            echo
+            git rev-parse HEAD^ | sed 's/^/    /'
+            echo
+            if (( status == 0 )); then
+              lines=$(wc -l < target/change-certificate/review.txt)
+              if (( lines > 30 )); then
+                head -n 29 target/change-certificate/review.txt | sed 's/^/    /'
+                printf '    ... %s additional rows in the artifact ...\n' "$(( lines - 30 ))"
+                tail -n 1 target/change-certificate/review.txt | sed 's/^/    /'
+              else
+                sed 's/^/    /' target/change-certificate/review.txt
+              fi
+            else
+              printf 'Certificate unavailable (exit %s). See the artifact for full diagnostics.\n\n' "$status"
+              tail -n 27 target/change-certificate/stderr.txt | sed 's/^/    /'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload full certificate output
+        if: always() && steps.inputs.outputs.review == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: change-certificate
+          path: target/change-certificate/
+          if-no-files-found: ignore

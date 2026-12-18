@@ -1,0 +1,202 @@
+//! Link a raw client with a separately admitted provider. Package linkage
+//! invokes concrete correspondence and body guards to certify frame metadata.
+//! The runtime interpreter core remains independent and can diagnose refused
+//! non-package rows in the raw client.
+use crate::check::units::{self, CheckedUnit, Import};
+use crate::diagnostic::{Diagnostic, Span};
+use crate::{ir, interpreter};
+use std::collections::BTreeMap;
+
+pub struct Image {
+    program: ir::Program,
+    function_units: Vec<usize>,
+    function_families: Vec<Option<ir::PackageFrame>>,
+    type_units: Vec<Option<usize>>,
+    client_functions: usize,
+}
+
+fn problem(message: &str) -> Diagnostic {
+    Diagnostic::new(Span::default(), "E_UNIT_LINK", message)
+}
+
+/// Convenience binding for raw input files. Empty function headers request
+/// an exact provider export. The unit binder verifies all mapped signatures,
+/// nominal types, destructor registrations and header/body boundaries.
+pub fn named_import(provider: &CheckedUnit, client: &ir::Program) -> Result<Import, Diagnostic> {
+    let interface = provider.interface();
+    let mut names = BTreeMap::new();
+    for (index, ty) in interface.program().types.iter().enumerate() {
+        if names.insert(ty.name.clone(), index).is_some() { return Err(problem("ambiguous provider type")); }
+    }
+    let mut types = Vec::new();
+    for (index, ty) in client.types.iter().enumerate() {
+        if let Some(source) = names.get(&ty.name) { types.push((*source, index)); }
+    }
+    let mut exports = BTreeMap::new();
+    for (index, function) in interface.program().functions.iter().enumerate() {
+        exports.insert(function.name.clone(), index);
+    }
+    let mut functions = Vec::new();
+    for (index, function) in client.functions.iter().enumerate() {
+        if function.body.is_empty() {
+            let source = exports.get(&function.name).ok_or_else(|| problem("client header names an unavailable export"))?;
+            functions.push((*source, index));
+        }
+    }
+    Ok(Import { interface: interface.clone(), types, functions })
+}
+
+fn append_indices(indices: &mut [Option<usize>], start: usize) {
+    let mut next = start;
+    for i in 0usize..indices.len() {
+        if indices[i].is_none() { indices[i] = Some(next); next += 1usize; }
+    }
+}
+
+// The untrusted client must not acquire references into the appended provider
+// tables by choosing an ordinal outside its own pre-link table.
+fn local_targets(program: &ir::Program) -> Result<(), Diagnostic> {
+    for function in &program.functions {
+        for row in &function.body {
+            let valid = match &row.op {
+                ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } => *function < program.functions.len(),
+                ir::Op::DynBind { witness, .. } => *witness < program.dyn_witnesses.len(),
+                _ => true,
+            };
+            if !valid { return Err(problem("client row names a target outside its local tables")); }
+        }
+    }
+    Ok(())
+}
+
+pub fn link_provider(name: &str, client: ir::Program, provider: &CheckedUnit,
+    type_pairs: Vec<(usize, usize)>, function_pairs: Vec<(usize, usize)>) -> Result<Image, Diagnostic> {
+    let instances: Vec<ir::PackageInstance> = Vec::new();
+    link_provider_with_packages(name, client, provider, type_pairs, function_pairs, &instances)
+}
+pub fn link_provider_with_packages(name: &str, mut client: ir::Program, provider: &CheckedUnit,
+    type_pairs: Vec<(usize, usize)>, function_pairs: Vec<(usize, usize)>,
+    instances: &[ir::PackageInstance]) -> Result<Image, Diagnostic> {
+    let interface = provider.interface();
+    if !interface.dependencies().is_empty() { return Err(problem("interpretation requires a closed provider")); }
+    let imports = vec![Import { interface: interface.clone(), types: type_pairs, functions: function_pairs }];
+    let bindings = units::unit_bindings_with_packages(name, &client, &imports, instances)?;
+    local_targets(&client)?;
+    let owner = provider.program();
+    let client_types = client.types.len();
+    let client_functions = client.functions.len();
+    let mut type_units = Vec::new();
+    let mut function_units = Vec::new();
+    let mut function_families = Vec::new();
+    for ty in 0usize..client_types {
+        let origin = match bindings.type_seal(ty) {
+            Some(seal) if seal.unit.as_str() == interface.name() => Some(0usize),
+            Some(seal) if seal.unit.as_str() == name => Some(1usize),
+            Some(_) => return Err(problem("seal has no selected defining unit")),
+            None => None,
+        };
+        type_units.push(origin);
+    }
+    for index in 0usize..client_functions {
+        function_families.push(bindings.instance_frame(index).cloned());
+        let original = bindings.instance_owner(index);
+        if original.is_some_and(|owner| owner != interface.name() && owner != name) {
+            return Err(problem("package operation has no selected defining unit"));
+        }
+        function_units.push(if bindings.imported(index) || original == Some(interface.name()) { 0usize } else { 1usize });
+    }
+    let mut exported_types = vec![None; interface.program().types.len()];
+    for (source, target) in &imports[0].types { exported_types[*source] = Some(*target); }
+    let mut types = vec![None; owner.types.len()];
+    for index in 0usize..types.len() {
+        if let Some(export) = provider.interface_type_index(index) { types[index] = exported_types[export]; }
+    }
+    append_indices(&mut types, client_types);
+    let mut exported_functions = BTreeMap::new();
+    for (source, target) in &imports[0].functions {
+        exported_functions.insert(interface.binding(*source).name, *target);
+    }
+    let mut functions = vec![None; owner.functions.len()];
+    for index in 0usize..functions.len() {
+        if provider.exported(index) {
+            functions[index] = exported_functions.get(&owner.functions[index].name).copied();
+        }
+    }
+    append_indices(&mut functions, client_functions);
+    // Keep an unnamed input's default file 0 in its own source domain.
+    if client.sources.is_empty() { client.sources.push(name.to_string()); }
+    let file_base = client.sources.len();
+    if owner.sources.is_empty() { client.sources.push(interface.name().to_string()); }
+    else { client.sources.extend_from_slice(&owner.sources); }
+    for index in 0usize..types.len() {
+        let target = types[index].unwrap();
+        let mut value = units::mapped_type(&owner.types[index], &types)?;
+        if let Some(members) = &mut value.seal_members {
+            for at in 0usize..members.len() { members[at] = functions[members[at]].unwrap(); }
+            members.sort();
+        }
+        if target >= client_types {
+            client.types.push(value);
+            type_units.push(provider.type_seal(index).map(|_| 0usize));
+        } else {
+            client.types[target].seal_members = value.seal_members;
+        }
+    }
+    let witness_base = client.dyn_witnesses.len();
+    for witness in &owner.dyn_witnesses {
+        let mut value = witness.clone();
+        value.interface = types[value.interface].unwrap();
+        value.payload = types[value.payload].unwrap();
+        for i in 0usize..value.methods.len() { value.methods[i] = functions[value.methods[i]].unwrap(); }
+        value.drop = value.drop.map(|index| functions[index].unwrap());
+        client.dyn_witnesses.push(value);
+    }
+    for (ty, function) in &owner.destructors {
+        let registered = (types[*ty].unwrap(), functions[*function].unwrap());
+        if !client.destructors.contains(&registered) { client.destructors.push(registered); }
+    }
+    for index in 0usize..owner.functions.len() {
+        let mut value = owner.functions[index].clone();
+        value.file += file_base;
+        if let Some(ceiling) = &mut value.authority { ceiling.file += file_base; }
+        for i in 0usize..value.requires.len() { value.requires[i].file += file_base; }
+        for i in 0usize..value.ensures.len() { value.ensures[i].file += file_base; }
+        value.result = types[value.result].unwrap();
+        for i in 0usize..value.locals.len() { value.locals[i].ty = types[value.locals[i].ty].unwrap(); }
+        for i in 0usize..value.body.len() {
+            let row = &mut value.body[i];
+            if let Some(file) = row.file { row.file = Some(file_base + file); }
+            match &mut row.op {
+                ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } => *function = functions[*function].unwrap(),
+                ir::Op::DynBind { witness, .. } => *witness += witness_base,
+                _ => {}
+            }
+        }
+        let target = functions[index].unwrap();
+        let family = provider.family_access(index).map(|frame| ir::PackageFrame {
+            representation: types[frame.representation].unwrap(),
+            options: frame.options.iter().map(|ty| types[*ty].unwrap()).collect(),
+        });
+        if target < client_functions { client.functions[target] = value; function_families[target] = family; }
+        else { client.functions.push(value); function_units.push(0usize); function_families.push(family); }
+    }
+    Ok(Image { program: client, function_units, function_families, type_units, client_functions })
+}
+
+impl Image {
+    pub fn program(&self) -> &ir::Program { &self.program }
+    pub fn run_granted<H: interpreter::Host>(&self, entry: usize, grants: &[ir::EntryGrant], host: &mut H)
+        -> Result<interpreter::RunResult, interpreter::RunError> {
+        let index = self.entry_index(entry);
+        interpreter::run_with_package_origins_and_grants(&self.program, index, &self.function_units, &self.type_units, &self.function_families, grants, host)
+    }
+    fn entry_index(&self, entry: usize) -> usize {
+        if entry < self.client_functions { entry } else { self.program.functions.len() }
+    }
+    pub fn run<H: interpreter::Host>(&self, entry: usize, arguments: &[u64], host: &mut H)
+        -> Result<interpreter::RunResult, interpreter::RunError> {
+        // The public entry is always a symbol selected in the client's input.
+        let index = self.entry_index(entry);
+        interpreter::run_with_package_origins(&self.program, index, arguments, host, &self.function_units, &self.type_units, &self.function_families)
+    }
+}

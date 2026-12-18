@@ -1,0 +1,249 @@
+//! Replay scalar facts on checked incoming edges using resolved storage.
+use super::super::*;
+use super::access::Access;
+use super::{Declaration, Predicate};
+use crate::facts::scalar::{self, Integer, Interval, Term, Test, Value};
+
+fn value(function: &Function, program: &Program, state: &scalar::State, local: usize) -> Option<Value> {
+    if let Some(value) = state.value(&Place::local(local)) { return Some(value.clone()); }
+    let kind = scalar::local_kind(program, function, local);
+    let storage = Origin::local(local);
+    if Integer::of(kind).is_some() { return Some(Value::Origin(Term::Value(storage))); }
+    if let TypeKind::Ref { inner, mutable: false } = kind {
+        if matches!(program.types[*inner].kind, TypeKind::Slice { mutable: false, .. }) {
+            return Some(Value::Descriptor(storage));
+        }
+    }
+    None
+}
+
+fn length(state: &scalar::State, descriptor: &Origin) -> Value {
+    let term = Term::Length(descriptor.clone());
+    if let Some(known) = state.interval(&term).and_then(|count| count.exact()) { Value::Number(Interval::literal(known)) }
+    else { Value::Origin(term) }
+}
+
+fn number(program: &Program, function: &Function, state: &scalar::State, local: usize) -> Option<Interval> {
+    let integer = Integer::of(scalar::local_kind(program, function, local))?;
+    Some(value(function, program, state, local).and_then(|v| state.materialize(&v)).unwrap_or(integer.bounds()))
+}
+
+fn increment(program: &Program, function: &Function, state: &scalar::State, op: &Op) -> Option<Value> {
+    let Op::Binary { dst, op: BinaryOp::Add, left, right } = op else { return None; };
+    let integer = Integer::of(scalar::local_kind(program, function, *dst))?;
+    if number(program, function, state, *right)?.exact() != Some(1i128) { return None; }
+    state.increment(&value(function, program, state, *left)?, integer)
+}
+
+pub(super) fn increment_proved(program: &Program, function: &Function, state: &scalar::State, op: &Op) -> bool {
+    increment(program, function, state, op).is_some()
+}
+
+pub(super) fn index_proved(program: &Program, function: &Function, state: &scalar::State, access: &Access) -> bool {
+    let Some((descriptor, index)) = &access.index else { return false; };
+    let Some(index) = value(function, program, state, *index) else { return false; };
+    let area = Term::Length(descriptor.clone());
+    let Some(integer) = Integer::of(&program.types[U64].kind) else { return false; };
+    state.comparison(BinaryOp::Lt, &index, &Value::Origin(area), integer.bounds()) == Some(true)
+}
+
+fn produced(program: &Program, function: &Function, state: &scalar::State, op: &Op, access: &Access,
+    predicates: &BTreeMap<usize, Predicate>) -> Option<(usize, Value)> {
+    let (dst, value) = match op {
+        Op::Int { dst, value } => {
+            let kind = scalar::local_kind(program, function, *dst);
+            let literal = Interval::literal(*value as i128);
+            let interval = if matches!(kind, TypeKind::Bool) { literal } else { Integer::of(kind)?.cast(literal)? };
+            (*dst, Value::Number(interval))
+        }
+        Op::Read { dst, place, .. } if place.projections.is_empty() => {
+            (*dst, value(function, program, state, place.local)?)
+        }
+        Op::Read { dst, .. } => {
+            let storage = access.read.as_ref()?.clone();
+            let kind = scalar::local_kind(program, function, *dst);
+            if Integer::of(kind).is_some() { (*dst, Value::Origin(Term::Value(storage))) }
+            else if let TypeKind::Ref { inner, mutable: false } = kind {
+                if !matches!(program.types[*inner].kind, TypeKind::Slice { mutable: false, .. }) { return None; }
+                (*dst, Value::Descriptor(storage))
+            } else { return None; }
+        }
+        Op::Assign { place, src } if place.projections.is_empty() => {
+            (place.local, value(function, program, state, *src)?)
+        }
+        Op::Borrow { dst, mutable: false, .. } => (*dst, Value::Descriptor(access.read.as_ref()?.clone())),
+        Op::Intrinsic { dst, name: IntrinsicOp::VecLen, args } => {
+            let Value::Descriptor(descriptor) = value(function, program, state, args[0usize])? else { return None; };
+            (*dst, length(state, &descriptor))
+        }
+        Op::Intrinsic { dst, name: IntrinsicOp::Cast, args } => {
+            let integer = Integer::of(scalar::local_kind(program, function, *dst))?;
+            (*dst, Value::Number(integer.cast(number(program, function, state, args[0usize])?)?))
+        }
+        Op::Binary { dst, op, left, right } if scalar::comparison(*op) => {
+            let ty = Integer::of(scalar::local_kind(program, function, *left))?;
+            let lhs = value(function, program, state, *left)?;
+            let rhs = value(function, program, state, *right)?;
+            if let Some(truth) = state.comparison(*op, &lhs, &rhs, ty.bounds()) {
+                (*dst, Value::Number(Interval::literal(truth as i128)))
+            } else {
+                (*dst, Value::Test(Box::new(Test { op: *op, left: lhs, right: rhs, bounds: ty.bounds() })))
+            }
+        }
+        Op::Binary { dst, op: arithmetic, left, right } if scalar::arithmetic(*arithmetic) => {
+            if let Some(increased) = increment(program, function, state, op) { return Some((*dst, increased)); }
+            let integer = Integer::of(scalar::local_kind(program, function, *dst))?;
+            let lhs = number(program, function, state, *left)?;
+            let rhs = number(program, function, state, *right)?;
+            (*dst, Value::Number(integer.arithmetic(*arithmetic, lhs, rhs)?))
+        }
+        Op::Call { dst, function: callee, .. } => (*dst, predicates.get(callee)?.value(program, access.receiver.as_ref()?)),
+        _ => return None,
+    };
+    let snapshot = if let Some(known) = state.materialize(&value).and_then(|interval| interval.exact()) {
+        Value::Number(Interval::literal(known))
+    } else { value };
+    Some((dst, snapshot))
+}
+
+fn write_facts(program: &Program, function: &Function, state: &scalar::State, op: &Op, access: &Access)
+    -> Vec<(Term, Interval)> {
+    let mut facts = Vec::new();
+    match op {
+        Op::Struct { dst, fields } => {
+            let owner = Origin::local(*dst);
+            for (index, field) in fields.iter().enumerate() {
+                save(program, function, state, *field, &owner.project(&[Projection::Field(index)]), &mut facts);
+            }
+        }
+        Op::Variant { dst, variant, fields } => {
+            let owner = Origin::local(*dst);
+            for (index, field) in fields.iter().enumerate() {
+                save(program, function, state, *field, &owner.project(&[Projection::VariantField(*variant, index)]), &mut facts);
+            }
+        }
+        Op::Assign { src, .. } => {
+            if let Some(storage) = &access.write { save(program, function, state, *src, storage, &mut facts); }
+        }
+        Op::Intrinsic { name: IntrinsicOp::Replace, args, .. } => {
+            if let Some(storage) = &access.write { save(program, function, state, args[1usize], storage, &mut facts); }
+        }
+        Op::SliceBorrow { dst, place, .. } => {
+            let ty = place_type(&program.types, function, place).unwrap();
+            if let TypeKind::Array { len, .. } = program.types[ty].kind {
+                facts.push((Term::Length(Origin::local(*dst)), Interval::literal(len as i128)));
+            }
+        }
+        _ => {}
+    }
+    facts
+}
+
+fn save(program: &Program, function: &Function, state: &scalar::State, src: usize, storage: &Origin,
+    facts: &mut Vec<(Term, Interval)>) {
+    if let Some(value) = value(function, program, state, src) {
+        if let Value::Descriptor(descriptor) = &value {
+            if let Some(count) = state.materialize(&length(state, descriptor)) {
+                facts.push((Term::Length(storage.clone()), count));
+            }
+        } else if let Some(interval) = state.materialize(&value) {
+            facts.push((Term::Value(storage.clone()), interval));
+        }
+    }
+}
+
+// The generated slot inventory owns operand consumption. Projected effects
+// are resolved separately so a write through a loan kills the referent.
+fn invalidate_slots(state: &mut scalar::State, op: &Op, eligible: &[bool]) {
+    match op {
+        Op::Borrow { dst, .. } | Op::SliceBorrow { dst, .. } => state.kill(eligible, *dst),
+        Op::ViewRange { dst, start, end, .. } => {
+            state.kill(eligible, *dst);
+            state.kill(eligible, *start);
+            state.kill(eligible, *end);
+        }
+        Op::Read { dst, place, .. } if !place.projections.is_empty() => state.kill(eligible, *dst),
+        Op::Assign { src, place } if !place.projections.is_empty() => state.kill(eligible, *src),
+        Op::Drop { place } | Op::DropIf { place } if !place.projections.is_empty() => {}
+        _ => spec_flow::invalidate(state, eligible, op),
+    }
+}
+
+pub(super) fn transfer(program: &Program, function: &Function, state: &mut scalar::State, op: &Op,
+    access: &Access, eligible: &[bool], predicates: &BTreeMap<usize, Predicate>) {
+    let mut result = produced(program, function, state, op, access, predicates);
+    let writes = write_facts(program, function, state, op, access);
+    let assignment = match op {
+        Op::Assign { src, .. } => Some(*src),
+        Op::Intrinsic { name: IntrinsicOp::Replace, args, .. } => Some(args[1usize]),
+        _ => None,
+    };
+    let mut copied_bounds: Vec<(Term, Term)> = Vec::new();
+    if let (Some(dst), Some(src)) = (&access.write, assignment) {
+        if let Some(value) = value(function, program, state, src) {
+            for upper in state.upper_bounds(&value, false) {
+                if upper.overlaps(dst) || upper.overlaps(&Origin::local(src)) { continue; }
+                if access.effects.iter().any(|effect: &mutations::ActualEffect| upper.overlaps(&effect.origin)) { continue; }
+                copied_bounds.push((Term::Value(dst.clone()), upper));
+            }
+        }
+    }
+    for effect in &access.effects {
+        if result.as_ref().is_some_and(|(_, value): &(usize, Value)| value.depends_on(&effect.origin)) { result = None; }
+        state.invalidate(&effect.origin);
+    }
+    // Copies of live comparisons are useful only while the compared
+    // dependencies survive the operand-consuming operation.
+    let mut dependencies_survive = true;
+    if let Some((_, value)) = &result {
+        let mut dependencies = scalar::State::new();
+        let marker = Place::local(function.locals.len());
+        dependencies.set(marker.clone(), value.clone());
+        invalidate_slots(&mut dependencies, op, eligible);
+        dependencies_survive = dependencies.value(&marker).is_some();
+    }
+    if !dependencies_survive { result = None; }
+    invalidate_slots(state, op, eligible);
+    for (term, interval) in writes { state.constrain(term, interval); }
+    for (lower, upper) in copied_bounds { state.bind_upper(lower, upper); }
+    if let Some((dst, value)) = result { state.set(Place::local(dst), value); }
+}
+
+pub(super) fn guard(program: &Program, state: &mut scalar::State, op: &Op) -> bool {
+    let Op::Call { function, args, .. } = op else { return true; };
+    let callee = &program.functions[*function];
+    for clause in &callee.requires {
+        if let [SpecOp::Param(index)] = clause.nodes.as_slice() {
+            if !condition(state, args[*index], true) { return false; }
+        }
+    }
+    true
+}
+
+pub(super) fn condition(state: &mut scalar::State, slot: usize, edge: bool) -> bool {
+    let snapshot = state.value(&Place::local(slot)).cloned();
+    match snapshot {
+        Some(Value::Test(test)) => (*test).assume(state, edge),
+        Some(Value::Number(value)) => value.exact().map_or(true, |truth| (truth != 0i128) == edge),
+        _ => true,
+    }
+}
+
+pub(super) fn assume_entry(program: &Program, function: &Function, declarations: &BTreeMap<usize, Declaration>,
+    state: &mut scalar::State) {
+    for index in 0usize..function.params {
+        let ty = function.locals[index].ty;
+        if let Some(declaration) = declarations.get(&ty) { declaration.predicate.assume(program, state, &Origin::local(index)); }
+        for (path, _) in reference_paths(&program.types, ty) {
+            let leaf = projected_type(&program.types, ty, &path).unwrap();
+            if let TypeKind::Ref { inner, .. } = program.types[leaf].kind {
+                if let Some(declaration) = declarations.get(&inner) {
+                    let mut projections = path;
+                    if !projections.is_empty() { projections.push(Projection::Deref); }
+                    let owner = Origin { root: Root::Parameter(index), projections };
+                    declaration.predicate.assume(program, state, &owner);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,207 @@
+//! Source promises become ordinary checked call boundaries. Adapters never
+//! override a call edge: their bodies must independently satisfy the promise.
+use super::{Compiler, Result, a, err, ir};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) fn source_bound(function: &a::Function) -> Option<ir::AuthorityCeiling> {
+    for attribute in &function.attrs {
+        if attribute.name != "authority" { continue; }
+        let mut names = BTreeSet::<String>::new();
+        for name in &attribute.args { names.insert(name.clone()); }
+        let mut operations: Vec<String> = Vec::new();
+        for name in names { operations.push(name); }
+        return Some(ir::AuthorityCeiling { operations, file: attribute.span.file,
+            line: attribute.span.line, column: attribute.span.column });
+    }
+    None
+}
+
+pub(super) fn adapter(function: &ir::Function) -> bool {
+    function.name.starts_with("$trait-authority:")
+}
+
+impl Compiler<'_> {
+    pub(super) fn trait_authority_source(&self, source: usize) -> Option<usize> {
+        match self.source.function_owner(a::FunctionId { index: source }) {
+            a::FunctionOwner::Trait(_) => Some(source),
+            a::FunctionOwner::Implementation(owner) => {
+                let implementation = &self.source.impls[owner.index];
+                let trait_ty = implementation.trait_ty?;
+                let a::Type::Path(path) = &self.source.types[trait_ty].kind else { return None; };
+                let owner = crate::generics::bound_identity(self.source, path).declaration()?;
+                for method in &self.source.traits[owner].methods {
+                    if self.source.functions[*method].name == self.source.functions[source].name {
+                        return Some(*method);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn trait_authority_adapter(&mut self, source: usize, target: usize) -> Result<usize> {
+        let Some(method) = self.trait_authority_source(source) else { return Ok(target); };
+        let Some(bound) = source_bound(&self.source.functions[method]) else { return Ok(target); };
+        if ir::same_authority(&self.functions[target].authority, &Some(bound.clone())) {
+            return Ok(target);
+        }
+        // Raw source instances retain their original IDs for checkpoint replay.
+        // This name is deterministic in that same source/type instance namespace;
+        // no second mutable cache can survive a refused edit transaction.
+        let method = crate::names::with_origin(&format!("{method}"), &super::semantic::function_origin(self.source, method));
+        let name = format!("$trait-authority:{method}:{}", self.functions[target].name);
+        for (index, function) in self.functions.iter().enumerate() {
+            if function.name == name { return Ok(index); }
+        }
+        let signature = self.functions[target].clone();
+        let mut locals = signature.locals[..signature.params].to_vec();
+        let result = locals.len();
+        locals.push(ir::Local { name: "$result".to_string(), ty: signature.result, mutable: false });
+        let mut arguments: Vec<usize> = Vec::new();
+        for index in 0usize..signature.params { arguments.push(index); }
+        let body = vec![
+            ir::Instruction { file: None, line: bound.line, column: bound.column,
+                op: ir::Op::Call { dst: result, function: target, args: arguments } },
+            ir::Instruction { file: None, line: bound.line, column: bound.column,
+                op: ir::Op::Return { src: result } },
+        ];
+        let index = self.functions.len();
+        self.functions.push(ir::Function { requires: signature.requires.clone(), ensures: signature.ensures.clone(), authority: Some(bound.clone()), file: bound.file,
+            name, params: signature.params, result: signature.result,
+            return_source: signature.return_source, test: false, locals, body });
+        if self.return_inference.contains(&target) { self.return_inference.insert(index); }
+        Ok(index)
+    }
+
+    pub(super) fn instantiate_call(&mut self, source: usize, substitutions: BTreeMap<String, usize>) -> Result<usize> {
+        let target = self.instantiate(source, substitutions)?;
+        self.trait_authority_adapter(source, target)
+    }
+
+    /// Bounded concrete methods and defining-unit linkage roots remain
+    /// obligations even when no local caller demands code for them.
+    pub(super) fn instantiate_concrete_implementations(&mut self, unit_methods: &BTreeSet<usize>,
+        derive_exports: &mut Vec<usize>) -> Result<()> {
+        for owner in 0usize..self.source.impls.len() {
+            let implementation = self.source.impls[owner].clone();
+            if implementation.generics.iter().any(|parameter: &a::GenericParam| -> bool { !parameter.lifetime }) { continue; }
+            let defining_derive = self.defining_sealed_derive(&implementation);
+            let mut selected: Vec<usize> = Vec::new();
+            for method in &implementation.methods {
+                let function = &self.source.functions[*method];
+                if function.generics.iter().any(|parameter: &a::GenericParam| -> bool { !parameter.lifetime }) { continue; }
+                let promise = self.trait_authority_source(*method)
+                    .and_then(|method: usize| -> Option<ir::AuthorityCeiling> { source_bound(&self.source.functions[method]) });
+                if defining_derive || unit_methods.contains(method) || source_bound(function).is_some() || promise.is_some() || super::spec_contracts::authored(function)
+                    || self.trait_authority_source(*method).is_some_and(|method| super::spec_contracts::authored(&self.source.functions[method])) { selected.push(*method); }
+            }
+            let mut inherited: Vec<usize> = Vec::new();
+            if let Some(ty) = implementation.trait_ty {
+                if let a::Type::Path(path) = &self.source.types[ty].kind {
+                    if let Some(declaration) = crate::generics::bound_identity(self.source, path).declaration() {
+                        for method in &self.source.traits[declaration].methods {
+                            let function = &self.source.functions[*method];
+                            if function.body.is_none() || (source_bound(function).is_none() && !super::spec_contracts::authored(function))
+                                || function.generics.iter().any(|parameter: &a::GenericParam| -> bool { !parameter.lifetime }) { continue; }
+                            let overridden = implementation.methods.iter()
+                                .any(|index: &usize| -> bool { self.source.functions[*index].name == function.name });
+                            if !overridden { inherited.push(*method); }
+                        }
+                    }
+                }
+            }
+            if selected.is_empty() && inherited.is_empty() { continue; }
+            let mut substitutions: BTreeMap<String, usize> = BTreeMap::new();
+            let receiver = self.resolve(implementation.target, &substitutions)?;
+            substitutions.insert("Self".to_string(), receiver);
+            self.implementation_bounds(owner, &substitutions)?;
+            for method in selected {
+                let function = self.instantiate_call(method, substitutions.clone())?;
+                if defining_derive { derive_exports.push(function); }
+            }
+            if !inherited.is_empty() {
+                let ty = implementation.trait_ty.unwrap();
+                let a::Type::Path(path) = self.source.types[ty].kind.clone() else { unreachable!(); };
+                let identity = self.trait_identity(receiver, &path, &substitutions, implementation.span)?;
+                let environment = self.trait_environment(receiver, &identity);
+                for method in inherited { self.instantiate_call(method, environment.clone())?; }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cleanup_calls(compiler: &Compiler<'_>, first: usize, calls: &mut BTreeSet<usize>) {
+    let mut pending = vec![first];
+    let mut seen = BTreeSet::<usize>::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        for (owner, function) in &compiler.destructors { if *owner == ty { calls.insert(*function); } }
+        match &compiler.types[ty].kind {
+            ir::TypeKind::Struct { fields, .. } => { for field in fields { pending.push(field.ty); } }
+            ir::TypeKind::Enum { variants, .. } => {
+                for variant in variants { for field in &variant.fields { pending.push(field.ty); } }
+            }
+            ir::TypeKind::Array { inner, len } => { if *len != 0usize { pending.push(*inner); } }
+            ir::TypeKind::Vec { inner } | ir::TypeKind::Box { inner }
+            | ir::TypeKind::Cell { inner } | ir::TypeKind::RefCell { inner } => pending.push(*inner),
+            // References and erased interfaces have their own advertised
+            // contracts; borrowed views do not acquire payload cleanup.
+            _ => (),
+        }
+    }
+}
+
+pub(super) fn verification_calls(compiler: &Compiler<'_>, index: usize) -> BTreeSet<usize> {
+    let function = &compiler.functions[index];
+    let mut calls = BTreeSet::<usize>::new();
+    for instruction in &function.body {
+        match &instruction.op {
+            ir::Op::Call { function, .. } => { calls.insert(*function); }
+            ir::Op::Drop { place } | ir::Op::DropIf { place } => {
+                if let Some(ty) = super::place_type(&compiler.types, function, place) {
+                    cleanup_calls(compiler, ty, &mut calls);
+                }
+            }
+            // Bind constructs an independently checked interface. Invoke and
+            // DynCall consume that interface's explicit advertised operation set.
+            _ => (),
+        }
+    }
+    calls
+}
+
+pub(super) fn check_abstract(compiler: &Compiler<'_>, roots: &BTreeSet<usize>, unknown: &BTreeSet<usize>) -> Result<()> {
+    for root in roots {
+        let Some(bound) = &compiler.functions[*root].authority else { continue; };
+        let mut pending = vec![*root];
+        let mut parents: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut seen = BTreeSet::<usize>::new();
+        seen.insert(*root);
+        let mut next = 0usize;
+        while next < pending.len() {
+            let function = pending[next];
+            next += 1usize;
+            if function != *root && compiler.functions[function].authority.is_some() { continue; }
+            if unknown.contains(&function) {
+                let mut reverse = vec![function];
+                let mut cursor = function;
+                while let Some(parent) = parents.get(&cursor) { reverse.push(*parent); cursor = *parent; }
+                let mut path = String::new();
+                while let Some(called) = reverse.pop() {
+                    if !path.is_empty() { path.push_str(" -> "); }
+                    path.push_str(&compiler.functions[called].name);
+                }
+                return Err(err(a::Span { file: bound.file, line: bound.line, column: bound.column,
+                    ..a::Span::default() }, "E_AUTHORITY", &format!(
+                    "function {} cannot prove declared authority through an abstract callee without an authority contract; call path: {path}",
+                    compiler.functions[*root].name)));
+            }
+            for called in verification_calls(compiler, function) {
+                if seen.insert(called) { parents.insert(called, function); pending.push(called); }
+            }
+        }
+    }
+    Ok(())
+}

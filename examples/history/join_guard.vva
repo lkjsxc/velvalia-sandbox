@@ -1,0 +1,416 @@
+//! Strict reader for live VVAJOIN1 envelopes. Never read evidence from objects.
+use super::objects::{Loaded, hex, parse_id, path_ok};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sha256::digest;
+
+struct Site { start: usize, end: usize, kind: u8, target: String }
+struct Decl {
+    kind: u8, parent: String, path: String, start: usize, end: usize,
+    descriptor: [u8; 32], complete: bool, sites: Vec<Site>,
+}
+struct Snapshot {
+    fingerprint: [u8; 32],
+    rows: BTreeMap<String, Decl>,
+    files: BTreeMap<String, usize>,
+}
+pub struct Replay {
+    before: Snapshot, after: Snapshot, operations: [u8; 32],
+    writes: BTreeSet<String>, supported: bool,
+}
+
+// Bounds come from the remaining frame and the rehashed source, never
+// capacity requests from the wire. Each count charges a minimum row size.
+fn byte(bytes: &[u8], at: &mut usize) -> Option<u8> {
+    if *at >= bytes.len() { return None; }
+    let value = bytes[*at]; *at += 1usize; Some(value)
+}
+fn word(bytes: &[u8], at: &mut usize) -> Option<usize> {
+    if bytes.len() - *at < 8usize { return None; }
+    let mut value = 0usize;
+    for n in 0usize..8usize { value |= (bytes[*at + n] as usize) << (n * 8usize); }
+    *at += 8usize; Some(value)
+}
+fn count(bytes: &[u8], at: &mut usize, width: usize) -> Option<usize> {
+    let n = word(bytes, at)?;
+    if n > (bytes.len() - *at) / width { return None; }
+    Some(n)
+}
+fn id(bytes: &[u8], at: &mut usize) -> Option<[u8; 32]> {
+    if bytes.len() - *at < 32usize { return None; }
+    let mut value = [0u8; 32];
+    value[..].copy_from_slice(&bytes[*at..*at + 32usize]);
+    *at += 32usize; Some(value)
+}
+fn field(bytes: &[u8], at: &mut usize) -> Option<String> {
+    let n = count(bytes, at, 1usize)?;
+    if n == 0usize { return None; }
+    let start = *at; *at += n;
+    String::from_utf8(bytes[start..*at].to_vec()).ok()
+}
+fn snapshot(bytes: &[u8], at: &mut usize, tree: &Loaded) -> Option<Snapshot> {
+    let start = *at;
+    let inputs = id(bytes, at)?;
+    let first = *at;
+    let mut files: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cursor = 0usize;
+    let n = count(bytes, at, 41usize)?;
+    if n > tree.revision.files.len() { return None; }
+    for _ in 0usize..n {
+        let path = field(bytes, at)?;
+        if !path_ok(path.as_bytes()) { return None; }
+        while cursor < tree.revision.files.len() && tree.revision.files[cursor].0.as_slice() != path.as_bytes() {
+            cursor += 1usize;
+        }
+        if cursor == tree.revision.files.len() || tree.revision.files[cursor].1 != id(bytes, at)? { return None; }
+        files.insert(path, cursor); cursor += 1usize;
+    }
+    id(bytes, at)?; // embedded inputs, covered by both identity and fingerprint
+    if !files.contains_key(&"main.vva".to_string()) || digest(&bytes[first..*at]) != inputs { return None; }
+    if bytes.len() - *at < 64usize { return None; }
+    parse_id(&bytes[*at..*at + 64usize])?; // checked meaning
+    *at += 64usize;
+    let mut rows: BTreeMap<String, Decl> = BTreeMap::new();
+    let mut previous = String::new();
+    let total = count(bytes, at, 149usize)?;
+    for _ in 0usize..total {
+        let identity = *at;
+        let key = field(bytes, at)?;
+        if key <= previous { return None; }
+        previous = key.clone();
+        let kind = byte(bytes, at)?;
+        if kind < 1u8 || kind > 3u8 || (kind == 2u8 && !key.starts_with("type@"))
+            || (kind != 2u8 && !key.starts_with("value@")) { return None; }
+        let parent = field(bytes, at)?;
+        let path = field(bytes, at)?;
+        let source = &tree.contents[*files.get(&path)?];
+        let location = *at;
+        let left = word(bytes, at)?; let right = word(bytes, at)?;
+        if left >= right || right > source.len() || digest(&source[left..right]) != id(bytes, at)? { return None; }
+        id(bytes, at)?; id(bytes, at)?; // canonical type and signature
+        // Source offsets may move when an unrelated declaration grows.
+        let mut data = bytes[identity..location].to_vec();
+        data.extend_from_slice(&bytes[location + 16usize..*at]);
+        let descriptor = digest(&data);
+        let coverage = byte(bytes, at)?;
+        if coverage > 1u8 { return None; }
+        let mut sites = Vec::new();
+        let mut last = 0usize;
+        let edges = count(bytes, at, 26usize)?;
+        if edges > right - left { return None; }
+        for _ in 0usize..edges {
+            let begin = word(bytes, at)?; let end = word(bytes, at)?;
+            let tag = byte(bytes, at)?;
+            if begin < last || begin >= end || end > right - left || tag < 1u8 || tag > 3u8 { return None; }
+            last = end;
+            let target = field(bytes, at)?;
+            sites.push(Site { start: begin, end, kind: tag, target });
+        }
+        rows.insert(key, Decl { kind, parent, path, start: left, end: right, descriptor, complete: coverage == 1u8, sites });
+    }
+    for (key, row) in &rows {
+        if row.kind == 3u8 {
+            let owner = rows.get(&row.parent)?;
+            if owner.kind != 1u8 || owner.path != row.path || row.start < owner.start || row.end > owner.end { return None; }
+        } else if row.parent != "crate" && rows.get(&row.parent)?.kind != 2u8 { return None; }
+        for site in &row.sites {
+            let target = rows.get(&site.target)?;
+            if target.kind != site.kind || (site.kind == 3u8 && target.parent != *key) { return None; }
+        }
+    }
+    Some(Snapshot { fingerprint: digest(&bytes[start..*at]), rows, files })
+}
+
+// A patch belongs to exactly one free function. A newly inserted declaration
+// may have surrounding whitespace. Imports, whole modules and ambiguous
+// changes cannot be silently treated as leaf edits.
+fn owner(snapshot: &Snapshot, path: &str, source: &[u8], mut left: usize, mut right: usize) -> Option<String> {
+    while left < right && source[left].is_ascii_whitespace() { left += 1usize; }
+    while right > left && source[right - 1usize].is_ascii_whitespace() { right -= 1usize; }
+    if left == right { return None; }
+    let mut found = None;
+    for (key, row) in &snapshot.rows {
+        if row.kind == 1u8 && row.path == path && row.start <= left && row.end >= right {
+            if found.is_some() { return None; }
+            found = Some(key.clone());
+        }
+    }
+    found
+}
+
+pub fn parse(raw: &[u8], request: &[u8], from: &Loaded, to: &Loaded) -> Option<Replay> {
+    if raw.len() < 40usize || !raw.starts_with(b"VVAJOIN1") { return None; }
+    let bytes = &raw[..raw.len() - 32usize];
+    if digest(bytes)[..] != raw[bytes.len()..] { return None; }
+    let mut at = 8usize;
+    if id(bytes, &mut at)? != digest(request) || field(bytes, &mut at)? != "main.vva"
+        || byte(bytes, &mut at)? != 1u8 || byte(bytes, &mut at)? != 0u8
+        || byte(bytes, &mut at)? != 0u8 || byte(bytes, &mut at)? != 0u8 { return None; }
+    let before = snapshot(bytes, &mut at, from)?;
+    let after = snapshot(bytes, &mut at, to)?;
+    let mut supported = true;
+    let mut writes: BTreeSet<String> = BTreeSet::new();
+    let first = at;
+    let ops = count(bytes, &mut at, 50usize)?;
+    if ops == 0usize { return None; }
+    for _ in 0usize..ops {
+        let kind = field(bytes, &mut at)?;
+        let key = field(bytes, &mut at)?;
+        id(bytes, &mut at)?;
+        if kind == "add-item" {
+            if key != "crate" && !before.rows.get(&key).is_some_and(|row| row.kind == 2u8) { supported = false; }
+        } else if matches!(kind.as_str(), "rename" | "replace-item" | "replace-body" | "insert-statements" | "replace-call") {
+            if kind != "replace-call" {
+                if !before.rows.get(&key).is_some_and(|row| row.kind == 1u8) { supported = false; }
+                writes.insert(key);
+            }
+        } else { supported = false; }
+    }
+    let operations = digest(&bytes[first..at]);
+    if from.revision.files.len() != to.revision.files.len() { return None; }
+    let patches = count(bytes, &mut at, 65usize)?;
+    if patches == 0usize { return None; }
+    let mut remaining = patches;
+    let mut next = field(bytes, &mut at)?;
+    for index in 0usize..from.revision.files.len() {
+        let (path, old) = &from.revision.files[index];
+        let (other, new) = &to.revision.files[index];
+        if path != other { return None; }
+        if next.as_bytes() != path.as_slice() {
+            if old != new { return None; }
+            continue;
+        }
+        if !before.files.contains_key(&next) || !after.files.contains_key(&next) { return None; }
+        let source = &from.contents[index]; let result = &to.contents[index];
+        let mut left = 0usize; let mut right = 0usize;
+        let mut previous = None;
+        while next.as_bytes() == path.as_slice() {
+            let start = word(bytes, &mut at)?; let end = word(bytes, &mut at)?;
+            let size = word(bytes, &mut at)?; let replacement = id(bytes, &mut at)?;
+            if start < left || end < start || end > source.len() || start - left > result.len() - right
+                || previous == Some((start, end)) { return None; }
+            previous = Some((start, end));
+            let begin = right + (start - left);
+            if source[left..start] != result[right..begin] || size > result.len() - begin
+                || digest(&result[begin..begin + size]) != replacement { return None; }
+            if start != end {
+                if let Some(key) = owner(&before, &next, source, start, end) { writes.insert(key); }
+                else { supported = false; }
+            }
+            if let Some(key) = owner(&after, &next, result, begin, begin + size) { writes.insert(key); }
+            else { supported = false; }
+            left = end; right = begin + size;
+            remaining -= 1usize;
+            next = if remaining == 0usize { String::new() } else { field(bytes, &mut at)? };
+        }
+        if source[left..] != result[right..] { return None; }
+    }
+    if remaining != 0usize || at != bytes.len() { return None; }
+    // Derive the protected set from both catalogs, independently of selectors.
+    for (key, row) in &after.rows {
+        if row.kind == 1u8 && !before.rows.get(key).is_some_and(|prior| prior.descriptor == row.descriptor) {
+            if !writes.contains(key) { supported = false; }
+            writes.insert(key.clone());
+        }
+    }
+    for (key, row) in &before.rows {
+        if row.kind == 1u8 && !after.rows.contains_key(key) && !writes.contains(key) { supported = false; }
+    }
+    Some(Replay { before, after, operations, writes, supported })
+}
+
+pub struct Conflict {
+    reason: String, side: String, owner: String, offset: usize, kind: u8,
+    expected: String, observed: String,
+}
+fn conflict(reason: &str, side: &str, owner: &str) -> Conflict {
+    Conflict { reason: reason.to_string(), side: side.to_string(), owner: owner.to_string(),
+        offset: 0usize, kind: 0u8, expected: String::new(), observed: String::new() }
+}
+pub fn unavailable() -> Conflict { conflict("EVIDENCE_UNAVAILABLE", "", "") }
+impl Conflict {
+    pub fn report(&self, base: &[u8; 32], current: &[u8; 32], stale: &[u8; 32], child: &[u8; 32],
+        first: &[u8], second: &[u8]) -> String {
+        let owner = std::json::stringify(&std::json::Value::String(self.owner.clone())).unwrap();
+        format!("{{\"policy\":\"join-guarded-v1\",\"base\":\"{}\",\"current\":\"{}\",\"stale\":\"{}\",\"child\":\"{}\",\"first\":\"{}\",\"second\":\"{}\",\"reason\":\"{}\",\"side\":\"{}\",\"owner\":{},\"offset\":{},\"kind\":{},\"expected\":\"{}\",\"observed\":\"{}\"}}\n",
+            hex(base), hex(current), hex(stale), hex(child), hex(&digest(first)), hex(&digest(second)),
+            self.reason, self.side, owner, self.offset, self.kind, self.expected, self.observed)
+    }
+}
+
+// Preserve known conflicts even when another changed owner is unsupported.
+// One deterministic witness, with a missing or changed target taking priority.
+fn rank(reason: &str) -> usize {
+    match reason { "TARGET_MISSING" => 0usize, "TARGET_CHANGED" => 1usize, "WRITE_CONFLICT" => 2usize, _ => 3usize }
+}
+fn record(found: &mut Option<Conflict>, value: Conflict) {
+    if let Some(old) = found.as_ref() {
+        if rank(&old.reason) <= rank(&value.reason) { return; }
+    }
+    *found = Some(value);
+}
+fn compare_side(author: &Replay, opposite: &Replay, child: &Snapshot, side: &str, found: &mut Option<Conflict>) {
+    for key in &author.writes {
+        if opposite.writes.contains(key) { record(found, conflict("WRITE_CONFLICT", side, key)); }
+        let Some(row) = author.after.rows.get(key) else {
+            if child.rows.contains_key(key) { record(found, conflict("WRITE_CONFLICT", side, key)); }
+            continue;
+        };
+        let Some(result) = child.rows.get(key) else {
+            record(found, conflict("WRITE_CONFLICT", side, key)); continue;
+        };
+        if row.kind != 1u8 || row.descriptor != result.descriptor {
+            record(found, conflict("WRITE_CONFLICT", side, key)); continue;
+        }
+        if !row.complete || !result.complete || row.sites.len() != result.sites.len() {
+            record(found, conflict("EVIDENCE_UNAVAILABLE", side, key));
+        }
+        for index in 0usize..row.sites.len() {
+            let site = &row.sites[index];
+            let Some(expected) = author.after.rows.get(&site.target) else { record(found, unavailable()); continue; };
+            let mut problem = conflict("TARGET_MISSING", side, key);
+            problem.offset = site.start; problem.kind = site.kind;
+            problem.expected = hex(&expected.descriptor);
+            if !child.rows.contains_key(&site.target) { record(found, problem); continue; }
+            if index >= result.sites.len() { record(found, unavailable()); continue; }
+            let actual = &result.sites[index];
+            let Some(observed) = child.rows.get(&actual.target) else { record(found, unavailable()); continue; };
+            problem.observed = hex(&observed.descriptor);
+            if actual.start != site.start || actual.end != site.end || actual.kind != site.kind
+                || site.target != actual.target || expected.descriptor != observed.descriptor
+                || (site.kind == 3u8 && expected.start - row.start != observed.start - result.start) {
+                problem.reason = "TARGET_CHANGED".to_string(); record(found, problem);
+            } else if opposite.writes.contains(&site.target) {
+                problem.reason = "WRITE_CONFLICT".to_string(); record(found, problem);
+            }
+        }
+    }
+}
+fn same_writes(a: &Replay, b: &Replay) -> bool {
+    if a.operations != b.operations || a.writes.len() != b.writes.len() { return false; }
+    for name in &a.writes { if !b.writes.contains(name) { return false; } }
+    true
+}
+pub fn compare(a: &Replay, b: &Replay, ab: &Replay, ba: &Replay) -> Option<Conflict> {
+    if a.before.fingerprint != b.before.fingerprint || a.after.fingerprint != ab.before.fingerprint
+        || b.after.fingerprint != ba.before.fingerprint || ab.after.fingerprint != ba.after.fingerprint {
+        return Some(unavailable());
+    }
+    let mut found = None;
+    if !a.supported || !b.supported || !ab.supported || !ba.supported
+        || !same_writes(a, ba) || !same_writes(b, ab) { record(&mut found, unavailable()); }
+    compare_side(a, b, &ab.after, "current", &mut found);
+    compare_side(b, a, &ba.after, "stale", &mut found);
+    found
+}
+
+fn example_snapshot(target: u8, complete: bool) -> Snapshot {
+    let mut rows = BTreeMap::new();
+    let mut sites = Vec::new();
+    for offset in [2usize, 8usize] {
+        sites.push(Site { start: offset, end: offset + 4usize, kind: 1u8, target: "value@norm".to_string() });
+    }
+    rows.insert("value@extra".to_string(), Decl { kind: 1u8, parent: "crate".to_string(),
+        path: "main.vva".to_string(), start: 0usize, end: 20usize, descriptor: [5u8; 32], complete, sites });
+    if target != 0u8 {
+        rows.insert("value@norm".to_string(), Decl { kind: 1u8, parent: "crate".to_string(),
+            path: "main.vva".to_string(), start: 21usize, end: 50usize, descriptor: [target; 32],
+            complete: true, sites: Vec::new() });
+    }
+    Snapshot { fingerprint: [target; 32], rows, files: BTreeMap::new() }
+}
+fn example_replay(before: u8, after: u8, complete: bool, write: &str) -> Replay {
+    let mut writes = BTreeSet::new();
+    if !write.is_empty() { writes.insert(write.to_string()); }
+    Replay { before: example_snapshot(before, complete), after: example_snapshot(after, complete),
+        operations: digest(write.as_bytes()), writes, supported: true }
+}
+#[test]
+fn direct_bindings_in_both_orders() {
+    let a = example_replay(1u8, 1u8, true, "value@extra");
+    for target in [1u8, 10u8, 0u8] {
+        let b = example_replay(1u8, target, true, "");
+        let ab = example_replay(1u8, target, true, "");
+        let ba = example_replay(target, target, true, "value@extra");
+        if target == 1u8 {
+            assert!(compare(&a, &b, &ab, &ba).is_none());
+            let partial = example_replay(1u8, 1u8, false, "value@extra");
+            assert!(compare(&partial, &b, &ab, &ba).unwrap().reason == "EVIDENCE_UNAVAILABLE");
+            let same = example_replay(1u8, 1u8, true, "value@norm");
+            assert!(compare(&a, &same, &same, &ba).unwrap().reason == "WRITE_CONFLICT");
+            let mut swapped = example_replay(1u8, 1u8, true, "");
+            swapped.after.rows.get_mut(&"value@extra".to_string()).unwrap().sites[1].start = 9usize;
+            assert!(compare(&a, &b, &swapped, &ba).unwrap().reason == "TARGET_CHANGED");
+        } else {
+            let expected = if target == 0u8 { "TARGET_MISSING" } else { "TARGET_CHANGED" };
+            let first = compare(&a, &b, &ab, &ba).unwrap();
+            let second = compare(&b, &a, &ba, &ab).unwrap();
+            assert!(first.reason == expected && first.side == "current" && first.offset == 2usize);
+            assert!(second.reason == expected && second.side == "stale" && second.offset == 2usize);
+            assert!(compare(&a, &b, &ab, &a).unwrap().reason == "EVIDENCE_UNAVAILABLE");
+        }
+    }
+}
+
+fn sample_word(out: &mut Vec<u8>, value: usize) {
+    for n in 0usize..8usize { out.push((value >> (8usize * n)) as u8); }
+}
+fn sample_field(out: &mut Vec<u8>, value: &[u8]) {
+    sample_word(out, value.len()); out.extend_from_slice(value);
+}
+fn sample_tree(source: &[u8]) -> Loaded {
+    Loaded { revision: super::objects::Revision { parents: Vec::new(),
+        files: vec![(b"main.vva"[..].to_vec(), digest(source))], requests: Vec::new() },
+        contents: vec![source.to_vec()], requests: Vec::new() }
+}
+fn sample_frame(out: &mut Vec<u8>, source: &[u8]) {
+    let mut files = Vec::new();
+    sample_word(&mut files, 1usize);
+    sample_field(&mut files, b"main.vva");
+    files.extend_from_slice(&digest(source));
+    files.extend_from_slice(&digest(b""));
+    out.extend_from_slice(&digest(&files)); out.extend_from_slice(&files);
+    out.extend_from_slice(hex(&digest(source)).as_bytes());
+    sample_word(out, 1usize);
+    sample_field(out, b"value@main"); out.push(1u8);
+    sample_field(out, b"crate"); sample_field(out, b"main.vva");
+    sample_word(out, 0usize); sample_word(out, source.len());
+    out.extend_from_slice(&digest(source)); out.extend_from_slice(&digest(b"fn() -> i64"));
+    out.extend_from_slice(&digest(b"fn main() -> i64 ")); out.push(1u8);
+    sample_word(out, 0usize);
+}
+fn sealed(bytes: &[u8]) -> Vec<u8> {
+    let mut result = bytes.to_vec(); result.extend_from_slice(&digest(bytes)); result
+}
+#[test]
+fn envelope_requires_full_plan_request_and_eof() {
+    let old = b"fn main() -> i64 { 1 }";
+    let new = b"fn main() -> i64 { 2 }";
+    let from = sample_tree(old); let to = sample_tree(new);
+    let mut out = b"VVAJOIN1"[..].to_vec();
+    out.extend_from_slice(&digest(b"edit")); sample_field(&mut out, b"main.vva");
+    out.extend_from_slice(&[1u8, 0u8, 0u8, 0u8]);
+    sample_frame(&mut out, old); sample_frame(&mut out, new);
+    let operations = out.len();
+    sample_word(&mut out, 1usize); sample_field(&mut out, b"replace-item");
+    sample_field(&mut out, b"value@main"); out.extend_from_slice(&digest(b"operation"));
+    sample_word(&mut out, 1usize); sample_field(&mut out, b"main.vva");
+    sample_word(&mut out, 0usize); sample_word(&mut out, old.len()); sample_word(&mut out, new.len());
+    out.extend_from_slice(&digest(new));
+    let valid = sealed(&out);
+    assert!(parse(&valid, b"edit", &from, &to).unwrap().supported);
+    assert!(parse(&valid, b"other", &from, &to).is_none());
+    assert!(parse(&valid, b"edit", &from, &from).is_none());
+    assert!(parse(&valid[..valid.len() - 1usize], b"edit", &from, &to).is_none());
+    assert!(parse(&sealed(&out[..out.len() - 1usize]), b"edit", &from, &to).is_none());
+    out.push(0u8);
+    assert!(parse(&sealed(&out), b"edit", &from, &to).is_none());
+    out.pop();
+    let mut other = out.clone();
+    other[7usize] = b'2';
+    assert!(parse(&sealed(&other), b"edit", &from, &to).is_none());
+    other = out.clone();
+    other[56usize] = 0u8;
+    assert!(parse(&sealed(&other), b"edit", &from, &to).is_none());
+    out[operations..operations + 8usize].copy_from_slice(&[255u8; 8]);
+    assert!(parse(&sealed(&out), b"edit", &from, &to).is_none());
+}

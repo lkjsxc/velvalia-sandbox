@@ -1,0 +1,1214 @@
+use crate::transformer;
+use std::collections::BTreeMap;
+
+pub struct Loaded {
+    pub model: transformer::Model,
+    pub tokenizer: Tokenizer,
+}
+
+pub struct Tokenizer {
+    pieces: Vec<Vec<u8>>,
+    scores: Vec<f32>,
+    types: Vec<i32>,
+    index: BTreeMap<Vec<u8>, usize>,
+    byte_ids: Vec<usize>,
+    bos: usize,
+    eos: usize,
+    unknown: usize,
+    max_piece: usize,
+    sentencepiece: bool,
+}
+
+struct TensorInfo {
+    name: String,
+    dimensions: Vec<usize>,
+    kind: u32,
+    offset: usize,
+    elements: usize,
+}
+
+enum Value {
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    Text(String),
+    Array(Vec<Value>),
+    Boolean(bool),
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+fn failure(at: usize, message: &str) -> String {
+    format!("gguf: byte {}: {}", at, message)
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], String> {
+        let end = match self.at.checked_add(count) {
+            Some(value) => value,
+            None => return Err(failure(self.at, "offset overflow")),
+        };
+        if end > self.bytes.len() {
+            return Err(failure(self.at, "truncated input"));
+        }
+        let start = self.at;
+        self.at = end;
+        Ok(&self.bytes[start..end])
+    }
+
+    fn byte(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        let bytes = self.take(2)?;
+        Ok((bytes[0] as u16) | ((bytes[1] as u16) << 8))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let bytes = self.take(4)?;
+        Ok((bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16) | ((bytes[3] as u32) << 24))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let bytes = self.take(8)?;
+        Ok((bytes[0] as u64) | ((bytes[1] as u64) << 8) | ((bytes[2] as u64) << 16) | ((bytes[3] as u64) << 24)
+            | ((bytes[4] as u64) << 32) | ((bytes[5] as u64) << 40) | ((bytes[6] as u64) << 48) | ((bytes[7] as u64) << 56))
+    }
+
+    fn usize(&mut self) -> Result<usize, String> {
+        let at = self.at;
+        let value = self.u64()?;
+        if value > (!0usize) as u64 {
+            return Err(failure(at, "integer does not fit usize"));
+        }
+        Ok(value as usize)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let at = self.at;
+        let length = self.u64()?;
+        if length > (self.bytes.len() as u64) {
+            return Err(failure(at, "string length exceeds the input"));
+        }
+        let bytes = self.take(length as usize)?;
+        match String::from_utf8(bytes.to_vec()) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(failure(at, "string is not UTF-8")),
+        }
+    }
+
+    fn float32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    fn float64(&mut self) -> Result<f64, String> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+}
+
+fn parse_value(cursor: &mut Cursor, kind: u32, depth: usize) -> Result<Value, String> {
+    if depth > 32 {
+        return Err(failure(cursor.at, "metadata nesting is too deep"));
+    }
+    match kind {
+        0 => Ok(Value::Unsigned(cursor.byte()? as u64)),
+        1 => Ok(Value::Signed(cursor.byte()? as i8 as i64)),
+        2 => Ok(Value::Unsigned(cursor.u16()? as u64)),
+        3 => Ok(Value::Signed(cursor.u16()? as i16 as i64)),
+        4 => Ok(Value::Unsigned(cursor.u32()? as u64)),
+        5 => Ok(Value::Signed(cursor.u32()? as i32 as i64)),
+        6 => Ok(Value::Float(cursor.float32()? as f64)),
+        7 => {
+            let at = cursor.at;
+            let value = cursor.byte()?;
+            if value > 1 {
+                return Err(failure(at, "invalid boolean"));
+            }
+            Ok(Value::Boolean(value == 1))
+        }
+        8 => Ok(Value::Text(cursor.string()?)),
+        9 => {
+            let element = cursor.u32()?;
+            let count = cursor.usize()?;
+            if count > cursor.bytes.len() - cursor.at {
+                return Err(failure(cursor.at, "array length exceeds the input"));
+            }
+            let mut values = Vec::new();
+            let mut index = 0usize;
+            while index < count {
+                values.push(parse_value(cursor, element, depth + 1)?);
+                index += 1;
+            }
+            Ok(Value::Array(values))
+        }
+        10 => Ok(Value::Unsigned(cursor.u64()?)),
+        11 => Ok(Value::Signed(cursor.u64()? as i64)),
+        12 => Ok(Value::Float(cursor.float64()?)),
+        _ => Err(failure(cursor.at, "unknown metadata value type")),
+    }
+}
+
+impl Value {
+    fn unsigned(&self) -> Option<u64> {
+        match self {
+            Value::Unsigned(value) => Some(*value),
+            Value::Signed(value) if *value >= 0 => Some(*value as u64),
+            _ => None,
+        }
+    }
+
+    fn signed(&self) -> Option<i64> {
+        match self {
+            Value::Signed(value) => Some(*value),
+            Value::Unsigned(value) if *value <= (0x7fff_ffff_ffff_ffffu64) => Some(*value as i64),
+            _ => None,
+        }
+    }
+
+    fn number(&self) -> Option<f64> {
+        match self {
+            Value::Float(value) => Some(*value),
+            Value::Unsigned(value) => Some(*value as f64),
+            Value::Signed(value) => Some(*value as f64),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Value::Text(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    fn array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(values) => Some(values.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+fn metadata_value<'a>(metadata: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
+    let mut index = 0usize;
+    while index < metadata.len() {
+        if metadata[index].0.as_str() == key {
+            return Some(&metadata[index].1);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn required_value<'a>(metadata: &'a [(String, Value)], key: &str) -> Result<&'a Value, String> {
+    match metadata_value(metadata, key) {
+        Some(value) => Ok(value),
+        None => Err(format!("gguf: missing metadata {}", key)),
+    }
+}
+
+fn required_usize(metadata: &[(String, Value)], key: &str) -> Result<usize, String> {
+    let value = required_value(metadata, key)?;
+    let number = match value.unsigned() {
+        Some(number) => number,
+        None => return Err(format!("gguf: metadata {} is not an unsigned integer", key)),
+    };
+    if number > (!0usize) as u64 {
+        return Err(format!("gguf: metadata {} does not fit usize", key));
+    }
+    Ok(number as usize)
+}
+
+fn optional_usize(metadata: &[(String, Value)], key: &str, default: usize) -> Result<usize, String> {
+    if metadata_value(metadata, key).is_none() {
+        return Ok(default);
+    }
+    required_usize(metadata, key)
+}
+
+fn required_number(metadata: &[(String, Value)], key: &str) -> Result<f32, String> {
+    match required_value(metadata, key)?.number() {
+        Some(value) => Ok(value as f32),
+        None => Err(format!("gguf: metadata {} is not numeric", key)),
+    }
+}
+
+fn optional_number(metadata: &[(String, Value)], key: &str, default: f32) -> Result<f32, String> {
+    if metadata_value(metadata, key).is_none() {
+        return Ok(default);
+    }
+    required_number(metadata, key)
+}
+
+fn required_text(metadata: &[(String, Value)], key: &str) -> Result<String, String> {
+    match required_value(metadata, key)?.text() {
+        Some(value) => Ok(value.to_string()),
+        None => Err(format!("gguf: metadata {} is not a string", key)),
+    }
+}
+
+fn optional_text(metadata: &[(String, Value)], key: &str, default: &str) -> Result<String, String> {
+    if metadata_value(metadata, key).is_none() {
+        return Ok(default.to_string());
+    }
+    required_text(metadata, key)
+}
+
+fn required_array<'a>(metadata: &'a [(String, Value)], key: &str) -> Result<&'a [Value], String> {
+    match required_value(metadata, key)?.array() {
+        Some(value) => Ok(value),
+        None => Err(format!("gguf: metadata {} is not an array", key)),
+    }
+}
+
+fn string_array(metadata: &[(String, Value)], key: &str) -> Result<Vec<String>, String> {
+    let values = required_array(metadata, key)?;
+    let mut result = Vec::new();
+    let mut index = 0usize;
+    while index < values.len() {
+        match values[index].text() {
+            Some(value) => result.push(value.to_string()),
+            None => return Err(format!("gguf: metadata {} contains a non-string", key)),
+        }
+        index += 1;
+    }
+    Ok(result)
+}
+
+fn number_array(metadata: &[(String, Value)], key: &str) -> Result<Vec<f32>, String> {
+    let values = required_array(metadata, key)?;
+    let mut result = Vec::new();
+    let mut index = 0usize;
+    while index < values.len() {
+        match values[index].number() {
+            Some(value) => result.push(value as f32),
+            None => return Err(format!("gguf: metadata {} contains a non-number", key)),
+        }
+        index += 1;
+    }
+    Ok(result)
+}
+
+fn integer_array(metadata: &[(String, Value)], key: &str) -> Result<Vec<i32>, String> {
+    let values = required_array(metadata, key)?;
+    let mut result = Vec::new();
+    let mut index = 0usize;
+    while index < values.len() {
+        match values[index].signed() {
+            Some(value) if value >= (-0x8000_0000i64) && value <= 0x7fff_ffffi64 => result.push(value as i32),
+            _ => return Err(format!("gguf: metadata {} contains an invalid integer", key)),
+        }
+        index += 1;
+    }
+    Ok(result)
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    if byte >= b'0' && byte <= b'9' {
+        Some(byte - b'0')
+    } else if byte >= b'a' && byte <= b'f' {
+        Some(byte - b'a' + 10)
+    } else if byte >= b'A' && byte <= b'F' {
+        Some(byte - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn byte_piece(piece: &[u8]) -> Option<u8> {
+    if piece.len() != 6 || piece[0] != b'<' || piece[1] != b'0' || piece[2] != b'x' || piece[5] != b'>' {
+        return None;
+    }
+    let high = hex(piece[3])?;
+    let low = hex(piece[4])?;
+    Some(high * 16 + low)
+}
+
+fn character_width(byte: u8) -> usize {
+    if byte < 0x80u8 {
+        1usize
+    } else if byte & 0xe0u8 == 0xc0u8 {
+        2usize
+    } else if byte & 0xf0u8 == 0xe0u8 {
+        3usize
+    } else if byte & 0xf8u8 == 0xf0u8 {
+        4usize
+    } else {
+        1usize
+    }
+}
+
+fn make_tokenizer(metadata: &[(String, Value)]) -> Result<Tokenizer, String> {
+    let model = required_text(metadata, "tokenizer.ggml.model")?;
+    let sentencepiece = model == "llama" || model == "replit";
+    if !sentencepiece {
+        return Err(format!("gguf: tokenizer model {} is not supported; expected llama or replit", model));
+    }
+    let names = string_array(metadata, "tokenizer.ggml.tokens")?;
+    if names.len() < 3 {
+        return Err("gguf: tokenizer vocabulary is too small".to_string());
+    }
+    let mut pieces: Vec<Vec<u8>> = Vec::new();
+    let mut index: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut byte_ids = vec![!0usize; 256];
+    let mut max_piece = 0usize;
+    let mut id = 0usize;
+    while id < names.len() {
+        let piece = names[id].as_bytes().to_vec();
+        if piece.len() > max_piece {
+            max_piece = piece.len();
+        }
+        if let Some(value) = byte_piece(piece.as_slice()) {
+            byte_ids[value as usize] = id;
+        }
+        if !index.contains_key(&piece) {
+            index.insert(piece.clone(), id);
+        }
+        pieces.push(piece);
+        id += 1;
+    }
+    let scores = if metadata_value(metadata, "tokenizer.ggml.scores").is_some() {
+        number_array(metadata, "tokenizer.ggml.scores")?
+    } else {
+        vec![0.0f32; pieces.len()]
+    };
+    if scores.len() != pieces.len() {
+        return Err("gguf: tokenizer scores and tokens have different lengths".to_string());
+    }
+    let types = if metadata_value(metadata, "tokenizer.ggml.token_type").is_some() {
+        integer_array(metadata, "tokenizer.ggml.token_type")?
+    } else {
+        vec![1i32; pieces.len()]
+    };
+    if types.len() != pieces.len() {
+        return Err("gguf: tokenizer types and tokens have different lengths".to_string());
+    }
+    let bos = optional_usize(metadata, "tokenizer.ggml.bos_token_id", 1)?;
+    let eos = optional_usize(metadata, "tokenizer.ggml.eos_token_id", 2)?;
+    let unknown = optional_usize(metadata, "tokenizer.ggml.unknown_token_id", 0)?;
+    if bos >= pieces.len() || eos >= pieces.len() || unknown >= pieces.len() {
+        return Err("gguf: special token id is outside the vocabulary".to_string());
+    }
+    Ok(Tokenizer { pieces, scores, types, index, byte_ids, bos, eos, unknown, max_piece, sentencepiece })
+}
+
+impl Tokenizer {
+    pub fn eos(&self) -> usize {
+        self.eos
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub fn encode(&self, text: &[u8], bos: bool) -> Result<Vec<usize>, String> {
+        if String::from_utf8(text.to_vec()).is_err() {
+            return Err("gguf: prompt is not UTF-8".to_string());
+        }
+        if text.is_empty() {
+            let mut result: Vec<usize> = Vec::new();
+            if bos {
+                result.push(self.bos);
+            }
+            return Ok(result);
+        }
+        let mut normalized: Vec<u8> = Vec::new();
+        if self.sentencepiece {
+            normalized.extend_from_slice("▁".as_bytes());
+        }
+        let mut at = 0usize;
+        while at < text.len() {
+            if self.sentencepiece && text[at] == b' ' {
+                normalized.extend_from_slice("▁".as_bytes());
+            } else {
+                normalized.push(text[at]);
+            }
+            at += 1;
+        }
+        let size = normalized.len();
+        let mut result: Vec<usize> = Vec::new();
+        if bos {
+            result.push(self.bos);
+        }
+        if size == 0 {
+            return Ok(result);
+        }
+        let mut best = vec![-1.0e30f64; size + 1];
+        let mut previous = vec![!0usize; size + 1];
+        let mut chosen = vec![!0usize; size + 1];
+        best[0] = 0.0f64;
+        let mut start = 0usize;
+        while start < size {
+            if start != 0 && previous[start] == !0usize {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            while end <= size && end - start <= self.max_piece {
+                let piece = normalized[start..end].to_vec();
+                if let Some(found) = self.index.get(&piece) {
+                    let id = *found;
+                    let kind = self.types[id];
+                    if kind != 2 && kind != 3 && kind != 5 && kind != 6 {
+                        let candidate = best[start] + self.scores[id] as f64;
+                        if candidate > best[end] {
+                            best[end] = candidate;
+                            previous[end] = start;
+                            chosen[end] = id;
+                        }
+                    }
+                }
+                end += 1;
+            }
+            let byte = normalized[start];
+            let id = self.byte_ids[byte as usize];
+            if id != !0usize {
+                let candidate = best[start] + self.scores[id] as f64 - 100.0f64;
+                if candidate > best[start + 1] {
+                    best[start + 1] = candidate;
+                    previous[start + 1] = start;
+                    chosen[start + 1] = id;
+                }
+            } else {
+                let mut width = character_width(byte);
+                if start + width > size {
+                    width = size - start;
+                }
+                let candidate = best[start] + self.scores[self.unknown] as f64 - 100.0f64;
+                if candidate > best[start + width] {
+                    best[start + width] = candidate;
+                    previous[start + width] = start;
+                    chosen[start + width] = self.unknown;
+                }
+            }
+            start += 1;
+        }
+        if previous[size] == !0usize {
+            return Err("gguf: tokenizer could not encode the prompt".to_string());
+        }
+        let mut reversed: Vec<usize> = Vec::new();
+        let mut at = size;
+        while at > 0 {
+            let id = chosen[at];
+            if id == !0usize {
+                return Err("gguf: invalid tokenizer backtrack".to_string());
+            }
+            reversed.push(id);
+            at = previous[at];
+        }
+        let mut index = reversed.len();
+        while index > 0 {
+            index -= 1;
+            result.push(reversed[index]);
+        }
+        Ok(result)
+    }
+
+    pub fn decode(&self, previous: usize, token: usize) -> Result<Vec<u8>, String> {
+        if token >= self.pieces.len() {
+            return Err(format!("gguf: token {} is outside the vocabulary", token));
+        }
+        let kind = self.types[token];
+        if kind == 2 || kind == 3 || kind == 5 {
+            return Ok(Vec::new());
+        }
+        let piece = self.pieces[token].as_slice();
+        if kind == 6 {
+            if let Some(value) = byte_piece(piece) {
+                return Ok(vec![value]);
+            }
+        }
+        let mut replaced: Vec<u8> = Vec::new();
+        let mut at = 0usize;
+        while at < piece.len() {
+            if self.sentencepiece && at + 3 <= piece.len() && piece[at] == 0xe2 && piece[at + 1] == 0x96 && piece[at + 2] == 0x81 {
+                replaced.push(b' ');
+                at += 3;
+            } else {
+                replaced.push(piece[at]);
+                at += 1;
+            }
+        }
+        if self.sentencepiece && previous == self.bos && !replaced.is_empty() && replaced[0] == b' ' {
+            replaced.remove(0);
+        }
+        Ok(replaced)
+    }
+}
+
+pub fn printable(piece: Vec<u8>) -> Vec<u8> {
+    if piece.len() == 1 {
+        let byte = piece[0];
+        let visible = byte >= 0x20 && byte < 0x7f;
+        let space = byte == b' ' || (byte >= 0x09 && byte <= 0x0d);
+        if !visible && !space {
+            return Vec::new();
+        }
+    }
+    piece
+}
+
+fn half(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000u16) as u32) << 16;
+    let exponent = (bits >> 10) & 0x1fu16;
+    let mantissa = bits & 0x03ffu16;
+    if exponent == 0 {
+        if mantissa == 0 {
+            return f32::from_bits(sign);
+        }
+        let value = (mantissa as f32) * 0.000000059604644775390625f32;
+        if sign == 0 { value } else { -value }
+    } else if exponent == 0x1fu16 {
+        f32::from_bits(sign | 0x7f80_0000u32 | ((mantissa as u32) << 13))
+    } else {
+        f32::from_bits(sign | (((exponent as u32) + 112) << 23) | ((mantissa as u32) << 13))
+    }
+}
+
+fn encoded_length(kind: u32, elements: usize) -> Result<usize, String> {
+    let block = match kind {
+        0 => return elements.checked_mul(4).ok_or("gguf: tensor byte length overflow".to_string()),
+        1 | 30 => return elements.checked_mul(2).ok_or("gguf: tensor byte length overflow".to_string()),
+        28 => return elements.checked_mul(8).ok_or("gguf: tensor byte length overflow".to_string()),
+        2 | 3 | 6 | 7 | 8 => 32usize,
+        14 => 256usize,
+        _ => return Err(format!("gguf: unsupported tensor type {}", kind)),
+    };
+    if elements % block != 0 {
+        return Err(format!("gguf: tensor with type {} has an incomplete quantization block", kind));
+    }
+    let bytes = match kind {
+        2 => 18usize,
+        3 => 20usize,
+        6 => 22usize,
+        7 => 24usize,
+        8 => 34usize,
+        14 => 210usize,
+        _ => return Err(format!("gguf: unsupported tensor type {}", kind)),
+    };
+    (elements / block).checked_mul(bytes).ok_or("gguf: tensor byte length overflow".to_string())
+}
+
+fn validate_shape(info: &TensorInfo, expected: &[usize]) -> Result<(), String> {
+    if info.dimensions.len() != expected.len() {
+        return Err(format!("gguf: tensor {} has the wrong rank", info.name));
+    }
+    let mut index = 0usize;
+    while index < expected.len() {
+        if info.dimensions[index] != expected[index] {
+            return Err(format!("gguf: tensor {} has the wrong shape", info.name));
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn find_tensor<'a>(tensors: &'a [TensorInfo], name: &str) -> Result<&'a TensorInfo, String> {
+    let mut index = 0usize;
+    while index < tensors.len() {
+        if tensors[index].name.as_str() == name {
+            return Ok(&tensors[index]);
+        }
+        index += 1;
+    }
+    Err(format!("gguf: missing tensor {}", name))
+}
+
+fn optional_tensor<'a>(tensors: &'a [TensorInfo], name: &str) -> Option<&'a TensorInfo> {
+    let mut index = 0usize;
+    while index < tensors.len() {
+        if tensors[index].name.as_str() == name {
+            return Some(&tensors[index]);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn copy_tensor(bytes: &[u8], data_start: usize, info: &TensorInfo, destination: &mut [f32]) -> Result<(), String> {
+    if destination.len() != info.elements {
+        return Err(format!("gguf: tensor {} has the wrong destination length", info.name));
+    }
+    let length = encoded_length(info.kind, info.elements)?;
+    let start = data_start.checked_add(info.offset).ok_or(format!("gguf: tensor {} offset overflow", info.name))?;
+    let end = start.checked_add(length).ok_or(format!("gguf: tensor {} end overflow", info.name))?;
+    if end > bytes.len() {
+        return Err(format!("gguf: tensor {} exceeds the input", info.name));
+    }
+    let source = &bytes[start..end];
+    match info.kind {
+        0 => {
+            let mut index = 0usize;
+            while index < info.elements {
+                let at = index * 4;
+                destination[index] = f32::from_le_bytes([source[at], source[at + 1], source[at + 2], source[at + 3]]);
+                index += 1;
+            }
+        }
+        1 => {
+            let mut index = 0usize;
+            while index < info.elements {
+                let at = index * 2;
+                destination[index] = half((source[at] as u16) | ((source[at + 1] as u16) << 8));
+                index += 1;
+            }
+        }
+        30 => {
+            let mut index = 0usize;
+            while index < info.elements {
+                let at = index * 2;
+                let bits = (source[at] as u32) | ((source[at + 1] as u32) << 8);
+                destination[index] = f32::from_bits(bits << 16);
+                index += 1;
+            }
+        }
+        28 => {
+            let mut index = 0usize;
+            while index < info.elements {
+                let at = index * 8;
+                let bits = (source[at] as u64) | ((source[at + 1] as u64) << 8) | ((source[at + 2] as u64) << 16) | ((source[at + 3] as u64) << 24)
+                    | ((source[at + 4] as u64) << 32) | ((source[at + 5] as u64) << 40) | ((source[at + 6] as u64) << 48) | ((source[at + 7] as u64) << 56);
+                destination[index] = f64::from_bits(bits) as f32;
+                index += 1;
+            }
+        }
+        2 | 3 | 6 | 7 => {
+            let block_size = if info.kind == 2 { 18usize } else if info.kind == 3 { 20usize } else if info.kind == 6 { 22usize } else { 24usize };
+            let mut block = 0usize;
+            while block < info.elements / 32 {
+                let base = block * block_size;
+                let delta = half((source[base] as u16) | ((source[base + 1] as u16) << 8));
+                let minimum = if info.kind == 3 || info.kind == 7 {
+                    half((source[base + 2] as u16) | ((source[base + 3] as u16) << 8))
+                } else {
+                    0.0f32
+                };
+                let high_at = if info.kind == 6 { base + 2 } else if info.kind == 7 { base + 4 } else { base };
+                let quant_at = if info.kind == 2 { base + 2 } else if info.kind == 3 { base + 4 } else if info.kind == 6 { base + 6 } else { base + 8 };
+                let high = if info.kind == 6 || info.kind == 7 {
+                    (source[high_at] as u32) | ((source[high_at + 1] as u32) << 8) | ((source[high_at + 2] as u32) << 16) | ((source[high_at + 3] as u32) << 24)
+                } else {
+                    0u32
+                };
+                let mut j = 0usize;
+                while j < 16 {
+                    let packed = source[quant_at + j];
+                    let mut low = (packed & 0x0fu8) as u32;
+                    let mut high_value = (packed >> 4) as u32;
+                    if info.kind == 6 || info.kind == 7 {
+                        low |= ((high >> (j as u32)) << 4) & 0x10u32;
+                        high_value |= (high >> ((j + 12) as u32)) & 0x10u32;
+                    }
+                    let first = if info.kind == 2 || info.kind == 6 { low as i32 - if info.kind == 2 { 8 } else { 16 } } else { low as i32 };
+                    let second = if info.kind == 2 || info.kind == 6 { high_value as i32 - if info.kind == 2 { 8 } else { 16 } } else { high_value as i32 };
+                    let first_value = first as f32 * delta;
+                    let second_value = second as f32 * delta;
+                    destination[block * 32 + j] = if info.kind == 3 || info.kind == 7 { first_value + minimum } else { first_value };
+                    destination[block * 32 + j + 16] = if info.kind == 3 || info.kind == 7 { second_value + minimum } else { second_value };
+                    j += 1;
+                }
+                block += 1;
+            }
+        }
+        8 => {
+            let mut block = 0usize;
+            while block < info.elements / 32 {
+                let base = block * 34;
+                let delta = half((source[base] as u16) | ((source[base + 1] as u16) << 8));
+                let mut j = 0usize;
+                while j < 32 {
+                    destination[block * 32 + j] = (source[base + 2 + j] as i8 as f32) * delta;
+                    j += 1;
+                }
+                block += 1;
+            }
+        }
+        14 => {
+            let mut block = 0usize;
+            while block < info.elements / 256 {
+                let base = block * 210;
+                let delta = half((source[base + 208] as u16) | ((source[base + 209] as u16) << 8));
+                let mut part = 0usize;
+                while part < 2 {
+                    let ql = base + part * 64;
+                    let qh = base + 128 + part * 32;
+                    let scales = base + 192 + part * 8;
+                    let output = block * 256 + part * 128;
+                    let mut l = 0usize;
+                    while l < 32 {
+                        let group = l / 16;
+                        let q1 = ((source[ql + l] & 0x0fu8) as u32 | (((source[qh + l] >> 0) & 3u8) as u32) << 4) as i32 - 32;
+                        let q2 = ((source[ql + l + 32] & 0x0fu8) as u32 | (((source[qh + l] >> 2) & 3u8) as u32) << 4) as i32 - 32;
+                        let q3 = ((source[ql + l] >> 4) as u32 | (((source[qh + l] >> 4) & 3u8) as u32) << 4) as i32 - 32;
+                        let q4 = ((source[ql + l + 32] >> 4) as u32 | (((source[qh + l] >> 6) & 3u8) as u32) << 4) as i32 - 32;
+                        destination[output + l] = (delta * (source[scales + group] as i8 as f32)) * q1 as f32;
+                        destination[output + l + 32] = (delta * (source[scales + group + 2] as i8 as f32)) * q2 as f32;
+                        destination[output + l + 64] = (delta * (source[scales + group + 4] as i8 as f32)) * q3 as f32;
+                        destination[output + l + 96] = (delta * (source[scales + group + 6] as i8 as f32)) * q4 as f32;
+                        l += 1;
+                    }
+                    part += 1;
+                }
+                block += 1;
+            }
+        }
+        _ => return Err(format!("gguf: unsupported tensor type {}", info.kind)),
+    }
+    Ok(())
+}
+
+fn copy_named(bytes: &[u8], data_start: usize, tensors: &[TensorInfo], name: &str, expected: &[usize], destination: &mut [f32]) -> Result<(), String> {
+    let info = find_tensor(tensors, name)?;
+    validate_shape(info, expected)?;
+    copy_tensor(bytes, data_start, info, destination)
+}
+
+fn product2(left: usize, right: usize) -> Result<usize, String> {
+    left.checked_mul(right).ok_or("gguf: model dimension overflow".to_string())
+}
+
+fn product3(first: usize, second: usize, third: usize) -> Result<usize, String> {
+    product2(product2(first, second)?, third)
+}
+
+fn reserve(offset: &mut usize, count: usize) -> Result<usize, String> {
+    let start = *offset;
+    *offset = start.checked_add(count).ok_or("gguf: model byte size overflow".to_string())?;
+    Ok(start)
+}
+
+fn align(value: usize, alignment: usize) -> Result<usize, String> {
+    let remainder = value % alignment;
+    if remainder == 0 {
+        Ok(value)
+    } else {
+        value.checked_add(alignment - remainder).ok_or("gguf: alignment overflow".to_string())
+    }
+}
+
+fn positive_finite(value: f32) -> bool {
+    value > 0.0f32 && value.to_bits() & 0x7f80_0000u32 != 0x7f80_0000u32
+}
+
+pub fn load(bytes: &[u8]) -> Result<Loaded, String> {
+    if bytes.len() < 24 || bytes[0] != b'G' || bytes[1] != b'G' || bytes[2] != b'U' || bytes[3] != b'F' {
+        return Err("gguf: invalid magic or truncated header".to_string());
+    }
+    let mut cursor = Cursor { bytes, at: 4 };
+    let version = cursor.u32()?;
+    if version != 2 && version != 3 {
+        return Err(format!("gguf: unsupported version {}", version));
+    }
+    let tensor_count = cursor.usize()?;
+    let metadata_count = cursor.usize()?;
+    if metadata_count > bytes.len() - cursor.at {
+        return Err(failure(cursor.at, "metadata count exceeds the input"));
+    }
+    let mut metadata: Vec<(String, Value)> = Vec::new();
+    let mut metadata_index = 0usize;
+    while metadata_index < metadata_count {
+        let key = cursor.string()?;
+        if metadata_value(&metadata, key.as_str()).is_some() {
+            return Err(format!("gguf: duplicate metadata {}", key));
+        }
+        let kind = cursor.u32()?;
+        let value = parse_value(&mut cursor, kind, 0)?;
+        metadata.push((key, value));
+        metadata_index += 1;
+    }
+    let architecture = required_text(&metadata, "general.architecture")?;
+    if architecture != "llama" {
+        return Err(format!("gguf: architecture {} is not supported; expected llama", architecture));
+    }
+    let alignment = optional_usize(&metadata, "general.alignment", 32)?;
+    if alignment < 8 || alignment % 8 != 0 {
+        return Err("gguf: general.alignment must be a nonzero multiple of eight".to_string());
+    }
+    if tensor_count > bytes.len() - cursor.at {
+        return Err(failure(cursor.at, "tensor count exceeds the input"));
+    }
+    let mut tensors: Vec<TensorInfo> = Vec::new();
+    let mut tensor_index = 0usize;
+    while tensor_index < tensor_count {
+        let name = cursor.string()?;
+        if optional_tensor(&tensors, name.as_str()).is_some() {
+            return Err(format!("gguf: duplicate tensor {}", name));
+        }
+        let rank = cursor.u32()? as usize;
+        if rank == 0 || rank > 4 {
+            return Err(format!("gguf: tensor {} has invalid rank {}", name, rank));
+        }
+        let mut dimensions: Vec<usize> = Vec::new();
+        let mut elements = 1usize;
+        let mut dimension_index = 0usize;
+        while dimension_index < rank {
+            let dimension = cursor.usize()?;
+            if dimension == 0 {
+                return Err(format!("gguf: tensor {} has a zero dimension", name));
+            }
+            elements = elements.checked_mul(dimension).ok_or(format!("gguf: tensor {} element count overflow", name))?;
+            dimensions.push(dimension);
+            dimension_index += 1;
+        }
+        let kind = cursor.u32()?;
+        let offset = cursor.usize()?;
+        if offset % alignment != 0 {
+            return Err(format!("gguf: tensor {} offset is not aligned", name));
+        }
+        let block = match kind {
+            2 | 3 | 6 | 7 | 8 => 32usize,
+            14 => 256usize,
+            _ => 1usize,
+        };
+        if dimensions[0] % block != 0 {
+            return Err(format!("gguf: tensor {} row length is not compatible with its quantization block", name));
+        }
+        encoded_length(kind, elements)?;
+        tensors.push(TensorInfo { name, dimensions, kind, offset, elements });
+        tensor_index += 1;
+    }
+    let data_start = align(cursor.at, alignment)?;
+    if data_start > bytes.len() {
+        return Err(failure(cursor.at, "tensor data starts beyond the input"));
+    }
+    let mut index = 0usize;
+    while index < tensors.len() {
+        let info = &tensors[index];
+        let length = encoded_length(info.kind, info.elements)?;
+        let start = data_start.checked_add(info.offset).ok_or(format!("gguf: tensor {} offset overflow", info.name))?;
+        let end = start.checked_add(length).ok_or(format!("gguf: tensor {} end overflow", info.name))?;
+        if end > bytes.len() {
+            return Err(format!("gguf: tensor {} exceeds the input", info.name));
+        }
+        index += 1;
+    }
+
+    let tokenizer = make_tokenizer(&metadata)?;
+    let vocab_size = tokenizer.vocab_size();
+    let dim = required_usize(&metadata, "llama.embedding_length")?;
+    let hidden_dim = required_usize(&metadata, "llama.feed_forward_length")?;
+    let n_layers = required_usize(&metadata, "llama.block_count")?;
+    let n_heads = required_usize(&metadata, "llama.attention.head_count")?;
+    let n_kv_heads = optional_usize(&metadata, "llama.attention.head_count_kv", n_heads)?;
+    let seq_len = required_usize(&metadata, "llama.context_length")?;
+    if dim == 0 || hidden_dim == 0 || n_layers == 0 || n_heads == 0 || n_kv_heads == 0 || seq_len == 0 {
+        return Err("gguf: model dimensions must be positive".to_string());
+    }
+    if dim % n_heads != 0 || n_heads % n_kv_heads != 0 {
+        return Err("gguf: attention heads do not divide the model dimension".to_string());
+    }
+    let head_size = dim / n_heads;
+    if head_size == 0 || head_size % 2 != 0 {
+        return Err("gguf: head size must be positive and even".to_string());
+    }
+    let rope_dimensions = optional_usize(&metadata, "llama.rope.dimension_count", head_size)?;
+    if rope_dimensions != head_size {
+        return Err("gguf: partial rotary embeddings are not supported".to_string());
+    }
+    if metadata_value(&metadata, "llama.attention.key_length").is_some() && required_usize(&metadata, "llama.attention.key_length")? != head_size {
+        return Err("gguf: separate key head lengths are not supported".to_string());
+    }
+    if metadata_value(&metadata, "llama.attention.value_length").is_some() && required_usize(&metadata, "llama.attention.value_length")? != head_size {
+        return Err("gguf: separate value head lengths are not supported".to_string());
+    }
+    let kv_dim = product2(head_size, n_kv_heads)?;
+    let rope_theta = optional_number(&metadata, "llama.rope.freq_base", 10000.0f32)?;
+    let norm_epsilon = optional_number(&metadata, "llama.attention.layer_norm_rms_epsilon", 0.00001f32)?;
+    let scaling_type = optional_text(&metadata, "llama.rope.scaling.type", "none")?;
+    if scaling_type != "none" && scaling_type != "linear" {
+        return Err(format!("gguf: RoPE scaling {} is not supported", scaling_type));
+    }
+    let linear_scale = optional_number(&metadata, "llama.rope.scale_linear", 1.0f32)?;
+    let scaling_factor = optional_number(&metadata, "llama.rope.scaling.factor", 1.0f32)?;
+    let rope_scale = if scaling_type == "linear" { scaling_factor } else { linear_scale };
+    if !positive_finite(rope_theta) || !positive_finite(rope_scale) || !positive_finite(norm_epsilon) {
+        return Err("gguf: RoPE and normalization parameters must be positive and finite".to_string());
+    }
+    let config = transformer::Config {
+        dim,
+        hidden_dim,
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        vocab_size,
+        seq_len,
+        head_size,
+        kv_dim,
+        rope_theta,
+        rope_scale,
+        norm_epsilon,
+    };
+    product2(n_heads, seq_len)?;
+    product3(n_layers, seq_len, kv_dim)?;
+    let embedding_info = find_tensor(&tensors, "token_embd.weight")?;
+    validate_shape(embedding_info, &[dim, vocab_size])?;
+    let output_info = optional_tensor(&tensors, "output.weight");
+    if let Some(info) = output_info {
+        validate_shape(info, &[dim, vocab_size])?;
+    }
+    let shared = output_info.is_none();
+
+    let embedding_elements = product2(vocab_size, dim)?;
+    let layer_norm_elements = product2(n_layers, dim)?;
+    let qq_elements = product3(n_layers, dim, dim)?;
+    let kv_elements = product3(n_layers, kv_dim, dim)?;
+    let gate_elements = product3(n_layers, hidden_dim, dim)?;
+    let down_elements = product3(n_layers, dim, hidden_dim)?;
+    let rope_elements = product2(seq_len, head_size)?;
+    let mut total = 0usize;
+    let embedding = reserve(&mut total, embedding_elements)?;
+    let attention_norm = reserve(&mut total, layer_norm_elements)?;
+    let wq = reserve(&mut total, qq_elements)?;
+    let wk = reserve(&mut total, kv_elements)?;
+    let wv = reserve(&mut total, kv_elements)?;
+    let wo = reserve(&mut total, qq_elements)?;
+    let ffn_norm = reserve(&mut total, layer_norm_elements)?;
+    let w1 = reserve(&mut total, gate_elements)?;
+    let w2 = reserve(&mut total, down_elements)?;
+    let w3 = reserve(&mut total, gate_elements)?;
+    let final_norm = reserve(&mut total, dim)?;
+    let _legacy_rope = reserve(&mut total, rope_elements)?;
+    let unshared_classifier = reserve(&mut total, 0usize)?;
+    let classifier = if shared { embedding } else { unshared_classifier };
+    if !shared {
+        reserve(&mut total, embedding_elements)?;
+    }
+    let mut data = vec![0.0f32; total];
+    copy_named(bytes, data_start, &tensors, "token_embd.weight", &[dim, vocab_size], &mut data[embedding..embedding + embedding_elements])?;
+    let mut layer = 0usize;
+    while layer < n_layers {
+        let prefix = format!("blk.{}", layer);
+        let attention_name = format!("{}.attn_norm.weight", prefix);
+        let q_name = format!("{}.attn_q.weight", prefix);
+        let k_name = format!("{}.attn_k.weight", prefix);
+        let v_name = format!("{}.attn_v.weight", prefix);
+        let o_name = format!("{}.attn_output.weight", prefix);
+        let ffn_norm_name = format!("{}.ffn_norm.weight", prefix);
+        let gate_name = format!("{}.ffn_gate.weight", prefix);
+        let down_name = format!("{}.ffn_down.weight", prefix);
+        let up_name = format!("{}.ffn_up.weight", prefix);
+        let norm_at = attention_norm + layer * dim;
+        let q_at = wq + layer * dim * dim;
+        let k_at = wk + layer * kv_dim * dim;
+        let v_at = wv + layer * kv_dim * dim;
+        let o_at = wo + layer * dim * dim;
+        let ffn_norm_at = ffn_norm + layer * dim;
+        let gate_at = w1 + layer * hidden_dim * dim;
+        let down_at = w2 + layer * dim * hidden_dim;
+        let up_at = w3 + layer * hidden_dim * dim;
+        copy_named(bytes, data_start, &tensors, attention_name.as_str(), &[dim], &mut data[norm_at..norm_at + dim])?;
+        copy_named(bytes, data_start, &tensors, q_name.as_str(), &[dim, dim], &mut data[q_at..q_at + dim * dim])?;
+        copy_named(bytes, data_start, &tensors, k_name.as_str(), &[dim, kv_dim], &mut data[k_at..k_at + kv_dim * dim])?;
+        copy_named(bytes, data_start, &tensors, v_name.as_str(), &[dim, kv_dim], &mut data[v_at..v_at + kv_dim * dim])?;
+        copy_named(bytes, data_start, &tensors, o_name.as_str(), &[dim, dim], &mut data[o_at..o_at + dim * dim])?;
+        copy_named(bytes, data_start, &tensors, ffn_norm_name.as_str(), &[dim], &mut data[ffn_norm_at..ffn_norm_at + dim])?;
+        copy_named(bytes, data_start, &tensors, gate_name.as_str(), &[dim, hidden_dim], &mut data[gate_at..gate_at + hidden_dim * dim])?;
+        copy_named(bytes, data_start, &tensors, down_name.as_str(), &[hidden_dim, dim], &mut data[down_at..down_at + dim * hidden_dim])?;
+        copy_named(bytes, data_start, &tensors, up_name.as_str(), &[dim, hidden_dim], &mut data[up_at..up_at + hidden_dim * dim])?;
+        layer += 1;
+    }
+    copy_named(bytes, data_start, &tensors, "output_norm.weight", &[dim], &mut data[final_norm..final_norm + dim])?;
+    if let Some(info) = output_info {
+        copy_tensor(bytes, data_start, info, &mut data[classifier..classifier + embedding_elements])?;
+    }
+    let weights = transformer::Weights {
+        data,
+        embedding,
+        attention_norm,
+        wq,
+        wk,
+        wv,
+        wo,
+        ffn_norm,
+        w1,
+        w2,
+        w3,
+        final_norm,
+        classifier,
+    };
+    let state = transformer::make_state(&config);
+    drop(metadata);
+    Ok(Loaded { model: transformer::Model { config, weights, state }, tokenizer })
+}
+
+fn test_u16(output: &mut Vec<u8>, value: u16) {
+    output.push(value as u8);
+    output.push((value >> 8) as u8);
+}
+
+fn test_u32(output: &mut Vec<u8>, value: u32) {
+    output.push(value as u8);
+    output.push((value >> 8) as u8);
+    output.push((value >> 16) as u8);
+    output.push((value >> 24) as u8);
+}
+
+fn test_u64(output: &mut Vec<u8>, value: u64) {
+    let mut index = 0usize;
+    while index < 8 {
+        output.push((value >> (index * 8)) as u8);
+        index += 1;
+    }
+}
+
+fn decode_test(kind: u32, raw: Vec<u8>, elements: usize) -> Vec<f32> {
+    let info = TensorInfo { name: "test".to_string(), dimensions: vec![elements], kind, offset: 0usize, elements };
+    let mut output = vec![0.0f32; elements];
+    copy_tensor(raw.as_slice(), 0usize, &info, output.as_mut_slice()).unwrap();
+    output
+}
+
+#[test]
+fn floating_point_formats_preserve_values() {
+    assert!(half(0x3c00u16).to_bits() == 0x3f80_0000u32);
+    assert!(half(0xc000u16).to_bits() == 0xc000_0000u32);
+    assert!(half(0x0001u16).to_bits() == 0x3380_0000u32);
+    assert!(half(0x8001u16).to_bits() == 0xb380_0000u32);
+    assert!(half(0x7c01u16).to_bits() == 0x7f80_2000u32);
+    let mut raw = Vec::new();
+    test_u32(&mut raw, 0x3f80_0000u32);
+    test_u32(&mut raw, 0xc000_0000u32);
+    let output = decode_test(0, raw, 2);
+    assert!(output[0].to_bits() == 0x3f80_0000u32 && output[1].to_bits() == 0xc000_0000u32);
+    let mut raw = Vec::new();
+    test_u16(&mut raw, 0x3c00u16);
+    test_u16(&mut raw, 0xc000u16);
+    let output = decode_test(1, raw, 2);
+    assert!(output[0].to_bits() == 0x3f80_0000u32 && output[1].to_bits() == 0xc000_0000u32);
+    let mut raw = Vec::new();
+    test_u16(&mut raw, 0x3f80u16);
+    test_u16(&mut raw, 0xc000u16);
+    let output = decode_test(30, raw, 2);
+    assert!(output[0].to_bits() == 0x3f80_0000u32 && output[1].to_bits() == 0xc000_0000u32);
+    let mut raw = Vec::new();
+    test_u64(&mut raw, 0x3ff8_0000_0000_0000u64);
+    test_u64(&mut raw, 0xc000_0000_0000_0000u64);
+    let output = decode_test(28, raw, 2);
+    assert!(output[0].to_bits() == 0x3fc0_0000u32 && output[1].to_bits() == 0xc000_0000u32);
+}
+
+#[test]
+fn q4_blocks_use_split_nibbles() {
+    let mut raw = vec![0u8; 18];
+    raw[1] = 0x38u8;
+    let mut j = 0usize;
+    while j < 16 {
+        raw[2 + j] = (j as u8) | ((15 - j) as u8) << 4;
+        j += 1;
+    }
+    let output = decode_test(2, raw, 32);
+    j = 0;
+    while j < 16 {
+        assert!(output[j] == (j as i32 - 8) as f32 * 0.5f32);
+        assert!(output[j + 16] == (7 - j as i32) as f32 * 0.5f32);
+        j += 1;
+    }
+    let mut raw = vec![0u8; 20];
+    raw[1] = 0x38u8;
+    raw[3] = 0xbcu8;
+    j = 0;
+    while j < 16 {
+        raw[4 + j] = (j as u8) | ((15 - j) as u8) << 4;
+        j += 1;
+    }
+    let output = decode_test(3, raw, 32);
+    j = 0;
+    while j < 16 {
+        assert!(output[j] == j as f32 * 0.5f32 - 1.0f32);
+        assert!(output[j + 16] == (15 - j) as f32 * 0.5f32 - 1.0f32);
+        j += 1;
+    }
+}
+
+#[test]
+fn q5_and_q8_blocks_include_high_bits_and_signs() {
+    let mut raw = vec![0u8; 22];
+    raw[1] = 0x38u8;
+    raw[2] = 0x01u8;
+    raw[4] = 0x01u8;
+    let mut j = 0usize;
+    while j < 16 {
+        raw[6 + j] = (j as u8) | ((15 - j) as u8) << 4;
+        j += 1;
+    }
+    let output = decode_test(6, raw, 32);
+    j = 0;
+    while j < 16 {
+        let low = j as u32 | if j == 0 { 0x10u32 } else { 0u32 };
+        let high = (15 - j) as u32 | if j == 0 { 0x10u32 } else { 0u32 };
+        assert!(output[j] == (low as i32 - 16) as f32 * 0.5f32);
+        assert!(output[j + 16] == (high as i32 - 16) as f32 * 0.5f32);
+        j += 1;
+    }
+    let mut raw = vec![0u8; 24];
+    raw[1] = 0x38u8;
+    raw[3] = 0xbcu8;
+    raw[4] = 0x01u8;
+    raw[6] = 0x01u8;
+    j = 0;
+    while j < 16 {
+        raw[8 + j] = (j as u8) | ((15 - j) as u8) << 4;
+        j += 1;
+    }
+    let output = decode_test(7, raw, 32);
+    j = 0;
+    while j < 16 {
+        let low = j as u32 | if j == 0 { 0x10u32 } else { 0u32 };
+        let high = (15 - j) as u32 | if j == 0 { 0x10u32 } else { 0u32 };
+        assert!(output[j] == low as f32 * 0.5f32 - 1.0f32);
+        assert!(output[j + 16] == high as f32 * 0.5f32 - 1.0f32);
+        j += 1;
+    }
+    let mut raw = vec![0u8; 34];
+    raw[1] = 0x38u8;
+    j = 0;
+    while j < 32 {
+        raw[2 + j] = (j as i8 - 16) as u8;
+        j += 1;
+    }
+    let output = decode_test(8, raw, 32);
+    j = 0;
+    while j < 32 {
+        assert!(output[j] == (j as i32 - 16) as f32 * 0.5f32);
+        j += 1;
+    }
+}
+
+#[test]
+fn unknown_codepoints_use_the_unknown_token() {
+    let pieces = vec![b"<unk>"[..].to_vec(), b"<s>"[..].to_vec(), b"</s>"[..].to_vec(), vec![0xe2u8, 0x96, 0x81], b"a"[..].to_vec()];
+    let mut index: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut id = 0usize;
+    while id < pieces.len() {
+        index.insert(pieces[id].clone(), id);
+        id += 1;
+    }
+    let tokenizer = Tokenizer {
+        pieces,
+        scores: vec![0.0f32; 5],
+        types: vec![2i32, 3, 3, 1, 1],
+        index,
+        byte_ids: vec![!0usize; 256],
+        bos: 1usize,
+        eos: 2usize,
+        unknown: 0usize,
+        max_piece: 3usize,
+        sentencepiece: true,
+    };
+    let tokens = tokenizer.encode("a☃".as_bytes(), true).unwrap();
+    assert!(tokens == vec![1usize, 3, 4, 0]);
+}
+
+#[test]
+fn malformed_blocks_and_types_are_refused() {
+    assert!(encoded_length(2, 31).is_err());
+    assert!(encoded_length(14, 255).is_err());
+    assert!(encoded_length(99, 32).is_err());
+    let info = TensorInfo { name: "short".to_string(), dimensions: vec![32usize], kind: 2, offset: 0usize, elements: 32 };
+    let mut output = vec![0.0f32; 32];
+    assert!(copy_tensor(&[0u8; 17], 0usize, &info, output.as_mut_slice()).is_err());
+}

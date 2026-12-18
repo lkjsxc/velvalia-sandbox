@@ -1,0 +1,456 @@
+// The broker owns directory descriptors from their initial World acquisition.
+// Path effects keep the same inode and never reopen an authority by ambient path.
+use crate::x86::*;
+
+use super::broker::{allocate, check_fd, empty, REQUEST, SCRATCH};
+
+fn syscall(a: &mut Assembler, number: u64) {
+    a.immediate(R11, number); a.store(BP, super::broker::LAST_OPERATION, R11);
+    super::syscall(a, number);
+}
+
+fn path(a: &mut Assembler, invalid: Label, name: bool) {
+    // SI/D is an exact NUL-terminated byte slice. Mutation names are basenames.
+    a.test(D, true);
+    a.condition(4, invalid);
+    a.lea(R8, D, -1);
+    if name {
+        a.test(R8, true);
+        a.condition(4, invalid);
+    }
+    a.mov(R9, SI);
+    a.rr(0x01, R9, R8, true);
+    a.load_width(A, R9, 0, 1, false);
+    a.test(A, false);
+    a.condition(5, invalid);
+    a.mov(R9, SI);
+    let next = a.label();
+    let done = a.label();
+    a.bind(next);
+    a.test(R8, true);
+    a.condition(4, done);
+    a.load_width(A, R9, 0, 1, false);
+    a.test(A, false);
+    a.condition(4, invalid);
+    if name {
+        a.immediate(C, b'/' as u64);
+        a.compare(A, C);
+        a.condition(4, invalid);
+    }
+    a.lea(R9, R9, 1);
+    a.lea(R8, R8, -1);
+    a.jump(next);
+    a.bind(done);
+    if name {
+        let valid = a.label();
+        a.load_width(A, SI, 0, 1, false);
+        a.immediate(C, b'.' as u64);
+        a.compare(A, C);
+        a.condition(5, valid);
+        a.immediate(A, 2);
+        a.compare(D, A);
+        a.condition(4, invalid);
+        a.immediate(A, 3);
+        a.compare(D, A);
+        a.condition(5, valid);
+        a.load_width(A, SI, 1, 1, false);
+        a.compare(A, C);
+        a.condition(4, invalid);
+        a.bind(valid);
+    }
+}
+
+pub(super) fn emit(a: &mut Assembler, labels: &[Label], reply: Label, invalid: Label, bad: Label, beneath: Label) {
+    for index in 0usize..3usize {
+        a.bind(labels[index]);
+        if index != 0 {
+            a.load(DI, BP, REQUEST + 8);
+            check_fd(a, DI, bad);
+        }
+        a.mov(SI, R14);
+        a.mov(D, R15);
+        path(a, invalid, false);
+        if index == 0 {
+            let ambient = a.label();
+            let ambient_file = a.label();
+            let grant = a.label();
+            let done = a.label();
+            a.load(C, BP, REQUEST + 8);
+            a.test(C, true);
+            a.condition(4, ambient);
+            a.immediate(A, 2);
+            a.compare(C, A);
+            a.condition(4, ambient_file);
+            a.immediate(A, 1);
+            a.compare(C, A);
+            a.condition(4, grant);
+            a.jump(invalid);
+            a.bind(ambient_file);
+            // World.open_executable: ordinary host resolution, like an ambient root.
+            a.immediate(DI, (-100i64) as u64);
+            a.immediate(D, 0x80000); // O_RDONLY | O_CLOEXEC.
+            a.immediate(R10, 0);
+            syscall(a, 257);
+            a.jump(done);
+            a.bind(grant);
+            a.immediate(R11, 257);
+            a.store(BP, super::broker::LAST_OPERATION, R11);
+            a.lea(SP, SP, -ROOT_PATH_BYTES);
+            a.mov(R9, SP);
+            open_directory_grant(a);
+            a.lea(SP, SP, ROOT_PATH_BYTES);
+            a.jump(done);
+            a.bind(ambient);
+            a.immediate(DI, (-100i64) as u64);
+            a.immediate(D, 0x290000); // O_PATH | O_DIRECTORY | O_CLOEXEC.
+            a.immediate(R10, 0);
+            syscall(a, 257);
+            a.bind(done);
+        } else {
+            a.immediate(A, if index == 1 { 0x80000 } else { 0x90000 });
+            a.store(BP, SCRATCH, A);
+            a.immediate(A, 0);
+            a.store(BP, SCRATCH + 8, A);
+            if index == 1 {
+                let read_only = a.label();
+                let identity_only = a.label();
+                a.load(C, BP, REQUEST + 16);
+                a.immediate(A, 2);
+                a.compare(C, A);
+                a.condition(7, invalid);
+                a.condition(4, identity_only);
+                a.test(C, true);
+                a.condition(4, read_only);
+                a.immediate(A, 0x80241); // Existing create: O_WRONLY | O_CREAT | O_TRUNC.
+                a.store(BP, SCRATCH, A);
+                a.immediate(A, 0o666);
+                a.store(BP, SCRATCH + 8, A);
+                a.jump(read_only);
+                a.bind(identity_only);
+                a.immediate(A, 0x280000); // O_PATH | O_CLOEXEC, no data open.
+                a.store(BP, SCRATCH, A);
+                a.bind(read_only);
+            }
+            a.immediate(A, 0x0e); // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS.
+            a.store(BP, SCRATCH + 16, A);
+            a.load(C, BP, SCRATCH);
+            a.load(R8, BP, SCRATCH + 8);
+            a.mov(D, R15);
+            a.call(beneath);
+        }
+        empty(a, reply);
+    }
+
+    a.bind(labels[3]);
+    a.load(DI, BP, REQUEST + 8);
+    check_fd(a, DI, bad);
+    a.test(R15, true); // This operation has no input body.
+    a.condition(5, invalid);
+    a.load(R15, BP, REQUEST + 16);
+    let buffer_ready = a.label();
+    a.test(R15, true);
+    a.condition(4, buffer_ready);
+    allocate(a, R15);
+    let allocated = a.label();
+    a.test(A, true);
+    a.condition(9, allocated);
+    empty(a, reply);
+    a.bind(allocated);
+    a.mov(R14, A);
+    a.bind(buffer_ready);
+    a.load(DI, BP, REQUEST + 8);
+    a.mov(SI, R14);
+    a.mov(D, R15);
+    syscall(a, 217);
+    let read = a.label();
+    a.test(A, true);
+    a.condition(9, read);
+    empty(a, reply);
+    a.bind(read);
+    a.mov(R8, R14);
+    a.mov(R9, A);
+    a.jump(reply);
+
+    for index in 4usize..6usize {
+        a.bind(labels[index]);
+        a.load(DI, BP, REQUEST + 8);
+        check_fd(a, DI, bad);
+        a.mov(SI, R14);
+        a.mov(D, R15);
+        path(a, invalid, true);
+        if index == 4 {
+            a.immediate(D, 0o777);
+            syscall(a, 258);
+        } else {
+            a.load(D, BP, REQUEST + 16);
+            a.immediate(A, 1);
+            a.compare(D, A);
+            a.condition(7, invalid);
+            a.shift(D, 4, 9); // AT_REMOVEDIR.
+            syscall(a, 263);
+        }
+        empty(a, reply);
+    }
+
+    a.bind(labels[6]);
+    a.load(DI, BP, REQUEST + 8);
+    check_fd(a, DI, bad);
+    a.load(DI, BP, REQUEST + 16);
+    check_fd(a, DI, bad);
+    a.load(D, BP, REQUEST + 24);
+    a.compare(D, R15);
+    a.condition(7, invalid);
+    a.mov(SI, R14);
+    path(a, invalid, true);
+    a.mov(SI, R14);
+    a.rr(0x01, SI, D, true);
+    a.store(BP, SCRATCH, SI);
+    a.mov(A, R15);
+    a.rr(0x29, A, D, true);
+    a.mov(D, A);
+    path(a, invalid, true);
+    a.load(DI, BP, REQUEST + 8);
+    a.mov(SI, R14);
+    a.load(D, BP, REQUEST + 16);
+    a.load(R10, BP, SCRATCH);
+    syscall(a, 264);
+    empty(a, reply);
+
+    // 72: same-parent, absent-only publication; never fall back to renameat.
+    a.bind(labels[7]);
+    a.load(DI, BP, REQUEST + 8);
+    check_fd(a, DI, bad);
+    a.load(D, BP, REQUEST + 16);
+    a.compare(D, R15);
+    a.condition(7, invalid);
+    a.mov(SI, R14);
+    path(a, invalid, true);
+    a.mov(SI, R14);
+    a.rr(0x01, SI, D, true);
+    a.store(BP, SCRATCH, SI);
+    a.mov(A, R15);
+    a.rr(0x29, A, D, true);
+    a.mov(D, A);
+    path(a, invalid, true);
+    a.load(DI, BP, REQUEST + 8);
+    a.mov(SI, R14);
+    a.mov(D, DI);
+    a.load(R10, BP, SCRATCH);
+    a.immediate(R8, 1); // RENAME_NOREPLACE, linux/fs.h.
+    syscall(a, 316); // __NR_renameat2, Linux x86-64.
+    empty(a, reply);
+
+    // 73: retain a basename inode without following links or opening for data.
+    a.bind(labels[8]);
+    a.load(DI, BP, REQUEST + 8);
+    check_fd(a, DI, bad);
+    a.mov(SI, R14);
+    a.mov(D, R15);
+    path(a, invalid, true);
+    a.immediate(D, 0x2a0000); // O_PATH | O_NOFOLLOW | O_CLOEXEC.
+    a.immediate(R10, 0);
+    syscall(a, 257); // One validated component needs no path traversal.
+    empty(a, reply);
+
+    // 74: dev/ino identity of this retained Directory, never a pathname lookup.
+    a.bind(labels[9]);
+    a.load(DI, BP, REQUEST + 8);
+    check_fd(a, DI, bad);
+    a.test(R15, true);
+    a.condition(5, invalid);
+    a.lea(SI, BP, SCRATCH);
+    syscall(a, 5);
+    let identified = a.label();
+    a.test(A, true);
+    a.condition(9, identified);
+    empty(a, reply);
+    a.bind(identified);
+    a.load_width(A, BP, SCRATCH + 24, 4, false);
+    a.immediate(C, 0xf000);
+    a.rr(0x21, A, C, true);
+    a.immediate(C, 0x4000); // S_IFDIR.
+    a.compare(A, C);
+    a.condition(5, invalid);
+    a.immediate(A, 0);
+    a.lea(R8, BP, SCRATCH);
+    a.immediate(R9, 16); // Linux x86-64 st_dev, then st_ino: little-endian u64s.
+    a.jump(reply);
+}
+
+// Independently implement ENOSYS beneath traversal in the syscall broker.
+// Unlike native immutable literals, its request body is private writable memory:
+// temporarily terminate one component, restore the separator before any reply.
+pub(super) fn beneath(a: &mut Assembler, label: Label) {
+    a.bind(label);
+    a.push(BP);
+    a.mov(BP, SP);
+    a.lea(SP, SP, -256);
+    a.store(BP, -8, DI);
+    a.store(BP, -16, SI);
+    a.store(BP, -32, C);
+    a.store(BP, -40, R8);
+    a.store(BP, -72, C);
+    a.store(BP, -64, R8);
+    // Every host refuses every symlink component, matching the ENOSYS fallback.
+    a.immediate(A, 0x0e); // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS.
+    a.store(BP, -56, A);
+    a.lea(D, BP, -72);
+    a.immediate(R10, 24);
+    // A concurrent rename can make a scoped lookup inconclusive. Keep the
+    // same dirfd, path and open_how for at most 64 attempts.
+    let retry = a.label();
+    let resolved = a.label();
+    a.immediate(C, 64);
+    a.store(BP, -120, C);
+    a.bind(retry);
+    syscall(a, 437);
+    a.immediate(C, (-11i64) as u64);
+    a.compare(A, C);
+    a.condition(5, resolved);
+    a.load(C, BP, -120);
+    a.lea(C, C, -1);
+    a.store(BP, -120, C);
+    a.test(C, true);
+    a.condition(5, retry);
+    a.bind(resolved);
+    let done = a.label();
+    let fallback = a.label();
+    a.immediate(C, (-38i64) as u64);
+    a.compare(A, C);
+    a.condition(4, fallback);
+    a.jump(done);
+    a.bind(fallback);
+    a.load(SI, BP, -16);
+    a.load_width(A, SI, 0, 1, false);
+    a.immediate(C, b'/' as u64);
+    a.compare(A, C);
+    let absolute = a.label();
+    a.condition(4, absolute);
+    a.load(DI, BP, -8);
+    a.immediate(SI, 1030);
+    a.immediate(D, 3);
+    syscall(a, 72);
+    a.test(A, true);
+    a.condition(8, done);
+    a.store(BP, -8, A);
+    let next = a.label();
+    let scan = a.label();
+    let end = a.label();
+    let invalid = a.label();
+    let parent = a.label();
+    let ordinary = a.label();
+    let final_flags = a.label();
+    let opening = a.label();
+    let separator_restored = a.label();
+    let close_anchor = a.label();
+    let stat = a.label();
+    let close_result = a.label();
+    let successful = a.label();
+    a.bind(next);
+    a.load(R8, BP, -16);
+    a.immediate(D, 0);
+    a.bind(scan);
+    a.load_width(A, R8, 0, 1, false);
+    a.test(A, false);
+    a.condition(4, end);
+    a.immediate(C, b'/' as u64);
+    a.compare(A, C);
+    a.condition(4, end);
+    a.lea(R8, R8, 1);
+    a.lea(D, D, 1);
+    a.jump(scan);
+    a.bind(end);
+    a.store(BP, -24, R8);
+    a.store(BP, -80, A);
+    a.test(D, true);
+    a.condition(4, invalid);
+    a.immediate(C, 2);
+    a.compare(D, C);
+    a.condition(5, ordinary);
+    a.load(SI, BP, -16);
+    a.load_width(A, SI, 0, 2, false);
+    a.immediate(C, 0x2e2e);
+    a.compare(A, C);
+    a.condition(4, parent);
+    a.bind(ordinary);
+    a.load(DI, BP, -8);
+    a.load(SI, BP, -16);
+    a.load(A, BP, -80);
+    a.test(A, true);
+    a.condition(4, final_flags);
+    a.immediate(A, 0);
+    a.store_width(R8, 0, A, 1);
+    a.immediate(D, 0x2b0000);
+    a.immediate(R10, 0);
+    a.jump(opening);
+    a.bind(final_flags);
+    a.load(D, BP, -32);
+    a.immediate(C, 0x20000);
+    a.rr(0x09, D, C, true);
+    a.load(R10, BP, -40);
+    a.bind(opening);
+    syscall(a, 257);
+    a.store(BP, -48, A);
+    a.load(C, BP, -80);
+    a.test(C, true);
+    a.condition(4, separator_restored);
+    a.load(R8, BP, -24);
+    a.store_width(R8, 0, C, 1); // Restore slash even when openat failed.
+    a.bind(separator_restored);
+    a.test(A, true);
+    a.condition(8, close_anchor);
+    a.load(DI, BP, -8);
+    a.immediate(A, 3);
+    a.syscall();
+    a.load(A, BP, -80);
+    a.test(A, true);
+    a.condition(4, stat);
+    a.load(A, BP, -48);
+    a.store(BP, -8, A);
+    a.load(A, BP, -24);
+    a.lea(A, A, 1);
+    a.store(BP, -16, A);
+    a.jump(next);
+    a.bind(stat);
+    a.load(DI, BP, -48);
+    a.lea(SI, BP, -224);
+    syscall(a, 5);
+    a.test(A, true);
+    a.condition(8, close_result);
+    a.load_width(A, BP, -200, 4, false);
+    a.immediate(C, 0xf000);
+    a.rr(0x21, A, C, true);
+    a.immediate(C, 0xa000);
+    a.compare(A, C);
+    a.condition(5, successful);
+    a.immediate(A, (-40i64) as u64);
+    a.bind(close_result);
+    a.store(BP, -56, A);
+    a.load(DI, BP, -48);
+    a.immediate(A, 3);
+    a.syscall();
+    a.load(A, BP, -56);
+    a.jump(done);
+    a.bind(successful);
+    a.load(A, BP, -48);
+    a.jump(done);
+    a.bind(invalid);
+    a.immediate(A, (-22i64) as u64);
+    a.jump(close_anchor);
+    a.bind(parent);
+    a.immediate(A, (-18i64) as u64);
+    a.jump(close_anchor);
+    a.bind(close_anchor);
+    a.store(BP, -48, A);
+    a.load(DI, BP, -8);
+    a.immediate(A, 3);
+    a.syscall();
+    a.load(A, BP, -48);
+    a.jump(done);
+    a.bind(absolute);
+    a.immediate(A, (-18i64) as u64);
+    a.bind(done);
+    a.mov(SP, BP);
+    a.pop(BP);
+    a.ret();
+}

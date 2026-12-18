@@ -1,0 +1,149 @@
+//! Primitive operator domains retain their intrinsic owner, including the
+//! shared-reference forwarding recognized by primitive expression lowering.
+use super::{BTreeMap, BTreeSet, Diagnostic, Impl, Item, Program, Term, TraitIdentity, Type, TypeId};
+
+// Follow the resolved receiver head through declaration-scoped alias frames.
+// Approximate coherence term names cannot distinguish a primitive from a root
+// nominal with the same spelling. Generic/projection heads remain conservative.
+fn primitive_operand(source: &Program, implementation: &Impl, first: TypeId) -> bool {
+    let mut target = first;
+    let mut forwarded = false;
+    let mut frames = Vec::<BTreeMap<String, (TypeId, Option<usize>)>>::new();
+    let mut frame = None;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert((target, frame, forwarded)) { return true; }
+        let path = match &source.types[target].kind {
+            Type::Ref { mutable: false, inner, .. } if !forwarded => {
+                forwarded = true;
+                target = *inner;
+                continue;
+            }
+            Type::Path(path) => path,
+            Type::Infer => return true,
+            _ => return false,
+        };
+        if path.qualification.is_some() || !path.bindings.is_empty() { return true; }
+        if let Some(declaration) = path.declaration {
+            let declaration = &source.declarations[declaration];
+            if path.name != declaration.name { return true; }
+            match declaration.item {
+                Item::Struct(_) | Item::Enum(_) => return false,
+                Item::Alias(index) => {
+                    let alias = &source.aliases[index];
+                    let arguments = path.non_lifetime_arguments(source);
+                    let next = frames.len();
+                    let mut bindings = BTreeMap::new();
+                    for (position, parameter) in alias.generics.iter().filter(|p| !p.lifetime).enumerate() {
+                        let binding = if let Some(argument) = arguments.get(position) { (*argument, frame) }
+                            else if let Some(default) = parameter.default { (default, Some(next)) }
+                            else { return true; };
+                        bindings.insert(parameter.name.clone(), binding);
+                    }
+                    frames.push(bindings);
+                    frame = Some(next);
+                    target = alias.ty;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        if path.args.is_empty() {
+            if let Some(index) = frame {
+                if let Some((argument, context)) = frames[index].get(&path.name) {
+                    target = *argument;
+                    frame = *context;
+                    continue;
+                }
+            }
+        }
+        // A type parameter may shadow an intrinsic spelling. Only the original
+        // implementation frame owns these names; an alias body has its own scope.
+        if frame.is_none() && implementation.generics.iter().any(|parameter|
+            !parameter.lifetime && !parameter.constant && parameter.name == path.name) { return true; }
+        if crate::resolve::intrinsic_type_name(&path.name) {
+            return scalar(&path.name);
+        }
+        return true;
+    }
+}
+
+fn scalar(name: &str) -> bool {
+    matches!(name, "bool" | "char" | "f32" | "f64"
+        | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+}
+
+fn operator(source: &Program, identity: &TraitIdentity) -> Option<usize> {
+    let TraitIdentity::Declared(owner) = identity else { return None; };
+    let declaration = &source.traits[*owner];
+    if declaration.module != "$std::ops" { return None; }
+    if !matches!(declaration.name.as_str(),
+        "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitOr" | "BitAnd" | "BitXor" | "Shl" | "Shr"
+        | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign"
+        | "BitOrAssign" | "BitAndAssign" | "BitXorAssign" | "ShlAssign" | "ShrAssign" | "Neg" | "Not") {
+        return None;
+    }
+    Some(*owner)
+}
+
+pub(super) fn validate(source: &Program, implementation: &Impl, identity: &TraitIdentity) -> Result<(), Diagnostic> {
+    let Some(owner) = operator(source, identity) else { return Ok(()); };
+    if implementation.module == "$std" || implementation.module.starts_with("$std::") { return Ok(()); }
+    if !primitive_operand(source, implementation, implementation.target) { return Ok(()); }
+    // Existing explicit RHS contracts permit a nominal RHS on a primitive LHS,
+    // such as Shl<Count> for u64. They do not reopen the all-primitive domain.
+    if matches!(source.traits[owner].name.as_str(), "Add" | "Div" | "Shl" | "Shr") {
+        let Some(trait_ty) = implementation.trait_ty else { return Ok(()); };
+        let Type::Path(path) = &source.types[trait_ty].kind else { return Ok(()); };
+        if let Some(rhs) = path.args.first() {
+            if !primitive_operand(source, implementation, *rhs) { return Ok(()); }
+        }
+    }
+    Err(Diagnostic::new(implementation.span, "E_TRAIT",
+        "primitive operator implementations belong to the source library"))
+}
+
+fn nominal_head(source: &Program, implementation: &Impl) -> Option<bool> {
+    // This refinement applies only to direct nongeneric heads. In particular,
+    // a parameter named i64 is never mistaken for the primitive i64 type.
+    if !implementation.generics.is_empty() { return None; }
+    let Type::Path(path) = &source.types[implementation.target].kind else { return None; };
+    if path.qualification.is_some() || !path.args.is_empty() || !path.bindings.is_empty() { return None; }
+    if let Some(declaration) = path.declaration {
+        let declaration = &source.declarations[declaration];
+        if path.name == declaration.name && matches!(declaration.item, Item::Struct(_) | Item::Enum(_)) {
+            return Some(true);
+        }
+        return None;
+    }
+    if scalar(&path.name) { Some(false) } else { None }
+}
+
+pub(super) fn receiver_nominal(source: &Program, implementation: &Impl, identity: &TraitIdentity) -> Option<bool> {
+    operator(source, &identity.head())?;
+    nominal_head(source, implementation)
+}
+
+pub(super) fn disjoint(source: &Program, left: &Impl, right: &Impl, identity: &TraitIdentity) -> bool {
+    if operator(source, identity).is_none() { return false; }
+    // Approximate term spelling cannot make a declared nominal and a primitive
+    // overlap. Aliases, generic headers and projections keep ordinary unification.
+    matches!((nominal_head(source, left), nominal_head(source, right)),
+        (Some(true), Some(false)) | (Some(false), Some(true)))
+}
+
+pub(super) fn coherence_bound(source: &Program, identity: &TraitIdentity, bound: usize, terms: &mut Vec<Term>) -> usize {
+    let Some(owner) = operator(source, identity) else { return bound; };
+    if source.traits[owner].name != "Add" { return bound; }
+    // A defaulted reference Self and an independently quantified reference
+    // both apply when their regions coincide.
+    let rhs = {
+        let Term::DeclaredTrait(_, arguments) = &terms[bound] else { return bound; };
+        if arguments.len() != 1usize { return bound; }
+        let Term::Named(region, argument) = &terms[arguments[0usize]] else { return bound; };
+        if !region.starts_with("$trait-region:") { return bound; }
+        argument[0usize]
+    };
+    super::push(terms, Term::DeclaredTrait(owner, vec![rhs]))
+}

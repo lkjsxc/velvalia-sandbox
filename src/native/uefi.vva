@@ -1,0 +1,332 @@
+//! Admission and native platform for the x86-64 UEFI target.
+mod pe;
+mod machine;
+mod leaves;
+mod memory;
+pub(crate) mod user;
+
+use super::{Assembler, Diagnostic, Layouts, Op, RuntimeLabels, Selection, Span, TypeKind};
+use super::preparation::{Demand, Fixed};
+use super::{emit_function, first_site, labels, messages, platform};
+use crate::check::CheckedProgram;
+use crate::ir::{Function, IntrinsicOp, Place, Program};
+use crate::x86::{A, CONTEXT, D, FILE, LINE, R11, STACK_FLOOR};
+use std::collections::BTreeMap;
+
+const STACK_BYTES: usize = 64 * 1024;
+const TRAP_PAGE_BYTES: usize = 4096;
+const STACK_TRAP: u64 = 8;
+const RESULT_LIMIT: u64 = 125;
+const OTHER_EXIT: u64 = 126;
+const STACK_EXIT: u64 = 127;
+
+pub(crate) struct Admitted<'a> {
+    checked: &'a CheckedProgram,
+    entry: usize,
+    reachable: Vec<bool>,
+    machine: Option<machine::Machine>,
+    pub(crate) memory: bool,
+}
+
+pub(crate) struct Image {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) platform_text: usize,
+    pub(crate) checked_text: usize,
+    pub(crate) entry_text: usize,
+    pub(crate) trap_text: usize,
+    pub(crate) leaf_text: usize,
+    pub(crate) veneer_text: usize,
+    pub(crate) embedded_text: usize,
+    pub(crate) section_padding: usize,
+}
+
+fn scalar(kind: &TypeKind) -> bool {
+    matches!(kind, TypeKind::Unit | TypeKind::Bool | TypeKind::Char | TypeKind::F32 | TypeKind::F64)
+        || matches!(kind, TypeKind::Int { bits, .. } if *bits <= 64)
+}
+
+fn storage(program: &Program, visited: &mut [bool], root: usize, machine: &Option<machine::Machine>) -> bool {
+    let mut pending = vec![root];
+    while let Some(ty) = pending.pop() {
+        if visited[ty] { continue; }
+        visited[ty] = true;
+        let kind = &program.types[ty].kind;
+        if scalar(kind) { continue; }
+        if machine.is_none() || program.destructors.iter().any(|entry| entry.0 == ty) { return false; }
+        match kind {
+            TypeKind::Struct { fields, .. } => {
+                for field in fields { pending.push(field.ty); }
+            }
+            TypeKind::Enum { variants, .. } => {
+                for variant in variants {
+                    for field in &variant.fields { pending.push(field.ty); }
+                }
+            }
+            TypeKind::Ref { inner, .. } | TypeKind::Slice { inner, .. } | TypeKind::Array { inner, .. } =>
+                pending.push(*inner),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn place(program: &Program, function: &Function, machine: &Option<machine::Machine>, value: &Place) -> bool {
+    match machine {
+        Some(abi) => abi.permits_place(program, function, value),
+        None => value.projections.is_empty(),
+    }
+}
+
+pub(crate) fn admit<'a>(checked: &'a CheckedProgram, entry: usize, grants: &[String]) -> Result<Admitted<'a>, Diagnostic> {
+    let program = checked.program();
+    let selected = program.functions.get(entry).ok_or_else(||
+        Diagnostic::new(Span::default(), "E_TARGET", "unknown UEFI entry"))?;
+    let machine = if selected.params == 1 {
+        machine::Machine::bind(program, selected.locals[0].ty)
+    } else {
+        None
+    };
+    if (selected.params != 0 && machine.is_none()) || !matches!(program.types[selected.result].kind,
+        TypeKind::Int { bits: 8, signed: false }) {
+        return Err(Diagnostic::new(first_site(selected), "E_TARGET",
+            "x86_64-uefi requires fn() -> u8 or a sealed BootServices entry returning u8"));
+    }
+
+    let mut serial = false;
+    let mut timer = false;
+    for grant in grants {
+        match grant.as_str() {
+            "serial/com1" if machine.is_some() && !serial => serial = true,
+            "timer" if machine.is_some() && !timer => timer = true,
+            _ => return Err(Diagnostic::new(first_site(selected), "E_TARGET", "invalid or duplicate x86_64-uefi grant")),
+        }
+    }
+    let mut reachable = vec![false; program.functions.len()];
+    let mut types = vec![false; program.types.len()];
+    let mut pending = vec![entry];
+    let mut memory = false;
+    reachable[entry] = true;
+    while let Some(index) = pending.pop() {
+        let function = &program.functions[index];
+        if !storage(program, &mut types, function.result, &machine)
+            || function.locals.iter().any(|local| !storage(program, &mut types, local.ty, &machine)) {
+            return Err(Diagnostic::new(first_site(function), "E_TARGET",
+                "local or result storage is outside the x86_64-uefi route"));
+        }
+        if let Some(abi) = &machine {
+            if let Some(leaf) = abi.leaves[index] {
+                if leaf.model_slot() >= 6 { memory = true; }
+                let missing = match leaf {
+                    machine::Leaf::Memory if !serial => Some("serial/com1"),
+                    machine::Leaf::Split | machine::Leaf::Read | machine::Leaf::Write if !serial => Some("serial/com1"),
+                    machine::Leaf::Split | machine::Leaf::Wait | machine::Leaf::Run if !timer => Some("timer"),
+                    _ => None,
+                };
+                if let Some(grant) = missing {
+                    return Err(Diagnostic::new(first_site(function), "E_GRANT", &format!("x86_64-uefi requires --grant {}", grant)));
+                }
+                continue;
+            }
+        }
+        for instruction in &function.body {
+            match &instruction.op {
+                Op::Int { .. } | Op::Float { .. } | Op::Unit { .. } | Op::Unary { .. }
+                | Op::Binary { .. } | Op::If { .. } | Op::Else | Op::End | Op::Loop
+                | Op::Break | Op::Continue | Op::BreakTo { .. } | Op::ContinueTo { .. }
+                | Op::Return { .. } | Op::Trap { .. } => {}
+                Op::Intrinsic { name: IntrinsicOp::Cast, .. } => {}
+                Op::Intrinsic { name: IntrinsicOp::ArrayRepeat | IntrinsicOp::VecLen, .. } if machine.is_some() => {}
+                Op::Read { place: value, .. } | Op::Assign { place: value, .. } | Op::Drop { place: value }
+                | Op::DropIf { place: value } if place(program, function, &machine, value) => {}
+                Op::Borrow { place: value, .. } | Op::SliceBorrow { place: value, .. }
+                | Op::ViewRange { place: value, .. } | Op::TagTest { place: value, .. }
+                    if machine.is_some() && place(program, function, &machine, value) => {}
+                Op::Array { .. } | Op::Variant { .. } | Op::Discriminant { .. } if machine.is_some() => {}
+                Op::Struct { dst, .. } if machine.as_ref().is_some_and(|abi| !abi.protected(function.locals[*dst].ty)) => {}
+                Op::Call { function, .. } => {
+                    if !reachable[*function] {
+                        reachable[*function] = true;
+                        pending.push(*function);
+                    }
+                }
+                _ => {
+                    let site = Span {
+                        file: instruction.file.unwrap_or(function.file),
+                        line: instruction.line,
+                        column: instruction.column,
+                        ..Span::default()
+                    };
+                    return Err(Diagnostic::new(site, "E_TARGET",
+                        "instruction is outside the x86_64-uefi route"));
+                }
+            }
+        }
+    }
+    if memory && machine.as_ref().is_some_and(|abi| abi.leaves.iter().enumerate().any(|(index, leaf)|
+        reachable[index] && matches!(leaf, Some(machine::Leaf::Split | machine::Leaf::Wait)))) {
+        return Err(Diagnostic::new(first_site(selected), "E_TARGET", "memory route owns the child timer and serial split"));
+    }
+    Ok(Admitted { checked, entry, reachable, machine, memory })
+}
+
+impl Admitted<'_> {
+    pub(crate) fn model_leaves(&self) -> Option<[Option<usize>; 14]> {
+        let abi = self.machine.as_ref()?;
+        let mut slots = [None; 14];
+        for index in 0..abi.leaves.len() {
+            if self.reachable[index] {
+                if let Some(leaf) = abi.leaves[index] {
+                    slots[leaf.model_slot()] = Some(index);
+                }
+            }
+        }
+        Some(slots)
+    }
+
+    pub(crate) fn emit(&self, user_code: &[u8]) -> Result<Image, Diagnostic> {
+        self.encode(user_code, false)
+    }
+
+    fn encode(&self, user_code: &[u8], child: bool) -> Result<Image, Diagnostic> {
+        let program = self.checked.program();
+        let mut a = Assembler::new();
+        let p = platform::Platform::new(&mut a);
+        let functions = labels(&mut a, program.functions.len());
+        let drops = labels(&mut a, program.types.len());
+        let unavailable = a.label();
+        let layout = Layouts::new(program)?;
+        let trap_messages = messages(program);
+        let selection = Selection {
+            program,
+            layout: &layout,
+            functions: &functions,
+            drops: &drops,
+            // Admission excludes allocation and all runtime calls. An
+            // unexpected reference to this unbound label fails assembly.
+            runtime: RuntimeLabels {
+                allocate: unavailable, release: unavailable, reallocate: unavailable,
+                utf8_validate: unavailable,
+            },
+            messages: &trap_messages,
+            source_base: 0,
+        };
+        let text = a.label();
+        a.bind(text);
+        let user_data = a.label();
+        let state_bytes = if self.memory { memory::STATE_BYTES } else if self.machine.is_some() {
+            leaves::STATE_BYTES
+        } else { TRAP_PAGE_BYTES };
+        let site = first_site(&program.functions[self.entry]);
+        let (stack, entry_text, trap_text) = if child {
+            let (entry_text, trap_text) = user::emit_entry(&mut a, p, functions[self.entry], &trap_messages);
+            (a.label(), entry_text, trap_text)
+        } else {
+            emit_platform(&mut a, p, functions[self.entry], site, self.machine.is_some(), state_bytes, self.memory)
+        };
+        let mut leaf_text = 0usize;
+        let mut veneer_text = 0usize;
+        let mut section_padding = 0usize;
+        let mut demand = Demand::fixed(program, Fixed::Firmware);
+        for index in 0..self.reachable.len() {
+            if self.reachable[index] { demand.require_function(index); }
+        }
+        let mut literals = BTreeMap::new();
+        for index in 0..program.functions.len() {
+            if self.reachable[index] {
+                demand.begin_fixed_function(index);
+                if let Some(leaf) = self.machine.as_ref().and_then(|abi| abi.leaves[index]) {
+                    let start = a.bytes.len();
+                    let site = first_site(&program.functions[index]);
+                    let veneers = if leaf.model_slot() >= 6 {
+                        memory::emit(&mut a, p, functions[index], leaf, site, text, user_data)
+                    } else {
+                        leaves::emit(&mut a, p, functions[index], leaf, site);
+                        0
+                    };
+                    veneer_text += veneers;
+                    leaf_text += a.bytes.len() - start - veneers;
+                    continue;
+                }
+                emit_function(&mut a, p, &selection, index, &mut demand, &mut literals)?;
+            }
+        }
+
+        demand.finish_fixed_functions();
+        let platform_text = entry_text + trap_text + leaf_text + veneer_text;
+        let checked_text = a.bytes.len() - platform_text;
+        let bytes = if child {
+            a.finish()?
+        } else {
+            if self.memory {
+                if a.bytes.len() > 1024 * 1024 {
+                    return Err(Diagnostic::new(site, "E_TARGET", "UEFI memory route text exceeds one MiB"));
+                }
+                while a.bytes.len() % 4096 != 0 { a.raw(&[0]); }
+                a.bind(user_data);
+                a.raw(user_code);
+                while a.bytes.len() % 4096 != 0 { a.raw(&[0]); }
+            }
+            section_padding = ((a.bytes.len() + 511) & !511) - platform_text - checked_text - user_code.len();
+            let data = pe::data_offset(a.bytes.len())?;
+            a.data_label(p.context, data);
+            a.data_label(stack, data + state_bytes + STACK_BYTES);
+            let pool_bytes = if self.memory { memory::POOL_BYTES } else { 0 };
+            pe::image(a.finish()?, state_bytes + STACK_BYTES + pool_bytes)?
+        };
+        Ok(Image { bytes, platform_text, checked_text, entry_text, trap_text, leaf_text, veneer_text,
+            embedded_text: user_code.len(), section_padding })
+    }
+}
+
+fn emit_platform(a: &mut Assembler, p: platform::Platform, function: usize, site: Span, machine: bool, state_bytes: usize, memory: bool) -> (usize, usize, usize) {
+    let stack = a.label();
+    let finish = a.label();
+    let stack_trap = a.label();
+
+    // UEFI calls in ring 0 with the image mapped. This probe is terminal.
+    if !machine { a.raw(&[0xfa]); } // cli for entries with no firmware operations
+    a.raw(&[0xfc]); // cld
+    a.address(CONTEXT, p.context);
+    a.lea(STACK_FLOOR, CONTEXT, state_bytes as i64);
+    if machine { leaves::entry(a, stack); }
+    else { a.veneer_stack(stack); }
+    a.call(function);
+    a.immediate(R11, RESULT_LIMIT);
+    a.compare(A, R11);
+    a.condition(6, finish);
+    a.immediate(A, 0); // A result outside the exit channel is a platform refusal.
+    a.immediate(LINE, site.line as u64);
+    a.immediate(FILE, site.file as u64);
+    a.jump(p.trap);
+
+    let entry_text = a.bytes.len();
+    // The common prologue calls this leaf with a continuation in RAX.
+    // Refuse growth without using the stack or touching argument registers.
+    a.bind(p.grow_stack);
+    a.mov(R11, A);
+    a.immediate(A, 0);
+    a.jump_register(R11);
+
+    a.bind(p.trap);
+    if machine { a.raw(&[0xfa]); }
+    a.store(CONTEXT, platform::TRAP_CODE, A);
+    a.store(CONTEXT, platform::TRAP_LINE, LINE);
+    a.store(CONTEXT, platform::TRAP_FILE, FILE);
+    if memory { memory::serial_trap(a); }
+    a.immediate(R11, STACK_TRAP);
+    a.compare(A, R11);
+    a.condition(4, stack_trap);
+    a.immediate(A, OTHER_EXIT);
+    a.jump(finish);
+    a.bind(stack_trap);
+    a.immediate(A, STACK_EXIT);
+
+    a.bind(finish);
+    a.immediate(D, 0xf4);
+    a.raw(&[0xef]); // out dx, eax (QEMU isa-debug-exit)
+    let halt = a.label();
+    a.bind(halt);
+    a.raw(&[0xf4]); // hlt
+    a.jump(halt);
+    (stack, entry_text, a.bytes.len() - entry_text)
+}

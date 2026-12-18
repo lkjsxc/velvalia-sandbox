@@ -1,0 +1,267 @@
+//! Closure signatures participate in the same definition-local graph as calls.
+//! Capture paths are recorded by lexical binding identity, before specialization.
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Capture {
+    pub(super) name: String,
+    pub(super) value: Variable,
+    pub(super) uses: Vec<a::ExprId>,
+}
+#[derive(Clone)]
+pub(super) struct Closure {
+    pub(super) source_function: usize,
+    pub(super) captures: Vec<Capture>,
+    pub(super) arguments: Vec<Variable>,
+    pub(super) result: Variable,
+}
+pub(super) struct Frame {
+    pub(super) start: usize,
+    pub(super) captures: BTreeMap<usize, Capture>,
+}
+
+impl Infer<'_, '_> {
+    pub(super) fn function_item(&mut self, index: usize, path: &a::Path, span: a::Span) -> Result<Variable> {
+        let function = self.source.functions[index].clone();
+        if !path.bindings.is_empty() {
+            return Err(err(span, "E_TYPE", "named function items do not take associated bindings"));
+        }
+        let arguments = path.non_lifetime_arguments(self.source);
+        if arguments.len() != path.args.len() && super::super::closures::independent_item_input(self.source, index) {
+            return Err(err(span, "E_BORROW", "a fresh function item lifetime cannot be supplied explicitly"));
+        }
+        if !arguments.is_empty() {
+            let mut count = 0usize;
+            for parameter in &function.generics {
+                if !parameter.lifetime && !parameter.implicit { count += 1; }
+            }
+            if arguments.len() != count {
+                return Err(err(span, "E_TYPE", "wrong generic argument count"));
+            }
+        }
+        let environment = self.function_environment(&function, &arguments, BTreeMap::new())?;
+        let mut children = Vec::new();
+        for parameter in &function.generics {
+            if !parameter.lifetime { children.push(*environment.get(&parameter.name).unwrap()); }
+        }
+        for parameter in &function.params {
+            children.push(self.source_type(parameter.ty, &environment)?);
+        }
+        children.push(self.source_type(function.result, &environment)?);
+        Ok(self.shaped(Shape::FunctionItem(index, children)))
+    }
+    pub(super) fn capture_path(&mut self, expression: a::ExprId, name: &str) {
+        let Some((entry, value)) = self.bindings.entry(name) else {
+            return;
+        };
+        for index in 0..self.capture_frames.len() {
+            let frame = &mut self.capture_frames[index];
+            if entry < frame.start {
+                if !frame.captures.contains_key(&entry) {
+                    frame.captures.insert(
+                        entry,
+                        Capture {
+                            name: name.to_string(),
+                            value,
+                            uses: Vec::new(),
+                        },
+                    );
+                }
+                frame
+                    .captures
+                    .get_mut(&entry)
+                    .unwrap()
+                    .uses
+                    .push(expression);
+            }
+        }
+    }
+
+    pub(super) fn closure_expression(
+        &mut self,
+        expression: a::ExprId,
+        params: &[a::Param],
+        patterns: &[a::PatternId],
+        annotation: Option<a::TypeId>,
+        body: a::ExprId,
+    ) -> Result<Variable> {
+        let span = self.source.exprs[expression].span;
+        let environment = self.environment.clone();
+        let mut arguments = Vec::new();
+        let start = self.bindings.len();
+        self.capture_frames.push(Frame {
+            start,
+            captures: BTreeMap::new(),
+        });
+        let mut index = 0;
+        while index < params.len() && index < patterns.len() {
+            let value = self.source_type(params[index].ty, &environment)?;
+            arguments.push(value);
+            self.definition.bindings.insert(patterns[index], value);
+            self.bind_pattern(patterns[index], value, true)?;
+            index += 1;
+        }
+        let result = match annotation {
+            Some(ty) => self.source_type(ty, &environment)?,
+            None => self.unknown(),
+        };
+        let enclosing_result = std::mem::replace(&mut self.result, result);
+        let enclosing_loops = std::mem::replace(&mut self.loops, Vec::new());
+        let value = self.expr(body)?;
+        self.coerce(value, result, span)?;
+        self.result = enclosing_result;
+        self.loops = enclosing_loops;
+        self.bindings.truncate(start);
+        let mut frame = self.capture_frames.pop().unwrap();
+        // The entry key breaks equal source positions exactly as the original
+        // stable sort of the map's ordered values did.
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        for (entry, capture) in &frame.captures {
+            order.push((self.source.exprs[capture.uses[0]].span.start, *entry));
+        }
+        order.sort();
+        let mut captures = Vec::new();
+        let mut children = Vec::new();
+        for (_, entry) in order {
+            let capture = frame.captures.remove(&entry).unwrap();
+            children.push(capture.value);
+            captures.push(capture);
+        }
+        for argument in &arguments {
+            children.push(*argument);
+        }
+        children.push(result);
+        self.definition.closures.insert(
+            expression,
+            Closure {
+                source_function: self.source_function,
+                captures,
+                arguments,
+                result,
+            },
+        );
+        Ok(self.shaped(Shape::Closure(expression, children)))
+    }
+
+    pub(super) fn callable_bound(
+        &mut self,
+        receiver: Variable,
+        bound: a::TypeId,
+        environment: &BTreeMap<String, Variable>,
+    ) -> Result<()> {
+        let node = self.source.types[bound].clone();
+        let a::Type::Path(path) = node.kind else {
+            return Ok(());
+        };
+        if path.declaration.is_some()
+            || !matches!(path.name.as_str(), "Fn" | "FnMut" | "FnOnce")
+            || path.args.len() != 2
+        {
+            return Ok(());
+        }
+        let a::Type::Tuple(parameters) = self.source.types[path.args[0]].kind.clone() else {
+            return Ok(());
+        };
+        let mut arguments = Vec::new();
+        for ty in parameters {
+            arguments.push(self.source_type(ty, environment)?);
+        }
+        let result = self.source_type(path.args[1], environment)?;
+        if let Some(Shape::Rigid(name)) = self.shape(receiver) {
+            self.callable_parameters.insert(name, (arguments, result));
+        } else {
+            self.obligation(Obligation::Callable {
+                receiver,
+                arguments,
+                result,
+                span: node.span,
+                produced: false,
+                bound_call: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn solve_callable(
+        &mut self,
+        id: usize,
+        receiver: Variable,
+        arguments: Vec<Variable>,
+        result: Variable,
+        span: a::Span,
+        produced: bool,
+        bound_call: Option<a::ExprId>,
+    ) -> Result<bool> {
+        let Some((base, shape)) = self.strip_references(receiver, id) else {
+            return Ok(false);
+        };
+        let mut span = span;
+        let signature = match shape {
+            Shape::Closure(expression, _) => {
+                // Callable bounds are declared in library headers, but a mismatch
+                // in a supplied closure belongs to that caller's expression.
+                if !produced {
+                    span = self.source.exprs[expression].span;
+                }
+                let closure = self.definition.closures.get(&expression).unwrap();
+                Some((closure.arguments.clone(), closure.result))
+            }
+            Shape::FunctionItem(source, children) => {
+                if let Some(call) = bound_call {
+                    span = self.function_item_argument_span(call, base).unwrap_or(span);
+                }
+                let result = children.len() - 1;
+                let first = result - self.source.functions[source].params.len();
+                Some((children[first..result].to_vec(), children[result]))
+            }
+            Shape::Function(params, result, _) if produced => Some((params, result)),
+            Shape::Rigid(name) => self.callable_parameters.get(&name).cloned(),
+            Shape::Opaque(ty, names, values) => {
+                let environment = self.opaque_environment(ty, &names, &values)?;
+                let mut signature = None;
+                let bounds = self.source.impl_traits.get(&ty).unwrap().bounds.clone();
+                for bound in bounds {
+                    let a::Type::Path(path) = self.source.types[bound].kind.clone() else { continue; };
+                    if path.declaration.is_some() || path.args.len() != 2usize
+                        || !matches!(path.name.as_str(), "Fn" | "FnMut" | "FnOnce") { continue; }
+                    let a::Type::Tuple(parameters) = self.source.types[path.args[0]].kind.clone() else { continue; };
+                    let mut parameters_out = Vec::new();
+                    for parameter in parameters { parameters_out.push(self.source_type(parameter, &environment)?); }
+                    let output = self.source_type(path.args[1], &environment)?;
+                    signature = Some((parameters_out, output));
+                    break;
+                }
+                signature
+            }
+            _ => None,
+        };
+        let Some((parameters, output)) = signature else {
+            return Ok(false);
+        };
+        if parameters.len() != arguments.len() {
+            return Err(err(span, "E_TYPE", "callable argument count differs"));
+        }
+        for index in 0..arguments.len() {
+            self.coerce(arguments[index], parameters[index], span)?;
+        }
+        self.unify(result, output, span)?;
+        Ok(true)
+    }
+
+    fn function_item_argument_span(&self, call: a::ExprId, base: Variable) -> Option<a::Span> {
+        let arguments = match &self.source.exprs[call].kind {
+            a::Expr::Call { args, .. } | a::Expr::Method { args, .. } => args,
+            _ => return None,
+        };
+        let root = self.definition.root(base);
+        for argument in arguments {
+            let Some(value) = self.definition.expressions.get(argument) else { continue; };
+            let mut value = *value;
+            while let Some(Shape::Ref(_, inner)) = self.shape(value) { value = inner; }
+            if self.definition.root(value) == root {
+                return Some(self.source.exprs[*argument].span);
+            }
+        }
+        None
+    }
+}

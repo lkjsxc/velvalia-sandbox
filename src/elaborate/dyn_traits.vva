@@ -1,0 +1,203 @@
+//! Borrowed existential construction is an ordinary coercion with an immutable
+//! implementation witness. Only declared interface slots choose dynamic calls.
+use super::{Builder, Compiler, Result, a, err, ir, place_type};
+use crate::generics::TraitIdentity;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct Catalog {
+    interfaces: BTreeMap<usize, usize>,
+    owners: BTreeMap<usize, usize>,
+    bindings: BTreeMap<(usize, usize, bool), usize>,
+    pub(super) witnesses: Vec<ir::DynWitness>,
+}
+
+fn erase_self_origin(source: &mut Option<ir::ReturnSource>) {
+    if let Some(ir::ReturnSource::Leaves(leaves)) = source {
+        for index in 0usize..leaves.len() {
+            let origin = leaves[index].origin.clone();
+            if let ir::LeafOrigin::Inputs { inputs, .. } = origin {
+                let mut erased = false;
+                for input in 0usize..inputs.len() {
+                    if inputs[input].index == 0usize { erased = true; break; }
+                }
+                if erased { leaves[index].origin = ir::LeafOrigin::Inputs { inputs, exact: false }; }
+            }
+        }
+    }
+}
+
+impl Compiler<'_> {
+    pub(super) fn dyn_interface(&mut self, owner: usize, span: a::Span) -> Result<usize> {
+        if let Some(ty) = self.dyns.interfaces.get(&owner) { return Ok(*ty); }
+        let declaration = self.source.traits[owner].clone();
+        let interface = self.types.len();
+        self.types.push(ir::Type { seal_members: None,
+            name: crate::generics::dyn_traits::interface_name(self.source, owner),
+            kind: ir::TypeKind::Dyn { slots: Vec::new(), drop_authority: declaration.drop_authority.clone() },
+        });
+        // Reserve identity before resolving nested interface references.
+        self.dyns.interfaces.insert(owner, interface);
+        self.dyns.owners.insert(interface, owner);
+        let mut substitution = BTreeMap::new();
+        substitution.insert("Self".to_string(), interface);
+        let mut slots = Vec::new();
+        for method in &declaration.methods {
+            let function = self.source.functions[*method].clone();
+            let a::Type::Ref { mutable, .. } = self.source.types[function.params[0].ty].kind else {
+                return Err(err(span, "E_UNSUPPORTED", "dyn methods require &self or &mut self receivers"));
+            };
+            let receiver = self.reference(interface, mutable);
+            let mut locals = vec![ir::Local { name: "self".to_string(), ty: receiver, mutable: false }];
+            let mut params = Vec::new();
+            for parameter in &function.params[1usize..] {
+                let ty = self.resolve(parameter.ty, &substitution)?;
+                params.push(ty);
+                locals.push(ir::Local { name: parameter.name.clone(), ty, mutable: parameter.mutable });
+            }
+            let result = self.resolve(function.result, &substitution)?;
+            let (mut return_source, _) = self.return_source(*method, &function, &locals, result, &substitution)?;
+            erase_self_origin(&mut return_source);
+            let authority = match super::authority_contracts::source_bound(&function) {
+                Some(bound) => bound.operations, None => Vec::new(),
+            };
+            let (mut requires, mut ensures) = super::spec_contracts::lower(&function, &self.types, &locals, result)?;
+            for at in 0usize..requires.len() { requires[at].file = 0; requires[at].line = 1; requires[at].column = 1; }
+            for at in 0usize..ensures.len() { ensures[at].file = 0; ensures[at].line = 1; ensures[at].column = 1; }
+            slots.push(ir::DynSlot { requires, ensures, authority, name: function.name, mutable, params, result, return_source });
+        }
+        self.types[interface].kind = ir::TypeKind::Dyn { slots, drop_authority: declaration.drop_authority };
+        Ok(interface)
+    }
+
+    pub(super) fn dyn_witness(&mut self, interface: usize, payload: usize, owned: bool, span: a::Span) -> Result<usize> {
+        if let Some(id) = self.dyns.bindings.get(&(interface, payload, owned)) { return Ok(*id); }
+        if !self.source_sized(payload) {
+            return Err(err(span, "E_UNSUPPORTED", "dyn unsizing requires a concrete sized payload"));
+        }
+        let owner = *self.dyns.owners.get(&interface)
+            .ok_or_else(|| err(span, "E_TYPE", "dyn interface has no resolved trait owner"))?;
+        let identity = TraitIdentity::Declared(owner);
+        if !self.satisfies_identity(payload, &identity) {
+            return Err(err(span, "E_TRAIT", "dyn payload does not implement its declared trait"));
+        }
+        let abstract_receiver = self.contracts.as_ref()
+            .is_some_and(|contracts| contracts.has_trait_assumption(payload, &identity));
+        let implementation = if abstract_receiver { None } else { self.implementation_witness(payload, &identity) };
+        if !abstract_receiver && implementation.is_none() {
+            return Err(err(span, "E_TRAIT", "dyn payload has no concrete implementation witness"));
+        }
+        let declaration = self.source.traits[owner].clone();
+        let mut methods = Vec::new();
+        for method in &declaration.methods {
+            let name = self.source.functions[*method].name.clone();
+            let mut selected = None;
+            if let Some(witness) = &implementation {
+                for candidate in &self.source.impls[witness.implementation].methods {
+                    if self.source.functions[*candidate].name == name { selected = Some(*candidate); break; }
+                }
+            }
+            let source = if let Some(selected) = selected { selected }
+                else if abstract_receiver || self.source.functions[*method].body.is_some() { *method }
+                else { return Err(err(span, "E_TRAIT", "dyn witness is missing a declared method")); };
+            let mut substitutions = if source == *method { self.trait_environment(payload, &identity) }
+                else { implementation.as_ref().unwrap().substitutions.clone() };
+            substitutions.insert("Self".to_string(), payload);
+            let called = self.instantiate(source, substitutions.clone())?;
+            // The discarded generic verifier omits rigid predicate lowering.
+            // An erased slot has a concrete observable signature even when its
+            // receiver is abstract. Give that witness exactly the inherited
+            // graph as well; verification never assumes the guards are true.
+            let signature = self.functions[called].clone();
+            let (requires, ensures) = self.instance_specification(source, &self.source.functions[source],
+                &signature.locals[..signature.params], signature.result)?;
+            self.functions[called].requires = requires;
+            self.functions[called].ensures = ensures;
+            if abstract_receiver {
+                self.dyn_method_contract(called, owner, *method, identity.clone(), substitutions);
+            }
+            methods.push(called);
+        }
+        // Normal owner drop registration remains authoritative. Repeated calls
+        // are avoided because the ordinary type queue registers each owner once.
+        self.register_drop(payload)?;
+        let drop = {
+            let mut selected: Option<usize> = None;
+            for (ty, function) in &self.destructors {
+                if *ty == payload { selected = Some(*function); break; }
+            }
+            selected
+        };
+        let id = self.dyns.witnesses.len();
+        self.dyns.witnesses.push(ir::DynWitness { owned, interface, payload, methods, drop });
+        self.dyns.bindings.insert((interface, payload, owned), id);
+        Ok(id)
+    }
+}
+
+impl Builder<'_, '_> {
+    pub(super) fn dyn_coercion(&mut self, value: (usize, usize), target: usize, span: a::Span)
+        -> Result<Option<(usize, usize)>> {
+        if let ir::TypeKind::Box { inner: interface } = self.compiler.types[target].kind {
+            if matches!(self.compiler.types[interface].kind, ir::TypeKind::Dyn { .. }) {
+                if let ir::TypeKind::Box { inner: payload } = self.compiler.types[value.1].kind {
+                    let witness = self.compiler.dyn_witness(interface, payload, true, span)?;
+                    let dst = self.temp(target);
+                    self.emit(ir::Op::DynBind { dst, witness, source: value.0 }, span.line);
+                    return Ok(Some((dst, target)));
+                }
+            }
+        }
+        let ir::TypeKind::Ref { inner: interface, mutable } = self.compiler.types[target].kind else { return Ok(None); };
+        if !matches!(self.compiler.types[interface].kind, ir::TypeKind::Dyn { .. }) { return Ok(None); }
+        let ir::TypeKind::Ref { inner: payload, mutable: source_mutable } = self.compiler.types[value.1].kind else { return Ok(None); };
+        if interface == payload { return Ok(None); }
+        if mutable && !source_mutable { return Err(err(span, "E_BORROW", "a shared reference cannot become an exclusive dyn reference")); }
+        let witness = self.compiler.dyn_witness(interface, payload, false, span)?;
+        let source = if source_mutable && !mutable {
+            let source = self.borrow(ir::Place { local: value.0, projections: vec![ir::Projection::Deref] }, false, span.line)?.0;
+            self.emit(ir::Op::Drop { place: ir::Place::local(value.0) }, span.line);
+            source
+        } else { value.0 };
+        let dst = self.temp(target);
+        self.emit(ir::Op::DynBind { dst, witness, source }, span.line);
+        Ok(Some((dst, target)))
+    }
+
+    pub(super) fn dyn_method(&mut self, expression: a::ExprId, place: &ir::Place, name: &str, types: &[usize], args: &[usize], span: a::Span)
+        -> Result<Option<(usize, usize)>> {
+        let mut target = place.clone();
+        let mut base = place_type(&self.compiler.types, self.function, &target)
+            .ok_or_else(|| err(span, "E_TYPE", "invalid dyn method receiver"))?;
+        while let ir::TypeKind::Ref { inner, .. } = self.compiler.types[base].kind {
+            target.projections.push(ir::Projection::Deref);
+            base = inner;
+        }
+        if let ir::TypeKind::Box { inner } = self.compiler.types[base].kind {
+            if matches!(self.compiler.types[inner].kind, ir::TypeKind::Dyn { .. }) {
+                target.projections.push(ir::Projection::Deref);
+                base = inner;
+            }
+        }
+        let kind = self.compiler.types[base].kind.clone();
+        let ir::TypeKind::Dyn { slots, .. } = kind else { return Ok(None); };
+        let mut selected: Option<(usize, ir::DynSlot)> = None;
+        for (index, slot) in slots.iter().enumerate() { if slot.name == name { selected = Some((index, slot.clone())); break; } }
+        let (slot, signature) = selected.ok_or_else(|| err(span, "E_TRAIT", "method is not declared by the dyn interface"))?;
+        if !types.is_empty() || args.len() != signature.params.len() {
+            return Err(err(span, "E_TYPE", "dyn method arguments differ from its declared slot"));
+        }
+        let owner = self.compiler.dyns.owners.get(&base).copied();
+        if let Some(owner) = owner {
+            if let Some(evidence) = self.compiler.semantic_evidence.as_mut() {
+                evidence.methods.insert(expression, super::semantic::MethodTarget::Trait(owner));
+            }
+        }
+        let callee = self.borrow(target, signature.mutable, span.line)?.0;
+        let mut values = Vec::new();
+        for index in 0usize..args.len() { values.push(self.expr(args[index], Some(signature.params[index]))?.0); }
+        let dst = self.temp(signature.result);
+        self.emit(ir::Op::DynCall { dst, callee, slot, args: values }, span.line);
+        Ok(Some((dst, signature.result)))
+    }
+}

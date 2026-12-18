@@ -1,0 +1,183 @@
+//! Exact structured regions of the checked CFG. Consuming matching If/End
+//! pairs and every intervening instruction excludes hidden incoming edges,
+//! stores and early exits. No proof step enumerates pairs of tags.
+use super::{Failure, Meter, Summary};
+use crate::ir::{self, BinaryOp, Function, Op, Projection, TypeKind};
+use std::collections::BTreeMap;
+
+struct Rows<'a> { f: &'a Function, at: usize }
+impl<'a> Rows<'a> {
+    fn next(&mut self) -> Result<&'a Op, Failure> {
+        let row = self.f.body.get(self.at).ok_or(Failure::Coverage)?;
+        self.at += 1usize;
+        Ok(&row.op)
+    }
+    fn literal(&mut self, ty: usize, expected: i64) -> Result<usize, Failure> {
+        let Op::Int { dst, value } = *self.next()? else { return Err(Failure::Claim); };
+        if value != expected || self.f.locals[dst].ty != ty { return Err(Failure::Claim); }
+        Ok(dst)
+    }
+    fn copy(&mut self, slot: usize) -> Result<usize, Failure> {
+        if let Op::Read { dst, place, moving: false } = self.next()? {
+            if place.local == slot && place.projections.is_empty() { return Ok(*dst); }
+        }
+        Err(Failure::Claim)
+    }
+    fn discard(&mut self, slot: usize) -> Result<(), Failure> {
+        if !matches!(self.next()?, Op::Drop { place } if place.local == slot) {
+            return Err(Failure::Claim);
+        }
+        Ok(())
+    }
+    fn finish(&mut self, slot: usize) -> Result<(), Failure> {
+        self.discard(1)?;
+        self.discard(0)?;
+        if !matches!(*self.next()?, Op::Return { src } if src == slot) { return Err(Failure::Claim); }
+        Ok(())
+    }
+    fn guard(&mut self, test: usize) -> Result<(), Failure> {
+        if !matches!(*self.next()?, Op::If { condition } if condition == test) { return Err(Failure::Claim); }
+        Ok(())
+    }
+    fn compare(&mut self, a: usize, b: usize, relation: BinaryOp) -> Result<(), Failure> {
+        let test = {
+            let Op::Binary { dst, op, left, right } = *self.next()? else { return Err(Failure::Claim); };
+            if left != a || right != b || op != relation { return Err(Failure::Claim); }
+            dst
+        };
+        self.guard(test)
+    }
+    fn end(&mut self) -> Result<(), Failure> {
+        if !matches!(self.next()?, Op::End) { return Err(Failure::Coverage); }
+        Ok(())
+    }
+    fn tag(&mut self, operand: usize) -> Result<usize, Failure> {
+        let (test, tag) = {
+            let Op::TagTest { dst, place, variant } = self.next()? else { return Err(Failure::Coverage); };
+            if place.local != operand { return Err(Failure::Claim); }
+            (*dst, *variant)
+        };
+        self.guard(test)?;
+        Ok(tag)
+    }
+
+    // TagRankRegion. The initial rank covers just the complement of the
+    // n-1 distinct nonzero cases. Each assignment is exact in usize.
+    fn rank(&mut self, operand: usize, count: usize, meter: &mut Meter) -> Result<usize, Failure> {
+        meter.charge("unary rank", count, 64, 2)?;
+        let mut seen = vec![false; count];
+        let rank = self.literal(ir::U64, 0)?;
+        seen[0usize] = true;
+        meter.ranks += 1usize;
+        for _ in 1usize..count {
+            let tag = self.tag(operand)?;
+            if tag >= count || seen[tag] { return Err(Failure::Coverage); }
+            seen[tag] = true;
+            if tag > i64::MAX as usize { return Err(Failure::unsupported("rank literal representation")); }
+            let literal = self.literal(ir::U64, tag as i64)?;
+            {
+                let Op::Assign { src, place } = self.next()? else { return Err(Failure::Claim); };
+                if *src != literal || place.local != rank { return Err(Failure::Claim); }
+            }
+            self.end()?;
+            meter.ranks += 1usize;
+        }
+        Ok(rank)
+    }
+
+    fn unequal(&mut self, left: usize, right: usize, relation: BinaryOp, sign: i64)
+        -> Result<(), Failure> {
+        let a = self.copy(left)?;
+        let b = self.copy(right)?;
+        self.compare(a, b, relation)?;
+        let out = self.literal(ir::I32, sign)?;
+        self.discard(right)?;
+        self.discard(left)?;
+        self.finish(out)?;
+        self.end()
+    }
+
+    fn project(&mut self, operand: usize, tag: Option<usize>, field: usize) -> Result<usize, Failure> {
+        let Op::Borrow { dst, place, mutable: false } = self.next()? else { return Err(Failure::Claim); };
+        if place.local != operand { return Err(Failure::Claim); }
+        let path = match tag {
+            Some(v) => Projection::VariantField(v, field),
+            None => Projection::Field(field),
+        };
+        if place.projections.as_slice() != &[Projection::Deref, path] {
+            if let Some(Projection::VariantField(v, _)) = place.projections.get(1usize) {
+                if Some(*v) != tag { return Err(Failure::Structure); }
+            }
+            return Err(Failure::Claim);
+        }
+        Ok(*dst)
+    }
+
+    // LexRegion. The fallthrough invariant is equality of the entire prefix.
+    fn lex(&mut self, fields: &[ir::Field], tag: Option<usize>, summaries: &BTreeMap<usize, Summary>)
+        -> Result<(), Failure> {
+        for (i, field) in fields.iter().enumerate() {
+            let a = self.project(0, tag, i)?;
+            let b = self.project(1, tag, i)?;
+            let sign = {
+                let Op::Call { dst, function, args } = self.next()? else { return Err(Failure::Binding); };
+                let child = summaries.get(function).ok_or(Failure::Binding)?;
+                if child.subject != field.ty || child.result != ir::I32 || args.as_slice() != &[a, b] {
+                    return Err(Failure::Binding);
+                }
+                *dst
+            };
+            let copy = self.copy(sign)?;
+            let zero = self.literal(ir::I32, 0)?;
+            self.compare(copy, zero, BinaryOp::Ne)?;
+            self.finish(sign)?;
+            self.end()?;
+            self.discard(sign)?;
+        }
+        let zero = self.literal(ir::I32, 0)?;
+        self.finish(zero)
+    }
+
+    fn sum(&mut self, variants: &[ir::Variant], summaries: &BTreeMap<usize, Summary>, meter: &mut Meter)
+        -> Result<(), Failure> {
+        let count = variants.len();
+        let left = self.rank(0, count, meter)?;
+        let right = self.rank(1, count, meter)?;
+        if left == right { return Err(Failure::Claim); }
+        self.unequal(left, right, BinaryOp::Lt, -1)?;
+        self.unequal(left, right, BinaryOp::Gt, 1)?;
+        self.discard(left)?;
+        self.discard(right)?;
+
+        // Equal ranks imply equal active tags. Check both guards before
+        // admitting any projection. Every active case returns, so only
+        // complete unary coverage makes the last trap unreachable.
+        meter.charge("payload", count, 128, 2)?;
+        let mut seen = vec![false; count];
+        for _ in 0usize..count {
+            let v = self.tag(0)?;
+            if v >= count || seen[v] || self.tag(1)? != v { return Err(Failure::Coverage); }
+            seen[v] = true;
+            self.lex(&variants[v].fields, Some(v), summaries)?;
+            self.end()?;
+            self.end()?;
+            meter.payloads += 1usize;
+        }
+        if !matches!(self.next()?, Op::Trap { .. }) { return Err(Failure::Coverage); }
+        Ok(())
+    }
+}
+
+pub(super) fn check(f: &Function, kind: &TypeKind, summaries: &BTreeMap<usize, Summary>, meter: &mut Meter)
+    -> Result<(), Failure> {
+    meter.charge("region transfer", f.body.len(), 512, 0)?;
+    let mut rows = Rows { f, at: 0 };
+    match kind {
+        TypeKind::Struct { fields, .. } => rows.lex(fields, None, summaries)?,
+        TypeKind::Enum { variants, .. } => rows.sum(variants, summaries, meter)?,
+        _ => return Err(Failure::Structure),
+    }
+    if rows.at != f.body.len() { return Err(Failure::Coverage); }
+    meter.transfers += rows.at;
+    Ok(())
+}

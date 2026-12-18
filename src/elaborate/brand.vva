@@ -1,0 +1,669 @@
+//! Arena brand inference over concrete, unoptimized lowering. Raw IR bypasses this pass.
+//! A brand is one std::arena::Arena identity. Every handle or arena position in a value's
+//! type is a unification variable. Data flow merges variables and never fails by itself;
+//! a handle use asserts that the handle's class is the arena's class. Two different classes
+//! that each hold an arena minted in this activation, or a minted arena and an input arena,
+//! are different arenas at run time: E_BRAND. Input-only classes become signature
+//! requirements that each call site checks. Unknown flows (closures, dyn calls, recursive
+//! type positions) stay unconstrained, so the run-time owner check remains the fallback.
+use super::{a, err, ir};
+use ir::{Op, Projection, TypeKind};
+use std::collections::BTreeMap;
+
+const ARENA: &str = "$std::arena::Arena<";
+const HANDLE: &str = "$std::arena::Handle<";
+const METHODS: &str = "$std::arena::";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Prim {
+    New,
+    Insert,
+    Use,
+    Lookup,
+    Recognize,
+    // Without a modeled brand relation, any handle result stays unconstrained.
+    Plain,
+}
+
+/// Brand positions of each type; a slot records its Kind type.
+/// Types on one recursive cycle form a component (Tarjan). An edge inside a component
+/// contributes no positions and projection across it is unknown, so a recursive type's
+/// layout is the same whichever type or function mentions it first; its own positions
+/// outside the cycle stay tracked.
+struct Layouts {
+    kinds: Vec<Option<Vec<usize>>>,
+    component: Vec<usize>,
+    index: Vec<usize>,
+    low: Vec<usize>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    visited: usize,
+}
+
+const UNSEEN: usize = usize::MAX;
+
+/// The types whose positions make up a type's layout, in slot order.
+fn children(program: &ir::Program, ty: usize) -> Vec<usize> {
+    let name = &program.types[ty].name;
+    if name.starts_with(HANDLE) { return Vec::new(); }
+    if name.starts_with(ARENA) {
+        if kind_of(program, ty).is_none() { return Vec::new(); }
+        return match arena_contents(program, ty) { Some(contents) => vec![contents], None => Vec::new() };
+    }
+    match &program.types[ty].kind {
+        TypeKind::Struct { fields, .. } => fields.iter().map(|field| field.ty).collect(),
+        TypeKind::Enum { variants, .. } => {
+            let mut inner = Vec::new();
+            for variant in variants {
+                for field in &variant.fields { inner.push(field.ty); }
+            }
+            inner
+        }
+        TypeKind::Ref { inner, .. } | TypeKind::Slice { inner, .. } | TypeKind::Array { inner, .. }
+            | TypeKind::Vec { inner } | TypeKind::Box { inner } | TypeKind::Cell { inner }
+            | TypeKind::RefCell { inner } => vec![*inner],
+        _ => Vec::new(),
+    }
+}
+
+impl Layouts {
+    fn new(program: &ir::Program) -> Layouts {
+        let count = program.types.len();
+        Layouts {
+            kinds: vec![None; count], component: vec![UNSEEN; count], index: vec![UNSEEN; count],
+            low: vec![0; count], on_stack: vec![false; count], stack: Vec::new(), visited: 0,
+        }
+    }
+
+    /// Whether `child`, reached from `parent`, closes a recursive cycle.
+    fn cyclic(&mut self, program: &ir::Program, parent: usize, child: usize) -> bool {
+        self.connect(program, parent);
+        self.connect(program, child);
+        self.component[parent] == self.component[child]
+    }
+
+    fn connect(&mut self, program: &ir::Program, ty: usize) {
+        if self.index[ty] != UNSEEN { return; }
+        self.index[ty] = self.visited;
+        self.low[ty] = self.visited;
+        self.visited += 1;
+        self.stack.push(ty);
+        self.on_stack[ty] = true;
+        for child in children(program, ty) {
+            if self.index[child] == UNSEEN {
+                self.connect(program, child);
+                if self.low[child] < self.low[ty] { self.low[ty] = self.low[child]; }
+            } else if self.on_stack[child] && self.index[child] < self.low[ty] {
+                self.low[ty] = self.index[child];
+            }
+        }
+        if self.low[ty] == self.index[ty] {
+            while let Some(member) = self.stack.pop() {
+                self.on_stack[member] = false;
+                self.component[member] = ty;
+                if member == ty { break; }
+            }
+        }
+    }
+
+    fn of(&mut self, program: &ir::Program, ty: usize) -> Vec<usize> {
+        if let Some(kinds) = &self.kinds[ty] { return kinds.clone(); }
+        let mut kinds = Vec::new();
+        if program.types[ty].name.starts_with(HANDLE) || program.types[ty].name.starts_with(ARENA) {
+            if let Some(kind) = kind_of(program, ty) { kinds.push(kind); }
+        }
+        for child in children(program, ty) {
+            if !self.cyclic(program, ty, child) { kinds.extend_from_slice(&self.of(program, child)); }
+        }
+        self.kinds[ty] = Some(kinds.clone());
+        kinds
+    }
+
+    /// Slots `child` occupies inside `parent`: none across a recursive cycle.
+    fn within(&mut self, program: &ir::Program, parent: usize, child: usize) -> usize {
+        if self.cyclic(program, parent, child) { return 0; }
+        self.len(program, child)
+    }
+
+    /// Per slot: whether a callee can write it into the caller's storage.
+    fn writable(&mut self, program: &ir::Program, ty: usize, under: bool) -> Vec<bool> {
+        let name = &program.types[ty].name;
+        if name.starts_with(HANDLE) { return vec![under; self.len(program, ty)]; }
+        let mut flags = Vec::new();
+        if name.starts_with(ARENA) {
+            if kind_of(program, ty).is_some() { flags.push(under); }
+        }
+        let inner = match &program.types[ty].kind {
+            _ if name.starts_with(ARENA) => under,
+            TypeKind::Ref { mutable, .. } | TypeKind::Slice { mutable, .. } => under || *mutable,
+            TypeKind::Cell { .. } | TypeKind::RefCell { .. } => true,
+            _ => under,
+        };
+        for child in children(program, ty) {
+            if !self.cyclic(program, ty, child) { flags.extend_from_slice(&self.writable(program, child, inner)); }
+        }
+        flags
+    }
+
+    fn len(&mut self, program: &ir::Program, ty: usize) -> usize {
+        self.of(program, ty).len()
+    }
+
+    /// The projected type and its first slot relative to the parent's first slot.
+    fn project(&mut self, program: &ir::Program, ty: usize, projection: &Projection) -> Option<(usize, usize)> {
+        let (inner, offset) = self.step(program, ty, projection)?;
+        // A projection never leaves its parent's slots; a position inside a recursive
+        // cycle is unknown.
+        if self.cyclic(program, ty, inner) || offset + self.len(program, inner) > self.len(program, ty) { return None; }
+        Some((inner, offset))
+    }
+
+    fn step(&mut self, program: &ir::Program, ty: usize, projection: &Projection) -> Option<(usize, usize)> {
+        let name = &program.types[ty].name;
+        let opaque = name.starts_with(ARENA) || name.starts_with(HANDLE);
+        match (projection, &program.types[ty].kind) {
+            (Projection::Deref, TypeKind::Ref { inner, .. }) | (Projection::Deref, TypeKind::Box { inner }) => Some((*inner, 0)),
+            (Projection::Index(_), TypeKind::Vec { inner }) | (Projection::Index(_), TypeKind::Array { inner, .. })
+                | (Projection::Index(_), TypeKind::Slice { inner, .. }) => Some((*inner, 0)),
+            (Projection::Field(index), TypeKind::Struct { fields, .. }) if !opaque && *index < fields.len() => {
+                let mut offset = 0usize;
+                for field in &fields[..*index] { offset += self.within(program, ty, field.ty); }
+                Some((fields[*index].ty, offset))
+            }
+            (Projection::VariantField(variant, index), TypeKind::Enum { variants, .. })
+                if *variant < variants.len() && *index < variants[*variant].fields.len() => {
+                let mut offset = 0usize;
+                for earlier in &variants[..*variant] {
+                    for field in &earlier.fields { offset += self.within(program, ty, field.ty); }
+                }
+                for field in &variants[*variant].fields[..*index] { offset += self.within(program, ty, field.ty); }
+                Some((variants[*variant].fields[*index].ty, offset))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn field_type(program: &ir::Program, ty: usize, name: &str) -> Option<usize> {
+    let TypeKind::Struct { fields, .. } = &program.types[ty].kind else { return None; };
+    fields.iter().find(|field| field.name == name).map(|field| field.ty)
+}
+
+/// Kind is the element of the zero-length `kind: [Kind; 0]` marker field.
+fn kind_of(program: &ir::Program, ty: usize) -> Option<usize> {
+    match &program.types[field_type(program, ty, "kind")?].kind {
+        TypeKind::Array { inner, .. } => Some(*inner),
+        _ => None,
+    }
+}
+
+/// T in Arena<T, Kind>: slots: Vec<Slot<T>>, Slot.value: Option<T>.
+fn arena_contents(program: &ir::Program, ty: usize) -> Option<usize> {
+    let TypeKind::Vec { inner } = &program.types[field_type(program, ty, "slots")?].kind else { return None; };
+    let value = field_type(program, *inner, "value")?;
+    let TypeKind::Enum { variants, .. } = &program.types[value].kind else { return None; };
+    let some = variants.iter().find(|variant| variant.fields.len() == 1)?;
+    Some(some.fields[0].ty)
+}
+
+fn primitive(program: &ir::Program, function: &ir::Function) -> Option<Prim> {
+    if !function.name.starts_with(METHODS) { return None; }
+    let rest = &function.name[METHODS.len()..];
+    let method = match rest.find('$') { Some(end) => &rest[..end], None => rest };
+    if method == "new" {
+        return if program.types[function.result].name.starts_with(ARENA) { Some(Prim::New) } else { None };
+    }
+    if function.params == 0 || function.locals.is_empty() { return None; }
+    let TypeKind::Ref { inner, .. } = &program.types[function.locals[0].ty].kind else { return None; };
+    if !program.types[*inner].name.starts_with(ARENA) { return None; }
+    Some(match method {
+        "insert" => Prim::Insert,
+        "contains" => Prim::Use,
+        "get" | "get_mut" | "remove" => Prim::Lookup,
+        "recognize" => Prim::Recognize,
+        _ => Prim::Plain,
+    })
+}
+
+/// Inferred signature: interface slots are the parameters' slots followed by the result's.
+#[derive(Clone, PartialEq)]
+struct Summary {
+    class: Vec<usize>,
+    fresh: Vec<bool>,
+    /// Parameter slots this function uses as one arena; each call checks them.
+    pairs: Vec<(usize, usize)>,
+}
+
+struct Assert {
+    handle: usize,
+    arena: usize,
+    at: a::Span,
+    via: Option<usize>,
+}
+
+struct Violation {
+    handle: (Option<a::Span>, Option<usize>),
+    arena: (Option<a::Span>, Option<usize>),
+    at: a::Span,
+    via: Option<usize>,
+}
+
+struct Body {
+    parent: Vec<usize>,
+    sites: Vec<Vec<a::Span>>,
+    params: Vec<Vec<usize>>,
+    base: Vec<usize>,
+    result: usize,
+    result_len: usize,
+    asserts: Vec<Assert>,
+}
+
+impl Body {
+    fn fresh(&mut self) -> usize {
+        let var = self.parent.len();
+        self.parent.push(var);
+        self.sites.push(Vec::new());
+        self.params.push(Vec::new());
+        var
+    }
+
+    fn find(&mut self, var: usize) -> usize {
+        let mut root = var;
+        while self.parent[root] != root { root = self.parent[root]; }
+        let mut current = var;
+        while self.parent[current] != root {
+            let next = self.parent[current];
+            self.parent[current] = root;
+            current = next;
+        }
+        root
+    }
+
+    fn unify(&mut self, left: usize, right: usize) {
+        let left = self.find(left);
+        let right = self.find(right);
+        if left == right { return; }
+        self.parent[right] = left;
+        let sites = self.sites[right].clone();
+        self.sites[right] = Vec::new();
+        self.sites[left].extend_from_slice(&sites);
+        let params = self.params[right].clone();
+        self.params[right] = Vec::new();
+        self.params[left].extend_from_slice(&params);
+    }
+
+    fn unify_all(&mut self, left: &[usize], right: &[usize]) {
+        if left.len() != right.len() { return; }
+        for index in 0..left.len() { self.unify(left[index], right[index]); }
+    }
+}
+
+struct Analysis<'p> {
+    program: &'p ir::Program,
+    layouts: Layouts,
+    primitives: Vec<Option<Prim>>,
+    summaries: Vec<Option<Summary>>,
+}
+
+fn location(function: &ir::Function, instruction: &ir::Instruction) -> a::Span {
+    a::Span { file: instruction.file.unwrap_or(function.file), line: instruction.line,
+        column: instruction.column, ..a::Span::default() }
+}
+
+impl Analysis<'_> {
+    fn relevant(&mut self, function: &ir::Function) -> bool {
+        if self.layouts.len(self.program, function.result) != 0 { return true; }
+        for local in &function.locals {
+            if self.layouts.len(self.program, local.ty) != 0 { return true; }
+        }
+        false
+    }
+
+    fn local(&mut self, body: &Body, function: &ir::Function, local: usize) -> Vec<usize> {
+        let len = self.layouts.len(self.program, function.locals[local].ty);
+        (body.base[local]..body.base[local] + len).collect()
+    }
+
+    fn place(&mut self, body: &Body, function: &ir::Function, place: &ir::Place) -> Vec<usize> {
+        let mut ty = function.locals[place.local].ty;
+        let mut start = body.base[place.local];
+        for projection in &place.projections {
+            match self.layouts.project(self.program, ty, projection) {
+                Some((inner, offset)) => { ty = inner; start += offset; }
+                None => return Vec::new(),
+            }
+        }
+        let len = self.layouts.len(self.program, ty);
+        (start..start + len).collect()
+    }
+
+    fn analyze(&mut self, function: &ir::Function) -> Body {
+        let mut body = Body {
+            parent: Vec::new(), sites: Vec::new(), params: Vec::new(),
+            base: Vec::new(), result: 0, result_len: 0, asserts: Vec::new(),
+        };
+        let mut interface = 0usize;
+        for index in 0..function.locals.len() {
+            body.base.push(body.parent.len());
+            let len = self.layouts.len(self.program, function.locals[index].ty);
+            for _ in 0..len {
+                let var = body.fresh();
+                if index < function.params {
+                    body.params[var].push(interface);
+                    interface += 1;
+                }
+            }
+        }
+        body.result = body.parent.len();
+        body.result_len = self.layouts.len(self.program, function.result);
+        for _ in 0..body.result_len { body.fresh(); }
+        let results: Vec<usize> = (body.result..body.parent.len()).collect();
+        for instruction in &function.body {
+            let at = location(function, instruction);
+            match &instruction.op {
+                Op::Read { dst, place, .. } | Op::Borrow { dst, place, .. }
+                    | Op::SliceBorrow { dst, place, .. } | Op::ViewRange { dst, place, .. } => {
+                    let target = self.local(&body, function, *dst);
+                    let source = self.place(&body, function, place);
+                    body.unify_all(&target, &source);
+                }
+                Op::Assign { place, src } => {
+                    let target = self.place(&body, function, place);
+                    let source = self.local(&body, function, *src);
+                    body.unify_all(&target, &source);
+                }
+                Op::Struct { dst, fields } => {
+                    for index in 0..fields.len() {
+                        let projected = ir::Place { local: *dst, projections: vec![Projection::Field(index)] };
+                        let target = self.place(&body, function, &projected);
+                        let source = self.local(&body, function, fields[index]);
+                        body.unify_all(&target, &source);
+                    }
+                }
+                Op::Variant { dst, variant, fields } => {
+                    for index in 0..fields.len() {
+                        let projected = ir::Place {
+                            local: *dst, projections: vec![Projection::VariantField(*variant, index)],
+                        };
+                        let target = self.place(&body, function, &projected);
+                        let source = self.local(&body, function, fields[index]);
+                        body.unify_all(&target, &source);
+                    }
+                }
+                Op::Array { dst, elements } => {
+                    let target = self.local(&body, function, *dst);
+                    for element in elements {
+                        let source = self.local(&body, function, *element);
+                        body.unify_all(&target, &source);
+                    }
+                }
+                Op::Intrinsic { dst, args, .. } => {
+                    // Container and replacement intrinsics move values of one element
+                    // type; positions of one Kind are merged.
+                    let mut groups: BTreeMap<usize, usize> = BTreeMap::new();
+                    let mut operands = args.clone();
+                    operands.push(*dst);
+                    for operand in operands {
+                        let kinds = self.layouts.of(self.program, function.locals[operand].ty);
+                        for index in 0..kinds.len() {
+                            let var = body.base[operand] + index;
+                            match groups.get(&kinds[index]) {
+                                Some(first) => body.unify(*first, var),
+                                None => { groups.insert(kinds[index], var); }
+                            }
+                        }
+                    }
+                }
+                Op::Return { src } => {
+                    let source = self.local(&body, function, *src);
+                    body.unify_all(&results, &source);
+                }
+                Op::Call { dst, function: callee, args } => {
+                    self.call(&mut body, function, *dst, *callee, args, at);
+                }
+                _ => {}
+            }
+        }
+        body
+    }
+
+    fn call(&mut self, body: &mut Body, function: &ir::Function, dst: usize, callee: usize, args: &[usize], at: a::Span) {
+        let result = self.local(body, function, dst);
+        if let Some(prim) = self.primitives[callee] {
+            if prim == Prim::New {
+                if !result.is_empty() { body.sites[result[0]].push(at); }
+                return;
+            }
+            if args.is_empty() { return; }
+            let arena = self.local(body, function, args[0]);
+            if arena.is_empty() { return; }
+            let operand = if args.len() > 1 { self.local(body, function, args[1]) } else { Vec::new() };
+            match prim {
+                Prim::Insert => {
+                    body.unify_all(&operand, &arena[1..]);
+                    if result.len() == 1 { body.unify(result[0], arena[0]); }
+                }
+                Prim::Use | Prim::Lookup => {
+                    if operand.len() == 1 {
+                        body.asserts.push(Assert { handle: operand[0], arena: arena[0], at, via: None });
+                    }
+                    if prim == Prim::Lookup { body.unify_all(&result, &arena[1..]); }
+                }
+                Prim::Recognize => {
+                    if result.len() == 1 { body.unify(result[0], arena[0]); }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(summary) = self.summaries[callee].clone() else { return; };
+        let mut slots = Vec::new();
+        for arg in args { slots.extend_from_slice(&self.local(body, function, *arg)); }
+        slots.extend_from_slice(&result);
+        if slots.len() != summary.class.len() { return; }
+        let mut classes = Vec::new();
+        for fresh in &summary.fresh {
+            let var = body.fresh();
+            if *fresh { body.sites[var].push(at); }
+            classes.push(var);
+        }
+        for index in 0..slots.len() { body.unify(slots[index], classes[summary.class[index]]); }
+        for (handle, arena) in &summary.pairs {
+            body.asserts.push(Assert { handle: slots[*handle], arena: slots[*arena], at, via: Some(callee) });
+        }
+    }
+
+    /// The summary, plus violations in the order the uses occur.
+    fn summarize(&mut self, function: &ir::Function) -> (Summary, Vec<Violation>) {
+        let mut body = self.analyze(function);
+        let mut interface = Vec::new();
+        let mut outputs = Vec::new();
+        for local in 0..function.params {
+            let slots = self.local(&body, function, local);
+            let flags = self.layouts.writable(self.program, function.locals[local].ty, false);
+            interface.extend_from_slice(&slots);
+            outputs.extend_from_slice(&flags);
+        }
+        for var in body.result..body.result + body.result_len {
+            interface.push(var);
+            outputs.push(true);
+        }
+        // Inputs that merely meet in a local (one variable holding either) do not flow
+        // into each other at the caller; only results and written storage export a class.
+        let mut exported: BTreeMap<usize, bool> = BTreeMap::new();
+        for index in 0..interface.len() {
+            let root = body.find(interface[index]);
+            if outputs[index] { exported.insert(root, true); }
+        }
+        let mut ids: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut class = Vec::new();
+        let mut fresh = Vec::new();
+        for var in interface {
+            let root = body.find(var);
+            if !exported.contains_key(&root) {
+                class.push(fresh.len());
+                fresh.push(false);
+                continue;
+            }
+            let id = match ids.get(&root) {
+                Some(id) => *id,
+                None => {
+                    let id = fresh.len();
+                    ids.insert(root, id);
+                    fresh.push(!body.sites[root].is_empty());
+                    id
+                }
+            };
+            class.push(id);
+        }
+        let mut pairs = Vec::new();
+        let mut violations = Vec::new();
+        for index in 0..body.asserts.len() {
+            let handle_var = body.asserts[index].handle;
+            let arena_var = body.asserts[index].arena;
+            let handle = body.find(handle_var);
+            let arena = body.find(arena_var);
+            if handle == arena { continue; }
+            let handle_minted = !body.sites[handle].is_empty();
+            let arena_minted = !body.sites[arena].is_empty();
+            let handle_known = handle_minted || !body.params[handle].is_empty();
+            let arena_known = arena_minted || !body.params[arena].is_empty();
+            if !handle_known || !arena_known { continue; }
+            if handle_minted || arena_minted {
+                violations.push(Violation {
+                    handle: (body.sites[handle].first().copied(), body.params[handle].first().copied()),
+                    arena: (body.sites[arena].first().copied(), body.params[arena].first().copied()),
+                    at: body.asserts[index].at,
+                    via: body.asserts[index].via,
+                });
+                continue;
+            }
+            for left in &body.params[handle] {
+                for right in &body.params[arena] { pairs.push((*left, *right)); }
+            }
+        }
+        pairs.sort();
+        let mut unique: Vec<(usize, usize)> = Vec::new();
+        for pair in pairs {
+            let repeated = match unique.last() { Some(last) => *last == pair, None => false };
+            if !repeated { unique.push(pair); }
+        }
+        let pairs = unique;
+        (Summary { class, fresh, pairs }, violations)
+    }
+
+    fn describe(&self, function: &ir::Function, side: (Option<a::Span>, Option<usize>)) -> String {
+        if let Some(site) = side.0 {
+            return format!("the arena created at {}:{}:{}", self.program.sources[site.file], site.line, site.column);
+        }
+        let Some(slot) = side.1 else { return "an unknown arena".to_string(); };
+        let mut seen = 0usize;
+        for local in 0..function.params {
+            let len = self.layouts.kinds[function.locals[local].ty].as_ref().map(|kinds| kinds.len()).unwrap_or(0);
+            if slot < seen + len { return format!("the arena of parameter `{}`", function.locals[local].name); }
+            seen += len;
+        }
+        "an input arena".to_string()
+    }
+}
+
+/// `Tree::value` rather than the hex-qualified instance name.
+fn display_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let marker = "$origin_".as_bytes();
+    let mut at = 0usize;
+    while at + marker.len() <= bytes.len() {
+        if &bytes[at..at + marker.len()] == marker {
+            let mut decoded: Vec<u8> = Vec::new();
+            let mut index = at + marker.len();
+            while index + 1 < bytes.len() && bytes[index] != b'$' {
+                let high = (bytes[index] as char).to_digit(16);
+                let low = (bytes[index + 1] as char).to_digit(16);
+                match (high, low) {
+                    (Some(high), Some(low)) => decoded.push((high * 16 + low) as u8),
+                    _ => return name.to_string(),
+                }
+                index += 2;
+            }
+            return match String::from_utf8(decoded) { Ok(text) => text, Err(_) => name.to_string() };
+        }
+        at += 1;
+    }
+    name.to_string()
+}
+
+fn identity(class_count: usize) -> Summary {
+    Summary { class: (0..class_count).collect(), fresh: vec![false; class_count], pairs: Vec::new() }
+}
+
+/// Refuse a std::arena handle used with an arena of a different identity.
+pub(crate) fn check_brands(program: &ir::Program) -> super::Result<()> {
+    if !program.types.iter().any(|ty| ty.name.starts_with(ARENA)) { return Ok(()); }
+    let mut analysis = Analysis {
+        program,
+        layouts: Layouts::new(program),
+        primitives: program.functions.iter().map(|function| primitive(program, function)).collect(),
+        summaries: vec![None; program.functions.len()],
+    };
+    let mut relevant = Vec::new();
+    for index in 0..program.functions.len() {
+        let function = &program.functions[index];
+        let wanted = analysis.primitives[index].is_none() && analysis.relevant(function);
+        if wanted {
+            let mut slots = analysis.layouts.len(program, function.result);
+            for local in 0..function.params { slots += analysis.layouts.len(program, function.locals[local].ty); }
+            analysis.summaries[index] = Some(identity(slots));
+            relevant.push(index);
+        }
+    }
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); program.functions.len()];
+    for caller in &relevant {
+        for instruction in &program.functions[*caller].body {
+            if let Op::Call { function, .. } = &instruction.op {
+                if !callers[*function].contains(caller) { callers[*function].push(*caller); }
+            }
+        }
+    }
+    let mut queued = vec![false; program.functions.len()];
+    let mut worklist = relevant.clone();
+    for index in &relevant { queued[*index] = true; }
+    // Summaries only coarsen; the bound is a guard against a defect, not a policy.
+    let mut budget = relevant.len() * 64 + 64;
+    while let Some(index) = worklist.pop() {
+        queued[index] = false;
+        let function = &program.functions[index];
+        if budget == 0 {
+            let at = match function.body.iter().find(|instruction| instruction.line != 0 && instruction.column != 0) {
+                Some(instruction) => location(function, instruction),
+                None => a::Span { file: function.file, line: 1, column: 1, ..a::Span::default() },
+            };
+            return Err(err(at, "E_BRAND_LIMIT", "arena brand inference exhausted its fixed-point budget"));
+        }
+        budget -= 1;
+        let (summary, _) = analysis.summarize(function);
+        let changed = match &analysis.summaries[index] { Some(old) => *old != summary, None => true };
+        if changed {
+            analysis.summaries[index] = Some(summary);
+            for caller in &callers[index] {
+                if !queued[*caller] { queued[*caller] = true; worklist.push(*caller); }
+            }
+        }
+    }
+    for index in relevant {
+        let function = &program.functions[index];
+        let (_, violations) = analysis.summarize(function);
+        if let Some(violation) = violations.first() {
+            let handle = analysis.describe(function, violation.handle);
+            let arena = analysis.describe(function, violation.arena);
+            let through = match violation.via {
+                Some(callee) => format!(" through `{}`", display_name(&program.functions[callee].name)),
+                None => String::new(),
+            };
+            return Err(err(violation.at, "E_BRAND", &format!(
+                "foreign arena handle: a handle from {} is used with {}{}; use `recognize` to move a handle between arenas",
+                handle, arena, through,
+            )));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,972 @@
+//! Sequential source-unit admission and streamed linking. Only one source/IR
+//! unit is retained; completed units retain authenticated interface locators.
+use super::*;
+use crate::check::units::{CheckedUnit, Dependency, Import, Interface, ReviewIdentity};
+use crate::units::{Definition, Plan, Projection};
+use std::collections::{BTreeMap, BTreeSet};
+
+
+mod inputs;
+mod law;
+mod review;
+pub(super) mod certificate;
+const RECORDS: &str = "unit-inputs";
+const PROJECTIONS: &str = "unit-source";
+
+#[derive(Clone)]
+struct Record {
+    name: String,
+    input: String,
+    interface: String,
+    projection: String,
+    dependency_sources: String,
+    dependencies: Vec<Dependency>,
+    inputs: Vec<u8>,
+    sources: Vec<String>,
+    messages: Vec<String>,
+    // Never decoded from a persisted input record. Populated only from the
+    // selected unit's authenticated projection or its fresh projected bytes.
+    requires: Option<Vec<String>>,
+}
+fn problem(detail: &str) -> String { format!("E_UNIT_SOURCE {detail}") }
+fn csv(values: &[String]) -> String {
+    let mut result = String::new();
+    for value in values {
+        if !result.is_empty() { result.push_str(","); }
+        result.push_str(value);
+    }
+    result
+}
+// Optional observational receipts; no count is used to authorize a cache hit.
+fn detail(world: &mut World, interface: &Interface, record: &Record, reused: bool,
+    checked_bodies: usize, object: Option<&crate::native::units::Object>) {
+    let mut dependencies: Vec<String> = Vec::new();
+    for value in &record.dependencies { dependencies.push(format!("{}:{}", value.name, value.identity)); }
+    let (object_digest, object_key, object_bytes) = match object {
+        Some(value) => (sha256::hex_digest(&value.encode()), value.key().to_string(), value.bytes()),
+        None => ("-".to_string(), "-".to_string(), 0usize),
+    };
+    let disposition = if reused { "reused" } else { "checked" };
+    world.stderr().write(format!("VELVALIA_UNIT_DETAIL name={} disposition={disposition} checked_bodies={checked_bodies} input={} sources={} interface={} body={} admission={} projection={} dependency_sources={} dependencies={} object={} object_key={} object_code_bytes={object_bytes}\n",
+        record.name, record.input, sha256::hex_digest(&record.inputs), record.interface, interface.body_identity(),
+        interface.admission_identity(), record.projection, record.dependency_sources, csv(&dependencies), object_digest, object_key).as_bytes());
+    for (index, function) in interface.program().functions.iter().enumerate() {
+        if !interface.defined(index) { continue; }
+        let Some(bound) = &function.authority else { continue; };
+        let mut host: Vec<String> = Vec::new();
+        for operation in interface.effects(index) {
+            if ir::authority_operation(operation) { host.push(operation.clone()); }
+        }
+        world.stderr().write(format!("VELVALIA_UNIT_AUTHORITY unit={} function={} declared=\"{}\" host=\"{}\"\n",
+            record.name, function.name, csv(&bound.operations), csv(&host)).as_bytes());
+    }
+}
+fn maximum(stats: &mut Stats, name: &str, value: usize) {
+    let prior = stats.counts.get(&name.to_string()).copied().unwrap_or(0usize);
+    if value > prior { stats.count(name, value); }
+}
+fn strings(out: &mut Vec<u8>, values: &[String]) {
+    store::push_word(out, values.len());
+    for value in values { store::push_bytes(out, value.as_bytes()); }
+}
+fn read_strings(reader: &mut store::Reader<'_>, limit: usize) -> Option<Vec<String>> {
+    let count = reader.word()?;
+    if count > limit / 8usize { return None; }
+    let mut result = Vec::new();
+    for _ in 0usize..count { result.push(reader.text()?); }
+    Some(result)
+}
+impl Record {
+    fn encode(&self) -> Vec<u8> {
+        let mut result = b"velvalia-unit-inputs-1\n"[..].to_vec();
+        for value in vec![self.name.clone(), self.input.clone(), self.interface.clone(), self.projection.clone(), self.dependency_sources.clone()] {
+            store::push_bytes(&mut result, value.as_bytes());
+        }
+        store::push_word(&mut result, self.dependencies.len());
+        for dependency in &self.dependencies {
+            store::push_bytes(&mut result, dependency.name.as_bytes());
+            store::push_bytes(&mut result, dependency.identity.as_bytes());
+        }
+        store::push_bytes(&mut result, &self.inputs);
+        strings(&mut result, &self.sources);
+        strings(&mut result, &self.messages);
+        result
+    }
+    fn decode(bytes: &[u8], expected: &str) -> Option<Self> {
+        let magic = b"velvalia-unit-inputs-1\n";
+        if !bytes.starts_with(magic) { return None; }
+        let mut reader = store::Reader::new(&bytes[magic.len()..]);
+        let name = reader.text()?;
+        if name != expected { return None; }
+        let input = reader.text()?;
+        let interface = reader.text()?;
+        let projection = reader.text()?;
+        let dependency_sources = reader.text()?;
+        let count = reader.word()?;
+        if count > bytes.len() / 16usize { return None; }
+        let mut dependencies = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for _ in 0usize..count {
+            let name = reader.text()?;
+            let identity = reader.text()?;
+            if !seen.insert(name.clone()) { return None; }
+            dependencies.push(Dependency { name, identity });
+        }
+        let inputs = reader.bytes()?;
+        let sources = read_strings(&mut reader, bytes.len())?;
+        let messages = read_strings(&mut reader, bytes.len())?;
+        if !reader.done() { return None; }
+        Some(Self { name, input, interface, projection, dependency_sources, dependencies, inputs, sources, messages, requires: None })
+    }
+}
+fn request_key(unit: &Definition, root: &str, options: &Options, entry: &str) -> String {
+    let mut result = b"velvalia-source-unit-request-2\n"[..].to_vec();
+    // The virtual root appears in native source tables under the manifest path.
+    for value in vec![unit.name.clone(), unit.source.clone(), root.to_string(), options.path.clone()] {
+        store::push_bytes(&mut result, value.as_bytes());
+    }
+    // The entry unit may export a selected private function. Its request must
+    // change when the manifest selects a different private binding.
+    let selected = if entry.split("::").next() == Some(unit.name.as_str()) { entry } else { "" };
+    store::push_bytes(&mut result, selected.as_bytes());
+    strings(&mut result, &unit.dependencies);
+    optional_key(&mut result, &options.library_directory);
+    store::push_word(&mut result, options.no_library as usize);
+    store::push_word(&mut result, options.input_bytes);
+    store::push_word(&mut result, options.configuration.debug_assertions as usize);
+    store::push_word(&mut result, options.configuration.doctest as usize);
+    store::push_word(&mut result, options.configuration.doc as usize);
+    sha256::hex_digest(&result)
+}
+fn dependencies(unit: &Definition, records: &mut Records) -> Result<Vec<Dependency>, String> {
+    let mut identities: BTreeMap<String, String> = BTreeMap::new();
+    for name in &unit.dependencies {
+        let record = records.get(name)?.ok_or_else(|| problem("dependency has not been admitted"))?;
+        identities.insert(name.clone(), record.interface.clone());
+        for dependency in &record.dependencies {
+            if let Some(prior) = identities.insert(dependency.name.clone(), dependency.identity.clone()) {
+                if prior != dependency.identity { return Err(problem("conflicting dependency interface identities")); }
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for (name, identity) in identities { result.push(Dependency { name, identity }); }
+    Ok(result)
+}
+fn source_dependencies(
+    unit: &Definition, expected: &[Dependency], records: &mut Records, plan: &mut crate::units::plan_disk::Plan,
+) -> Result<(Vec<String>, String), String> {
+    let mut allowed: BTreeSet<String> = BTreeSet::new();
+    for dependency in expected { allowed.insert(dependency.name.clone()); }
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    let mut pending = unit.dependencies.clone();
+    while let Some(name) = pending.pop() {
+        if !selected.insert(name.clone()) { continue; }
+        let record = records.get(&name)?.ok_or_else(|| problem("missing dependency source projection"))?;
+        let required = record.requires.as_ref().ok_or_else(|| problem("dependency projection has not been admitted"))?;
+        for needed in required {
+            if allowed.contains(needed) && !selected.contains(needed) { pending.push(needed.clone()); }
+        }
+    }
+    let mut names = Vec::new();
+    let mut bytes = Vec::new();
+    for name in selected {
+        let record = records.get(&name)?.ok_or_else(|| problem("missing retained dependency record"))?;
+        store::push_bytes(&mut bytes, name.as_bytes());
+        // file!() in an imported template observes the provider's manifest
+        // path even when its virtual source and declaration bytes are identical.
+        let definition = plan.get(&name)?.ok_or_else(|| problem("missing selected dependency source mapping"))?;
+        store::push_bytes(&mut bytes, definition.source.as_bytes());
+        store::push_bytes(&mut bytes, record.interface.as_bytes());
+        store::push_bytes(&mut bytes, record.projection.as_bytes());
+        names.push(name);
+    }
+    Ok((names, sha256::hex_digest(&bytes)))
+}
+fn interface(store: &mut store::Store, record: &Record) -> Option<Interface> {
+    let key = Interface::store_key(&record.name, &record.input, &record.dependencies);
+    let domain = store.proof_domain();
+    let payload = store.get_verified(crate::check::units::STORE_NAMESPACE, &key)?;
+    let interface = Interface::restore_driver(&domain, &record.name, &record.input, &record.dependencies, payload)?;
+    if interface.identity() != record.interface.as_str() { return None; }
+    Some(interface)
+}
+fn projection(store: &mut store::Store, record: &Record) -> Option<Projection> {
+    let bytes = store.get(PROJECTIONS, &record.projection)?;
+    if sha256::hex_digest(&bytes) != record.projection { return None; }
+    Projection::decode(&bytes, &record.name)
+}
+
+fn input_expectations(bytes: &[u8]) -> Option<Vec<inputs::Expectation>> {
+    let mut reader = store::Reader::new(bytes);
+    let count = reader.word()?;
+    if count > bytes.len() / 24usize { return None; }
+    let mut result = Vec::new();
+    for _ in 0usize..count {
+        let directory = reader.text()?;
+        let path = reader.text()?;
+        let digest = reader.text()?;
+        if !digest.is_empty() {
+            if digest.len() != 64usize { return None; }
+            for byte in digest.as_str().bytes() {
+                if !byte.is_ascii_digit() && !(byte >= b'a' && byte <= b'f') { return None; }
+            }
+        }
+        result.push(inputs::Expectation { directory, path,
+            digest: if digest.is_empty() { None } else { Some(digest) } });
+    }
+    if !reader.done() { return None; }
+    Some(result)
+}
+
+// Cache reuse and the final revalidation open each pinned input under the same
+// policy as the fresh read, so a structural command's regular-file admission
+// also covers warmed receipts.
+fn current_input(
+    world: &mut World, root: &str, path: &str, secret: &Option<[u8; 32]>, limit: usize, regular: bool,
+) -> Option<Option<String>> {
+    let mut directory = world.directory(root).ok()?;
+    match open_input_as(&mut directory, path, regular) {
+        Ok(mut file) => {
+            let mut remaining = source::InputBudget::new(limit);
+            let bytes = source::read_input(&mut file, path, "input-bytes", &mut remaining).ok()?;
+            if bytes.len() == 32usize && secret.as_ref() == Some(&sha256::digest(&bytes)) { return None; }
+            Some(Some(sha256::hex_digest(&bytes)))
+        }
+        Err(errno) => { if errno == 2i64 || errno == 20i64 { Some(None) } else { None } }
+    }
+}
+
+// The fresh post-check comparison: structural commands reread each recorded
+// input through the same bounded, policy-aware current_input as cache reuse and
+// final revalidation, so a leaf swapped for a FIFO after the regular load is
+// refused instead of blocking the ordinary open. Other commands keep the store's
+// comparison unchanged.
+fn recorded_inputs_match(
+    world: &mut World, bytes: &[u8], secret: &Option<[u8; 32]>, limit: usize, regular: bool,
+) -> bool {
+    if !regular { return store::inputs_match(world, bytes); }
+    let Some(expected) = input_expectations(bytes) else { return false; };
+    for input in &expected {
+        match current_input(world, &input.directory, &input.path, secret, limit, true) {
+            Some(current) => { if current != input.digest { return false; } }
+            None => return false,
+        }
+    }
+    true
+}
+
+fn reusable_inputs(
+    world: &mut World, snapshot: &mut inputs_disk::Snapshot, bytes: &[u8],
+    secret: &Option<[u8; 32]>, limit: usize, regular: bool,
+) -> bool {
+    let Some(expected) = input_expectations(bytes) else { return false; };
+    snapshot.matches(&expected, &mut |root: &str, path: &str| -> Option<Option<String>> {
+        current_input(world, root, path, secret, limit, regular)
+    })
+}
+
+fn final_inputs_match(
+    world: &mut World, snapshot: &mut inputs_disk::Snapshot, secret: &Option<[u8; 32]>, limit: usize, regular: bool,
+) -> Result<bool, String> {
+    snapshot.verify(&mut |root: &str, path: &str| -> Option<Option<String>> {
+        current_input(world, root, path, secret, limit, regular)
+    }).map_err(|detail: String| problem(&detail))
+}
+fn type_children(value: &ir::Type, pending: &mut Vec<usize>) {
+    match &value.kind {
+        ir::TypeKind::Function { params, result, .. } => { pending.extend_from_slice(params); pending.push(*result); }
+        ir::TypeKind::Dyn { slots, .. } => { for slot in slots { pending.extend_from_slice(&slot.params); pending.push(slot.result); } }
+        ir::TypeKind::Struct { fields, .. } => { for field in fields { pending.push(field.ty); } }
+        ir::TypeKind::Enum { variants, .. } => { for variant in variants { for field in &variant.fields { pending.push(field.ty); } } }
+        ir::TypeKind::Ref { inner, .. } | ir::TypeKind::Slice { inner, .. }
+        | ir::TypeKind::Array { inner, .. } | ir::TypeKind::Vec { inner } | ir::TypeKind::Box { inner }
+        | ir::TypeKind::Cell { inner } | ir::TypeKind::RefCell { inner } => pending.push(*inner),
+        ir::TypeKind::Guard { reference, .. } => pending.push(*reference),
+        _ => {}
+    }
+}
+// An opaque source placeholder is not an executable fallback for an owner
+// binding withheld from its authenticated interface. Check all address-taking
+// edges as well as direct calls, including unused dynamic witnesses.
+fn check_private_targets(program: &ir::Program, denied: &BTreeSet<usize>) -> Result<(), String> {
+    if denied.is_empty() { return Ok(()); }
+    for function in &program.functions {
+        for inst in &function.body {
+            if let ir::Op::Call { function: target, .. } | ir::Op::Bind { function: target, .. } = &inst.op {
+                if denied.contains(target) {
+                    return Err(format!("E_SEAL {}:{} {} is private to its defining unit",
+                        inst.line, inst.column, program.functions[*target].name));
+                }
+            }
+        }
+    }
+    for witness in &program.dyn_witnesses {
+        for method in &witness.methods {
+            if denied.contains(method) { return Err(format!("E_SEAL dynamic method {} is private to its defining unit", program.functions[*method].name)); }
+        }
+    }
+    Ok(())
+}
+
+// Include seals reachable through a public wrapper or through a signature.
+// Import slots retain their authenticated origins even through a reexport.
+fn exports_local_seal(program: &ir::Program, imports: &[Import], functions: &[usize], types: &[usize]) -> bool {
+    let mut imported: BTreeSet<usize> = BTreeSet::new();
+    for import in imports {
+        for (source, target) in &import.types {
+            if import.interface.type_seal(*source).is_some() { imported.insert(*target); }
+        }
+    }
+    let mut pending = types.to_vec();
+    for index in functions {
+        let function = &program.functions[*index];
+        pending.push(function.result);
+        for parameter in &function.locals[..function.params] { pending.push(parameter.ty); }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        let declared = &program.types[ty];
+        if declared.sealed() && !imported.contains(&ty) { return true; }
+        type_children(declared, &mut pending);
+    }
+    false
+}
+
+fn imports(
+    program: &mut ir::Program, interfaces: Vec<Interface>, projections: &[Projection],
+) -> Result<Vec<Import>, String> {
+    let mut types: BTreeMap<String, usize> = BTreeMap::new();
+    let mut functions: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, value) in program.types.iter().enumerate() {
+        if types.insert(value.name.clone(), index).is_some() { return Err(problem("duplicate normalized type identity")); }
+    }
+    for (index, value) in program.functions.iter().enumerate() { functions.insert(value.name.clone(), index); }
+    let mut result = Vec::new();
+    let mut private_targets: BTreeSet<usize> = BTreeSet::new();
+    for interface in interfaces {
+        let header = interface.program();
+        let projection = projections.iter().find(|value| value.name.as_str() == interface.name())
+            .ok_or_else(|| problem("missing authenticated declaration projection"))?;
+        let mut exported_names: BTreeSet<String> = BTreeSet::new();
+        for function in &header.functions { exported_names.insert(function.name.clone()); }
+        for name in &projection.opaque {
+            if !exported_names.contains(name) {
+                if let Some(target) = functions.get(name) { private_targets.insert(*target); }
+            }
+        }
+        let mut pending = Vec::new();
+        let mut wanted_functions: BTreeSet<usize> = BTreeSet::new();
+        for (index, function) in header.functions.iter().enumerate() {
+            if projection.opaque.contains(&function.name) && functions.contains_key(&function.name) { wanted_functions.insert(index); }
+        }
+        let prefix = format!("{}::", interface.name());
+        for (index, value) in header.types.iter().enumerate() {
+            if value.name.starts_with(&prefix) && types.contains_key(&value.name) { pending.push(index); }
+        }
+        let mut mapped_types: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut mapped_functions: BTreeMap<usize, usize> = BTreeMap::new();
+        loop {
+            while let Some(index) = pending.pop() {
+                if mapped_types.contains_key(&index) { continue; }
+                let value = &header.types[index];
+                let target = types.get(&value.name).copied().ok_or_else(|| problem(&format!("imported type {} was not instantiated", value.name)))?;
+                mapped_types.insert(index, target);
+                type_children(value, &mut pending);
+                for (ty, function) in &header.destructors { if *ty == index { wanted_functions.insert(*function); } }
+            }
+            let mut next = None;
+            for index in &wanted_functions { if !mapped_functions.contains_key(index) { next = Some(*index); break; } }
+            let Some(index) = next else { break; };
+            let function = &header.functions[index];
+            let target = functions.get(&function.name).copied().ok_or_else(|| problem(&format!("imported destructor or function {} is absent", function.name)))?;
+            mapped_functions.insert(index, target);
+            pending.push(function.result);
+            for local in &function.locals[..function.params] { pending.push(local.ty); }
+        }
+        let mut type_pairs = Vec::new();
+        for (source, target) in mapped_types {
+            program.types[target].seal_members = None;
+            type_pairs.push((source, target));
+        }
+        let mut function_pairs = Vec::new();
+        for (source, target) in mapped_functions {
+            // A declaration-only producer cannot infer the returned-view
+            // relation from its nonexecuting placeholder. The callee's admitted
+            // contract is the input to the independent caller body check.
+            program.functions[target].return_source = header.functions[source].return_source.clone();
+            program.functions[target].body.clear();
+            let count = program.functions[target].params;
+            while program.functions[target].locals.len() > count { program.functions[target].locals.pop(); }
+            function_pairs.push((source, target));
+        }
+        result.push(Import { interface, types: type_pairs, functions: function_pairs });
+    }
+    check_private_targets(program, &private_targets)?;
+    Ok(result)
+}
+fn exported_types(source: &ast::Program, program: &ir::Program, name: &str) -> Vec<usize> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let prefix = format!("{name}::");
+    for value in &source.structs {
+        let identity = crate::names::qualified(&value.module, &value.name);
+        if value.public != ast::Visibility::Private && identity.starts_with(&prefix) && value.generics.iter().all(|parameter| parameter.lifetime) { names.insert(identity); }
+    }
+    for value in &source.enums {
+        let identity = crate::names::qualified(&value.module, &value.name);
+        if value.public != ast::Visibility::Private && identity.starts_with(&prefix) && value.generics.iter().all(|parameter| parameter.lifetime) { names.insert(identity); }
+    }
+    let mut result = Vec::new();
+    for (index, value) in program.types.iter().enumerate() { if names.contains(&value.name) { result.push(index); } }
+    result
+}
+fn located_failure(manifest: &str, sources: &[String], problems: Vec<ast::Diagnostic>) -> String {
+    let mut located = Vec::new();
+    for mut problem in problems {
+        if problem.path.is_empty() {
+            if let Some(path) = sources.get(problem.file) { problem.path = path.clone(); }
+        }
+        located.push(problem);
+    }
+    ir_failure(manifest, located)
+}
+
+fn display_path(
+    plan: &mut crate::units::plan_disk::Plan, unit: &Definition,
+    imported: &mut BTreeMap<String, Option<String>>, root: &str, path: &str, manifest: &str,
+) -> Result<Option<String>, String> {
+    if path == "$units/root.vva" { return Ok(Some(manifest.to_string())); }
+    let prefix = "$units/";
+    if !path.starts_with(prefix) { return Ok(None); }
+    let Some((owner, suffix)) = path[prefix.len()..].split_once('/') else { return Ok(None); };
+    let source = if owner == unit.name.as_str() { unit.source.as_str() } else {
+        let name = owner.to_string();
+        if !imported.contains_key(&name) {
+            imported.insert(name.clone(), plan.get(owner)?.map(|definition: Definition| definition.source));
+        }
+        let Some(source) = imported.get(&name).unwrap() else { return Ok(None); };
+        source.as_str()
+    };
+    let Some(physical) = crate::units::physical_suffix(source, suffix) else { return Ok(None); };
+    Ok(Some(if root == "." { physical } else { format!("{root}/{physical}") }))
+}
+fn admit(
+    world: &mut World, unit: &Definition, plan: &mut crate::units::plan_disk::Plan, root: &str, manifest: &str,
+    expected: &[Dependency], source_names: &[String], source_identity: &str, records: &mut Records,
+    options: &Options, stats: &mut Stats, memo: &mut Memo, review_selected: bool, body_selected: bool,
+    previous: Option<&Interface>,
+) -> Result<(CheckedUnit, Record, Option<review::Evidence>, review::Claim, bool), String> {
+    let mut interfaces = Vec::new();
+    let mut projections = Vec::new();
+    {
+        let store = memo.store.as_mut().ok_or_else(|| problem("unit checking requires --store and --store-key"))?;
+        for name in source_names {
+            let record = records.get(name)?.ok_or_else(|| problem("missing dependency record"))?;
+            let interface = interface(store, &record).ok_or_else(|| problem("dependency interface was evicted or failed authentication; increase --store-bytes or retry"))?;
+            if interface.identity() != record.interface.as_str() { return Err(problem("dependency interface changed during checking")); }
+            interfaces.push(interface);
+            projections.push(projection(store, &record).ok_or_else(|| problem("dependency projection was evicted or failed authentication; increase --store-bytes or retry"))?);
+        }
+    }
+    let mut directory = world.directory(root).map_err(|errno: i64| io(root, "open unit source root", errno))?;
+    let mut library = match &options.library_directory {
+        Some(path) => Some(world.directory(path).map_err(|errno: i64| io(path, "open unit library root", errno))?),
+        None => None,
+    };
+    let standard = if options.no_library { None } else { Some("$std/lib.vva") };
+    // Structural commands (certificate) admit unit sources, modules and library
+    // files as regular files beneath their roots, like every other input.
+    let regular = options.regular_inputs;
+    let mut inputs = Vec::new();
+    let mut remaining = source::InputBudget::new(options.input_bytes);
+    let (source, files) = crate::units::load(unit, &projections, standard, options.configuration, &mut |path: &str| -> Result<Option<Vec<u8>>, String> {
+        let value = if path.starts_with("$std/") {
+            match library.as_mut() {
+                Some(directory) => {
+                    let value = read_bounded_as(directory, &path[5usize..], path, &mut remaining, regular)?;
+                    inputs.push(store::input(options.library_directory.as_ref().unwrap(), &path[5usize..], &value));
+                    value
+                }
+                None => embedded::library(path),
+            }
+        } else {
+            if !crate::units::beneath(path) { return Err(problem("unit source read must stay beneath its granted root")); }
+            let value = read_bounded_as(&mut directory, path, path, &mut remaining, regular)?;
+            inputs.push(store::input(root, path, &value));
+            value
+        };
+        if let Some(bytes) = &value {
+            if bytes.len() == 32usize && memo.private_source_digest.as_ref() == Some(&sha256::digest(bytes)) {
+                return Err(problem("source or include attempted to read the private unit authentication key"));
+            }
+        }
+        Ok(value)
+    })?;
+    stats.mark("unit_load")?;
+    // The retained manifest authenticates every virtual unit-to-source mapping.
+    // Keep the AST and generic projection identities virtual; only the explicit
+    // lowering input selects the physical paths returned by file!.
+    let mut display_sources = BTreeMap::new();
+    let mut selected_paths: Vec<String> = Vec::new();
+    for file in &source.files {
+        let selected = if file.path.starts_with("$std/") {
+            let library_root = options.library_directory.as_ref().map_or("library", |path| path.as_str());
+            format!("{library_root}/{}", &file.path[5usize..])
+        } else {
+            match display_path(plan, unit, &mut display_sources, root, &file.path, manifest)? {
+                Some(path) => path,
+                None => return Err(problem("selected unit source has no authenticated physical path")),
+            }
+        };
+        selected_paths.push(selected);
+    }
+    let mut definitions = elaborate::infer_resolved_report_with_source_paths(&source, false, false, &selected_paths,
+        Some(&crate::units::virtual_prefix(&unit.name)))
+        .map_err(|problems: Vec<ast::Diagnostic>| -> String { located_failure(manifest, &selected_paths, problems) })?;
+    let template_calls = definitions.take_template_calls();
+    let templates = definitions.take_packages();
+    let methods = crate::units::method_roots(&unit.name, &source);
+    let mut derive_exports = Vec::new();
+    let mut program = elaborate::lower_unit_definitions(definitions, &methods, &mut derive_exports)
+        .map_err(|problems: Vec<ast::Diagnostic>| -> String { located_failure(manifest, &selected_paths, problems) })?;
+    drop(selected_paths);
+    // The same origin projection is used by whole-program review. Keep it
+    // separate from manifest-specific linker names, and authenticate it
+    // only after the unit's ordinary independent checker admits its IR.
+    let labels = crate::meaning::certificate_names::OriginLabels::capture(&program);
+    let instances = crate::units::normalize(&source, &mut program)?;
+    let mut projected = crate::units::project(&unit.name, &source, &files, &instances)?;
+    for index in derive_exports {
+        let name = &program.functions[index].name;
+        if !projected.opaque.contains(name) { projected.opaque.push(name.clone()); }
+    }
+    projected.opaque.sort();
+    // Ordinary unit builds prepare disposable review evidence as well. A
+    // review-only refusal must never change ordinary unit admission.
+    let review_source = match crate::units::review_source(&unit.name, plan.entry(), &source, &instances, &projected) {
+        Ok(source) => Some(source), Err(error) if review_selected => return Err(error), Err(_) => None,
+    };
+    drop(files);
+    let projection_bytes = projected.encode();
+    let projection_key = sha256::hex_digest(&projection_bytes);
+    let input_bytes = store::encode_inputs(&inputs);
+    let mut identity = request_key(unit, root, options, plan.entry()).into_bytes();
+    store::push_bytes(&mut identity, &input_bytes);
+    store::push_bytes(&mut identity, source_identity.as_bytes());
+    store::push_bytes(&mut identity, projection_key.as_bytes());
+    let input = sha256::hex_digest(&identity);
+    maximum(stats, "units_max_definitions", source.functions.len());
+    maximum(stats, "units_max_types", program.types.len());
+    maximum(stats, "units_max_ir_functions", program.functions.len());
+    maximum(stats, "units_max_import_interfaces", interfaces.len());
+    maximum(stats, "units_max_sources", program.sources.len());
+    let mut projection_bytes_count = 0usize;
+    for dependency in &projections { for (_, bytes) in &dependency.files { projection_bytes_count += bytes.len(); } }
+    maximum(stats, "units_max_projection_bytes", projection_bytes_count);
+    stats.mark("unit_elaborate")?;
+    let mut exports = Vec::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        if projected.opaque.contains(&function.name) { exports.push(index); }
+    }
+    let types = exported_types(&source, &program, &unit.name);
+    let imported = imports(&mut program, interfaces, &projections)?;
+    drop(projections);
+    if exports_local_seal(&program, &imported, &exports, &types) {
+        let private = crate::units::private_functions(&unit.name, &source, &instances)?;
+        for call in &template_calls {
+            for binding in &instances[call.target] {
+                if binding.as_str() != plan.entry() && private.contains(binding) {
+                    return Err(format!("{}:{}:{}: E_SEAL generic function {} selects {binding}, which is private to its defining unit. Call an exported nongeneric owner operation.",
+                        call.path, call.line, call.column, call.template));
+                }
+            }
+        }
+        exports.retain(|index| {
+            let name = &program.functions[*index].name;
+            name.as_str() == plan.entry() || !private.contains(name)
+        });
+    }
+    let package_instances = crate::units::packages::instances(&unit.name, &mut program, &templates, &imported)?;
+    let package_exports = crate::units::packages::exports(&unit.name, &source, &templates, &imported)?;
+    drop(instances);
+    drop(source);
+    for index in 0usize..program.sources.len() {
+        let display = display_path(plan, unit, &mut display_sources, root, &program.sources[index], manifest)?;
+        if let Some(path) = display { program.sources[index] = path; }
+    }
+    let diagnostic_sources = program.sources.clone();
+    let (unit, reused) = match crate::check::units::check_unit_with_packages(&unit.name, &input, program, &imported, &exports, &types, &templates, &package_instances, &package_exports, previous) {
+        Ok(unit) => unit,
+        Err(problems) => return Err(located_failure(manifest, &diagnostic_sources, problems)),
+    };
+    stats.mark("unit_check")?;
+    let origins = match crate::meaning::certificate_names::origin_names(unit.program(), labels) {
+        Ok(names) => Some(names),
+        Err(error) if body_selected => return Err(error),
+        Err(_) => None,
+    };
+    let review_evidence = match review_source {
+        Some(source) => match review::Evidence::derive(&unit, source) {
+            Ok(value) => Some(value), Err(error) if review_selected => return Err(error), Err(_) => None,
+        },
+        None => None,
+    };
+    if unit.interface().dependencies() != expected { return Err(problem("checked import closure differs from the manifest")); }
+    let sources = if unit.program().sources.is_empty() { vec!["<ir>".to_string()] } else { unit.program().sources.clone() };
+    let record = Record {
+        name: unit.interface().name().to_string(), input, interface: unit.interface().identity().to_string(),
+        projection: projection_key, dependency_sources: source_identity.to_string(),
+        dependencies: expected.to_vec(), inputs: input_bytes, sources,
+        messages: crate::native::messages(unit.program()),
+        requires: Some(projected.requires),
+    };
+    if !recorded_inputs_match(world, &record.inputs, &memo.private_source_digest, options.input_bytes, options.regular_inputs) {
+        return Err(problem("unit sources changed during checking"));
+    }
+    let body_claim = {
+        let store = memo.store.as_mut().unwrap();
+        let key = Interface::store_key(&record.name, &record.input, &record.dependencies);
+        let body_claim = review::publish_body(store, &record, &unit, origins);
+        store.put(PROJECTIONS, &record.projection, &projection_bytes);
+        store.put(crate::check::units::STORE_NAMESPACE, &key, &unit.interface().encode());
+        if let Some(evidence) = &review_evidence { store.put(review::NAMESPACE, &key, &evidence.encode(unit.interface())); }
+        body_claim
+    };
+    Ok((unit, record, review_evidence, body_claim, reused))
+}
+
+fn stored_object(store: &mut store::Store, interface: &Interface, context: &crate::native::units::Context<'_>,
+    source_base: usize, sources: &[String]) -> Option<crate::native::units::Object> {
+    let key = crate::native::units::object_key(interface, context, source_base, sources);
+    let domain = store.proof_domain();
+    let payload = store.get_verified(crate::native::units::namespace(), &key)?;
+    crate::native::units::Object::open(&domain, interface, context, source_base, sources, payload)
+}
+
+struct Publication {
+    directory: Directory,
+    temporary: String,
+    name: String,
+    path: String,
+    complete: bool,
+}
+
+impl Publication {
+    fn new(world: &mut World, path: &str) -> Result<(Self, File), String> {
+        let (parent, name) = location(path);
+        let mut directory = world.directory(&parent).map_err(|errno: i64| io(&parent, "open output directory", errno))?;
+        let mut clock = world.clock();
+        let stamp = clock.nanoseconds().map_err(|errno: i64| io("clock", "read", errno))?;
+        let temporary = format!(".velvalia-unit-{stamp}.tmp");
+        let image = directory.create_new(&temporary).map_err(|errno: i64| io(path, "create temporary output", errno))?;
+        Ok((Self { directory, temporary, name, path: path.to_string(), complete: false }, image))
+    }
+    fn finish(&mut self, mut image: File) -> Result<(), String> {
+        image.set_executable().map_err(|errno: i64| io(&self.path, "set executable", errno))?;
+        self.directory.rename(&self.temporary, &self.name)
+            .map_err(|errno: i64| io(&self.path, "rename linked image", errno))?;
+        self.complete = true;
+        Ok(())
+    }
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        if !self.complete { let _ = self.directory.remove(&self.temporary); }
+    }
+}
+pub(super) fn run(world: &mut World, options: &Options, stats: &mut Stats, memo: &mut Memo) -> Result<u8, String> {
+    run_selected(world, options, stats, memo, &mut None, &mut None)
+}
+pub(super) fn review_interfaces(world: &mut World, options: &Options, stats: &mut Stats, memo: &mut Memo) -> Result<BTreeMap<String, ReviewIdentity>, String> {
+    let mut review = Some(BTreeMap::new());
+    run_selected(world, options, stats, memo, &mut review, &mut None)?;
+    let mut rows = BTreeMap::new();
+    for (name, (_, identity)) in review.unwrap() { rows.insert(name, identity); }
+    Ok(rows)
+}
+fn record_review(review: &mut Option<BTreeMap<String, (String, ReviewIdentity)>>, interface: &Interface, evidence: Option<review::Evidence>) -> Result<(), String> {
+    if let Some(rows) = review {
+        let evidence = evidence.ok_or_else(|| problem("missing authenticated review role evidence"))?;
+        let identity = evidence.identity(interface, rows)?;
+        rows.insert(interface.name().to_string(), (interface.identity().to_string(), identity));
+    }
+    Ok(())
+}
+fn run_selected(world: &mut World, options: &Options, stats: &mut Stats, memo: &mut Memo,
+    review: &mut Option<BTreeMap<String, (String, ReviewIdentity)>>,
+    bodies: &mut Option<BTreeMap<String, review::Claim>>) -> Result<u8, String> {
+    if memo.store.is_none() { return Err(problem("unit commands require an available --store DIRECTORY and --store-key PRIVATE_KEY")); }
+    let key = options.store_key.as_ref().ok_or_else(|| problem("missing private store key"))?;
+    memo.private_source_digest = Some(sha256::digest(&read_path(world, key)?));
+    let private_source_digest = memo.private_source_digest.clone();
+    let root = options.source_directory.as_ref().map_or(".", |value| value.as_str()).to_string();
+    if !crate::units::beneath(&options.path) { return Err(problem("unit manifest must be a relative path beneath --source-dir")); }
+    let manifest_path = if root == "." { options.path.clone() } else { format!("{root}/{}", options.path) };
+    let manifest = open_manifest(world, &root, &options.path, &manifest_path)?;
+    let plan_file = scratch_file(world, options, "plan")?;
+    let mut plan = crate::units::plan_disk::Plan::open(manifest, plan_file, &manifest_path, &private_source_digest, options.manifest_bytes)?;
+    let manifest_fingerprint = plan.fingerprint();
+    let build = options.command == "build-units";
+    let requirement = match &options.unit_law {
+        Some(path) => {
+            let request = law::Requirement::read(world, path, plan.entry())?;
+            request.validate_tool(options)?;
+            Some(request)
+        }
+        None => None,
+    };
+    let need_law_bodies = requirement.is_some() || plan.transition_law.is_some();
+    let runtime: Option<runtime::Runtime> = if build { Some(load_runtime_configured(world, &options.runtime_source, options.configuration)?) } else { None };
+    let context: Option<crate::native::units::Context<'_>> = match runtime.as_ref() {
+        Some(runtime) => Some(crate::native::units::Context::new(runtime)), None => None,
+    };
+    let output_path: String = match &options.output { Some(path) => path.clone(), None => format!("{}.elf", options.path) };
+    let mut publication: Option<Publication> = None;
+    let mut linker: Option<crate::native::units::Linker> = if build {
+        let (pending, output) = Publication::new(world, &output_path)?;
+        publication = Some(pending);
+        let relocations = scratch_file(world, options, "relocations")?;
+        let bindings = scratch_file(world, options, "bindings")?;
+        let linked = match crate::native::units::Linker::new(output, relocations, bindings) {
+            Ok(linked) => linked,
+            Err(error) => return Err(report(&manifest_path, error)),
+        };
+        Some(linked)
+    } else { None };
+    let record_file = scratch_file(world, options, "records")?;
+    let input_file = scratch_file(world, options, "inputs")?;
+    let mut records = Records::new(record_file)?;
+    let mut directories = vec![root.clone()];
+    if let Some(directory) = &options.library_directory { directories.push(directory.clone()); }
+    let mut snapshot = inputs_disk::Snapshot::new(input_file, directories).map_err(|detail: String| problem(&detail))?;
+    // Checking needs no final-image tables or table scratch capability.
+    let mut tables: Option<crate::native::units::ImageTables> = if build {
+        let file = scratch_file(world, options, "tables")?;
+        match crate::native::units::ImageTables::new(file) {
+            Ok(value) => Some(value),
+            Err(error) => return Err(report(&manifest_path, error)),
+        }
+    } else { None };
+    let mut reused = 0usize;
+    let mut checked = 0usize;
+    let mut emitted = 0usize;
+    while let Some(definition) = plan.next()? {
+        let expected = dependencies(&definition, &mut records)?;
+        let (source_names, source_identity) = source_dependencies(&definition, &expected, &mut records, &mut plan)?;
+        let request = request_key(&definition, &root, options, plan.entry());
+        let cached = memo.store.as_mut().unwrap().get(RECORDS, &request)
+            .and_then(|bytes: Vec<u8>| Record::decode(&bytes, &definition.name));
+        let mut ready: Option<(Interface, Record, Option<review::Evidence>, Option<review::Claim>)> = None;
+        if let Some(saved) = &cached {
+            let mut record = saved.clone();
+            if record.dependencies == expected && record.dependency_sources == source_identity {
+                let matches = reusable_inputs(world, &mut snapshot, &record.inputs, &private_source_digest, options.input_bytes, options.regular_inputs);
+                if matches {
+                    if let Some(interface) = interface(memo.store.as_mut().unwrap(), &record) {
+                        if let Some(projected) = projection(memo.store.as_mut().unwrap(), &record) {
+                            record.requires = Some(projected.requires);
+                            let evidence = if review.is_some() {
+                                let key = Interface::store_key(&record.name, &record.input, &record.dependencies);
+                                memo.store.as_mut().unwrap().get(review::NAMESPACE, &key)
+                                    .and_then(|bytes: Vec<u8>| review::Evidence::decode(&interface, &bytes))
+                            } else { None };
+                            let body = if bodies.is_some() {
+                                review::selected_body(memo.store.as_mut().unwrap(), &record, &interface)
+                            } else { None };
+                            if (review.is_none() || evidence.is_some()) && (bodies.is_none() || body.is_some()) {
+                                ready = Some((interface, record, evidence, body));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let source_base = match tables.as_ref() { Some(value) => value.source_count(), None => 0usize };
+        let mut object: Option<crate::native::units::Object> = None;
+        let mut missing_law_body = false;
+        if let Some((interface, record, _, _)) = &ready {
+            if build {
+                let context = context.as_ref().unwrap();
+                let store = memo.store.as_mut().unwrap();
+                if requirement.is_none() || law::reusable(store, record, interface) {
+                    object = stored_object(store, interface, context, source_base, &record.sources);
+                }
+            }
+            missing_law_body = need_law_bodies && !law::reusable(memo.store.as_mut().unwrap(), record, interface);
+        }
+        if missing_law_body || (build && object.is_none()) { ready = None; }
+        let record = match ready {
+            Some((interface, record, evidence, body)) => {
+                record_review(review, &interface, evidence)?;
+                if let Some(rows) = bodies { rows.insert(record.name.clone(), body.unwrap()); }
+                if options.stats { detail(world, &interface, &record, true, 0usize, object.as_ref()); }
+                reused += 1usize; record
+            }
+            None => {
+                // The old receipt attests only its own input and dependency set.
+                // The kernel compares it with the freshly elaborated candidate.
+                let previous = match &cached {
+                    Some(record) if reusable_inputs(world, &mut snapshot, &record.inputs, &private_source_digest, options.input_bytes, options.regular_inputs) =>
+                        interface(memo.store.as_mut().unwrap(), record),
+                    _ => None,
+                };
+                let (unit, record, evidence, body, body_reused) = admit(world, &definition, &mut plan, &root, &manifest_path,
+                    &expected, &source_names, &source_identity, &mut records, options, stats, memo,
+                    review.is_some(), bodies.is_some(), previous.as_ref())?;
+                if body_reused { reused += 1usize; } else { checked += 1usize; }
+                record_review(review, unit.interface(), evidence)?;
+                if let Some(rows) = bodies { rows.insert(record.name.clone(), body); }
+                if build {
+                    let context = context.as_ref().unwrap();
+                    let store = memo.store.as_mut().unwrap();
+                    // Object authentication and the complete current native key
+                    // govern code reuse independently of semantic body reuse.
+                    object = stored_object(store, unit.interface(), context, source_base, &record.sources);
+                    if object.is_none() {
+                        let generated = match crate::native::units::emit(&unit, context, source_base) {
+                            Ok(generated) => generated,
+                            Err(error) => return Err(report(&manifest_path, error)),
+                        };
+                        store.put(crate::native::units::namespace(), generated.key(), &generated.encode());
+                        object = Some(generated);
+                        emitted += 1usize;
+                    }
+                }
+                if need_law_bodies { law::remember(memo.store.as_mut().unwrap(), &record, &unit); }
+                if options.stats {
+                    let mut checked_bodies = 0usize;
+                    for index in 0usize..unit.program().functions.len() {
+                        if !body_reused && !unit.imported(index) { checked_bodies += 1usize; }
+                    }
+                    detail(world, unit.interface(), &record, body_reused, checked_bodies, object.as_ref());
+                }
+                memo.store.as_mut().unwrap().put(RECORDS, &request, &record.encode());
+                record
+            }
+        };
+        // Fresh records retain the digest of every byte actually loaded by
+        // admit; the cached observation never supplies a fresh input identity.
+        let required = input_expectations(&record.inputs)
+            .ok_or_else(|| problem("malformed selected unit input record"))?;
+        if !snapshot.require(&required).map_err(|detail: String| problem(&detail))? {
+            return Err(problem("conflicting source snapshots across units; linked output was not published"));
+        }
+        if let Some(tables) = tables.as_mut() {
+            if let Err(error) = tables.push(&record.sources, &record.messages) { return Err(report(&manifest_path, error)); }
+        }
+        if let Some(object) = object {
+            if let Err(error) = linker.as_mut().unwrap().push(object) { return Err(report(&manifest_path, error)); }
+        }
+        maximum(stats, "unit_input_cached_entries", snapshot.cached_entries());
+        maximum(stats, "units_max_dependency_identities", record.dependencies.len());
+        records.insert(&record)?;
+        stats.mark("unit_store_link")?;
+    }
+    stats.count("units_checked", checked);
+    stats.count("units_reused", reused);
+    stats.count("units_emitted", emitted);
+    let mut linked_image: Option<File> = None;
+    if build {
+        let owner = plan.entry().split("::").next().unwrap_or("").to_string();
+        let record = records.get(&owner)?.ok_or_else(|| problem("entry unit was not checked"))?;
+        let interface = interface(memo.store.as_mut().unwrap(), &record)
+            .ok_or_else(|| problem("entry interface was evicted before linking; increase --store-bytes"))?;
+        let selected = interface.program().functions.iter().position(|function| function.name.as_str() == plan.entry())
+            .ok_or_else(|| problem("ENTRY must name an exported nongeneric free function"))?;
+        let grants = crate::entry_grants::prepare(interface.program(), selected, &options.grants)?;
+        let (output, bytes) = match linker.unwrap().finish_with_tables(context.as_ref().unwrap(), &interface,
+            plan.entry(), &grants, tables.unwrap(), None) {
+            Ok(value) => value,
+            Err(error) => return Err(report(&manifest_path, error)),
+        };
+        linked_image = Some(output);
+        stats.count("emitted_bytes", bytes);
+    }
+    let law_receipt = match &requirement {
+        Some(requirement) => law::replay(world, options, requirement, &root, memo.store.as_mut().unwrap(), &mut records)?,
+        None => None,
+    };
+    let mut call_certificate = None;
+    if let Some(claim) = &plan.transition_law {
+        stats.mark("unit_before_transition")?;
+        match law::replay_transition(claim, plan.entry(), &root, memo.store.as_mut().unwrap(), &mut records, options.configuration)? {
+            law::Replay::States(states) => stats.count("unit_transition_valid_states", states),
+            law::Replay::Call { inputs, certificate } => {
+                stats.count("unit_call_law_inputs", inputs);
+                call_certificate = Some(certificate);
+            }
+        }
+        stats.mark("unit_transition_replay")?;
+    }
+    // Publication is bound to one coherent source snapshot. No stored interface
+    // can silently stand for a source file changed since its unit was visited.
+    if !final_inputs_match(world, &mut snapshot, &private_source_digest, options.input_bytes, options.regular_inputs)? { return Err(problem("source changed after unit checking; linked output was not published")); }
+    stats.count("unit_input_reads", snapshot.reads());
+    stats.count("unit_input_reused", snapshot.reused());
+    stats.count("unit_input_final", snapshot.required());
+    let total = records.len();
+    if total != plan.len() { return Err(problem("retained unit count differs from the manifest schedule")); }
+    snapshot.finish().map_err(|detail: String| problem(&detail))?;
+    records.finish()?;
+    plan.finish()?;
+    let manifest = open_manifest(world, &root, &options.path, &manifest_path)?;
+    if crate::units::plan_disk::fingerprint(manifest, &manifest_path, &private_source_digest, options.manifest_bytes)? != manifest_fingerprint {
+        return Err(problem("unit manifest changed during checking"));
+    }
+    if let Some(requirement) = &requirement { requirement.validate_input(world)?; }
+    if let Some(output) = linked_image {
+        publication.as_mut().unwrap().finish(output)?;
+        stats.mark("unit_publish")?;
+    }
+    if let Some(receipt) = &law_receipt { world.stdout().write(receipt.as_bytes()); }
+    if review.is_none() {
+        world.stdout().write(format!("VELVALIA_UNITS checked={checked} reused={reused} emitted={emitted} total={total}\n").as_bytes());
+        if let Some(certificate) = call_certificate { world.stdout().write(certificate.as_bytes()); }
+    }
+    Ok(0u8)
+}
+
+fn scratch_file(world: &mut World, options: &Options, kind: &str) -> Result<File, String> {
+    let root = options.store_directory.as_ref()
+        .ok_or_else(|| problem("unit scratch files require the selected store directory"))?;
+    let mut directory = world.directory(root.as_str())
+        .map_err(|errno: i64| io(root.as_str(), "open scratch directory", errno))?;
+    let mut clock = world.clock();
+    let stamp = clock.nanoseconds().map_err(|errno: i64| io("unit scratch clock", "read", errno))?;
+    let name = format!(".velvalia-unit-{stamp}-{kind}.scratch");
+    let path = format!("{root}/{name}");
+    let file = match directory.create_private(&name) {
+        Ok(file) => file,
+        Err(errno) => return Err(io(&path, "create private scratch file", errno)),
+    };
+    match directory.remove(&name) {
+        Ok(()) => Ok(file),
+        Err(errno) => Err(io(&path, "unlink scratch file", errno)),
+    }
+}
+
+
+mod inputs_disk;
+
+mod retained;
+
+use retained::Records;
+
+// The manifest is read beneath the granted --source-dir ROOT, never through a
+// fresh grant on its own parent: descendant directories resolve beneath ROOT
+// and the leaf must be a regular file that is not a symlink, checked before any
+// data open (so a FIFO cannot block). Both certificate sides and the final
+// fingerprint use this one route.
+fn open_manifest(world: &mut World, root: &str, relative: &str, label: &str) -> Result<File, String> {
+    let mut directory = world.directory(root)
+        .map_err(|errno: i64| io(root, "open unit source root", errno))?;
+    let (parent, name) = location(relative);
+    if parent == "." {
+        return directory.open_regular(&name).map_err(|errno: i64| io(label, "open regular manifest", errno));
+    }
+    let mut owner = directory.open_directory(&parent)
+        .map_err(|errno: i64| io(label, "open manifest directory beneath source root", errno))?;
+    owner.open_regular(&name).map_err(|errno: i64| io(label, "open regular manifest", errno))
+}

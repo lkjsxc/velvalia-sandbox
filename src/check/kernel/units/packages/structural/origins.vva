@@ -1,0 +1,198 @@
+//! IntegerOrigins/v1 and TypedLocalTransfer. Integer values never enter
+//! the scalar lattice. Their only observation is the relation of two
+//! exact, equally interpreted origins in one symbolic order class.
+use super::{Failure, Meter, Summary};
+use super::super::super::super::spec_flow::Edge;
+use crate::ir::{self, BinaryOp, Function, Op, TypeKind};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy)]
+struct IntegerOrigin { operand: usize, bits: u8, signed: bool }
+#[derive(Clone, Copy)]
+enum Value {
+    Reference(usize),
+    Integer(IntegerOrigin),
+    Scalar(i64), // Bool or a checked, internal i32 sign or literal
+    Ordering(usize),
+}
+fn predicate(op: BinaryOp, a: i64, b: i64) -> Result<Value, Failure> {
+    let truth = match op {
+        BinaryOp::Eq => a == b, BinaryOp::Ne => a != b,
+        BinaryOp::Lt => a < b, BinaryOp::Le => a <= b,
+        BinaryOp::Gt => a > b, BinaryOp::Ge => a >= b,
+        _ => return Err(Failure::unsupported("non-relation")),
+    };
+    Ok(Value::Scalar(truth as i64))
+}
+
+fn relation(op: BinaryOp, a: Value, b: Value, class: usize) -> Result<Value, Failure> {
+    match (a, b) {
+        (Value::Integer(x), Value::Integer(y)) => {
+            if x.bits != y.bits || x.signed != y.signed { return Err(Failure::Claim); }
+            // This is the sign of the mathematical relation, never the
+            // result of subtracting (or narrowing) the actual operands.
+            let sign = if x.operand == y.operand { 0i64 }
+                else if x.operand == 0usize { class as i64 - 1i64 }
+                else { 1i64 - class as i64 };
+            predicate(op, sign, 0)
+        }
+        (Value::Scalar(x), Value::Scalar(y)) => {
+            if op == BinaryOp::BitAnd { return Ok(Value::Scalar(x & y)); }
+            predicate(op, x, y)
+        }
+        _ => Err(Failure::UnsupportedInteger("threshold or erased origin".to_string())),
+    }
+}
+
+fn take(locals: &mut [Option<Value>], slot: usize) -> Result<Value, Failure> {
+    locals[slot].take().ok_or(Failure::Binding)
+}
+
+struct Transfer<'a> {
+    f: &'a Function,
+    subject: usize,
+    kind: &'a TypeKind,
+    ordering: usize,
+    edges: &'a [Edge],
+    summaries: &'a BTreeMap<usize, Summary>,
+}
+impl<'a> Transfer<'a> {
+    fn load(&self, value: Value, bits: &[i64; 2]) -> Result<Value, Failure> {
+        let Value::Reference(operand) = value else { return Err(Failure::Binding); };
+        match *self.kind {
+            TypeKind::Bool => Ok(Value::Scalar(bits[operand])),
+            TypeKind::Int { bits, signed } => Ok(Value::Integer(IntegerOrigin { operand, bits, signed })),
+            _ => Err(Failure::unsupported("unstructured read")),
+        }
+    }
+    fn call(&self, target: usize, a: Value, b: Value, class: usize) -> Result<Value, Failure> {
+        let summary = self.summaries.get(&target).ok_or(Failure::Binding)?;
+        if summary.subject != self.subject || !matches!(a, Value::Reference(0))
+            || !matches!(b, Value::Reference(1)) { return Err(Failure::Binding); }
+        let result = summary.table[class];
+        if summary.result == self.ordering { Ok(Value::Ordering(result as usize)) }
+        else { Ok(Value::Scalar(result)) }
+    }
+    fn output(&self, value: Value, class: usize) -> Result<i64, Failure> {
+        match value {
+            Value::Ordering(tag) if self.f.result == self.ordering && tag == class => Ok(tag as i64),
+            Value::Scalar(sign) if self.f.result == ir::I32 && sign == class as i64 - 1i64 => Ok(sign),
+            Value::Scalar(bit) if self.f.result == ir::BOOL && (bit == 0 || bit == 1) => Ok(bit),
+            _ => Err(Failure::Claim),
+        }
+    }
+    fn run(&self, class: usize, bits: &[i64; 2], meter: &mut Meter) -> Result<i64, Failure> {
+        meter.charge("transfer locals", self.f.locals.len(), 16, 64)?;
+        let mut locals = vec![None; self.f.locals.len()];
+        locals[0usize] = Some(Value::Reference(0));
+        locals[1usize] = Some(Value::Reference(1));
+        let mut pc = 0usize;
+        while let Some(row) = self.f.body.get(pc) {
+            meter.transfer()?;
+            let edge = self.edges[pc];
+            pc += 1usize;
+            match &row.op {
+                Op::Int { dst, value } => {
+                    let ty = self.f.locals[*dst].ty;
+                    if !(ty == ir::I32 && *value >= -1i64 && *value <= 2i64)
+                        && !(ty == ir::BOOL && (*value == 0 || *value == 1)) {
+                        return Err(Failure::unsupported("integer literal outside sign protocol"));
+                    }
+                    locals[*dst] = Some(Value::Scalar(*value));
+                }
+                Op::Read { dst, place, moving } => {
+                    let value = if *moving { take(&mut locals, place.local)? }
+                        else { locals[place.local].ok_or(Failure::Binding)? };
+                    locals[*dst] = Some(if place.projections.is_empty() { value } else {
+                        if self.f.locals[*dst].ty != self.subject { return Err(Failure::Claim); }
+                        self.load(value, bits)?
+                    });
+                }
+                Op::Borrow { dst, place, .. } => {
+                    if place.projections.as_slice() != &[ir::Projection::Deref] {
+                        return Err(Failure::unsupported("unstructured projection"));
+                    }
+                    let value = locals[place.local].ok_or(Failure::Binding)?;
+                    if !matches!(value, Value::Reference(_)) { return Err(Failure::Binding); }
+                    locals[*dst] = Some(value);
+                }
+                Op::Assign { place, src } => {
+                    let value = take(&mut locals, *src)?;
+                    locals[place.local] = Some(value);
+                }
+                Op::Drop { place } | Op::DropIf { place } => locals[place.local] = None,
+                Op::Unary { dst, op: ir::UnaryOp::Not, src } => {
+                    let Value::Scalar(bit) = take(&mut locals, *src)? else { return Err(Failure::Claim); };
+                    locals[*dst] = Some(Value::Scalar((bit == 0i64) as i64));
+                }
+                Op::Binary { dst, op, left, right } => {
+                    let a = take(&mut locals, *left)?;
+                    let b = take(&mut locals, *right)?;
+                    locals[*dst] = Some(relation(*op, a, b, class)?);
+                }
+                Op::Variant { dst, variant, .. } => locals[*dst] = Some(Value::Ordering(*variant)),
+                Op::TagTest { dst, place, variant } => {
+                    let Some(Value::Ordering(tag)) = locals[place.local] else {
+                        return Err(Failure::unsupported("unstructured tag test"));
+                    };
+                    locals[*dst] = Some(Value::Scalar((tag == *variant) as i64));
+                }
+                Op::Call { dst, function, args } => {
+                    let a = take(&mut locals, args[0usize])?;
+                    let b = take(&mut locals, args[1usize])?;
+                    locals[*dst] = Some(self.call(*function, a, b, class)?);
+                }
+                Op::If { condition } => {
+                    let Value::Scalar(bit) = take(&mut locals, *condition)? else { return Err(Failure::Claim); };
+                    let Edge::Branch(target) = edge else { return Err(Failure::Structure); };
+                    if bit == 0i64 { pc = target; }
+                }
+                Op::Else => {
+                    let Edge::Jump(target) = edge else { return Err(Failure::Structure); };
+                    pc = target;
+                }
+                Op::End => {}
+                Op::Return { src } => return self.output(take(&mut locals, *src)?, class),
+                Op::Trap { .. } => return Err(Failure::Claim),
+                _ => return Err(Failure::unsupported("transfer")),
+            }
+        }
+        Err(Failure::Coverage)
+    }
+}
+
+pub(super) fn check(f: &Function, subject: usize, kind: &TypeKind, ordering: usize, edges: &[Edge],
+    summaries: &BTreeMap<usize, Summary>, meter: &mut Meter) -> Result<[i64; 3], Failure> {
+    let transfer = Transfer { f, subject, kind, ordering, edges, summaries };
+    if matches!(kind, TypeKind::Int { .. }) { return integer_origins(&transfer, meter); }
+    let mut table = [0i64; 3];
+    let live = meter.live;
+    for class in 0usize..3usize {
+        if matches!(kind, TypeKind::Unit) && class != 1usize { continue; }
+        let bits = [(class == 2usize) as i64, (class == 0usize) as i64];
+        table[class] = transfer.run(class, &bits, meter)?;
+        meter.live = live;
+    }
+    // Bool has two equal pairs. A relation-only summary must agree on both.
+    if matches!(kind, TypeKind::Bool) && transfer.run(1, &[1i64, 1i64], meter)? != table[1usize] {
+        return Err(Failure::Claim);
+    }
+    Ok(table)
+}
+
+// IntegerOrigins/v1. Each run denotes *every* pair in its class at the
+// exact width and signedness of the checked references. The dummy bits
+// are never read for integers. Unsupported observations cannot escape
+// through a fallback transfer.
+fn integer_origins(transfer: &Transfer<'_>, meter: &mut Meter) -> Result<[i64; 3], Failure> {
+    let mut table = [0i64; 3];
+    let live = meter.live;
+    for class in 0usize..3usize {
+        table[class] = match transfer.run(class, &[0i64; 2], meter) {
+            Err(Failure::Unsupported(reason)) => return Err(Failure::UnsupportedInteger(reason)),
+            result => result?,
+        };
+        meter.live = live;
+    }
+    Ok(table)
+}

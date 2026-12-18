@@ -1,0 +1,226 @@
+//! Exercise raw unit admission and independent interpreted linking on identical bytes.
+pub mod check;
+pub mod diagnostic;
+pub mod entry_grants;
+pub mod child_image;
+pub(crate) mod facts;
+pub mod ir;
+pub mod ir_text;
+pub mod ir_binary;
+pub mod interpreter;
+pub mod runtime_memory;
+pub mod json;
+pub mod reuse;
+pub use std::sha256;
+mod unit_interpreter;
+
+use check::units::{self, CheckedUnit, Import};
+use diagnostic::Diagnostic;
+
+fn load(world: &mut World, stem: &str) -> ir::Program {
+    let mut directory = world.directory("tests/fixtures/sealed-units").unwrap();
+    let bytes = directory.open(&format!("{stem}.vvair")).unwrap().read_to_end().unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let decoded = ir_text::read(&text).unwrap();
+    assert!(ir_text::read(&ir_text::write(&decoded)).unwrap() == decoded);
+    assert!(ir_binary::read(&ir_binary::write(&decoded)).unwrap() == decoded);
+    decoded
+}
+
+fn no_imports() -> Vec<Import> { Vec::new() }
+
+fn imports(owner: &CheckedUnit, client: &ir::Program) -> Import {
+    unit_interpreter::named_import(owner, client).unwrap()
+}
+
+fn describe(error: &Diagnostic) -> String {
+    format!("{} at {}:{} {}", error.code, error.line, error.column, error.message)
+}
+
+fn identity_controls(provider: &CheckedUnit, client: &ir::Program, provider_name: &str) {
+    let interface = provider.interface();
+    let import = imports(provider, client);
+    assert!(units::unit_bindings(provider_name, client, &[imports(provider, client)]).is_err());
+    let other = units::check_unit("unrelated", "fixed-raw-owner", provider.program().clone(), &no_imports()).unwrap();
+    assert!(units::unit_bindings("client", client, &[imports(provider, client), imports(&other, client)]).is_err());
+    // Reexport does not transfer the declaring principal or renumber its slot.
+    let relay = units::check_unit("relay", "relay-v1", client.clone(), &[imports(provider, client)]).unwrap();
+    for (source, target) in &import.types {
+        if let Some(original) = interface.type_seal(*source) {
+            assert!(relay.type_seal(*target) == Some(original));
+            assert!(relay.interface().type_seal(relay.interface_type_index(*target).unwrap()) == Some(original));
+        }
+    }
+    let mut changed = provider.program().clone();
+    for id in 0usize..changed.types.len() {
+        let ty = &mut changed.types[id];
+        if let ir::TypeKind::Struct { sealed, .. } = &mut ty.kind { *sealed = false; ty.seal_members = None; }
+    }
+    let open = units::check_unit(provider_name, "fixed-raw-owner", changed, &no_imports()).unwrap();
+    let altered = open.interface();
+    assert!(interface.identity() != altered.identity());
+    assert!(units::unit_bindings("client", client, &[imports(&open, client)]).is_err());
+    let producer = [7u8; 32];
+    let key = [23u8; 32];
+    let deps: Vec<units::Dependency> = Vec::new();
+    let receipt = interface.receipt();
+    let seal = interface.seal(&producer, &key);
+    let old = receipt.authenticate(&producer, &key, provider_name, "fixed-raw-owner", &deps, &seal).unwrap();
+    for (source, _) in &import.types { assert!(old.type_seal(*source) == interface.type_seal(*source)); }
+    assert!(receipt.authenticate(&producer, &key, provider_name, "fixed-raw-owner", &deps,
+        &altered.seal(&producer, &key)).is_none());
+}
+
+// The foreign loan remains in field zero after appending a private scalar.
+// Moving the holder to field one changes the client's checked provenance.
+fn view_receipt_control(world: &mut World, previous: &units::Interface, variant: &str, expected: bool) {
+    let raw = load(world, &format!("views_{variant}"));
+    let provider = units::check_unit("views", variant, raw, &no_imports()).unwrap();
+    let client = load(world, &format!("whole_view_{variant}"));
+    let mut functions = Vec::new();
+    for at in 0usize..client.functions.len() { functions.push(at); }
+    let mut types = Vec::new();
+    for at in 0usize..client.types.len() { types.push(at); }
+    let import = imports(&provider, &client);
+    let probe = client.functions.iter().position(|f| f.name == "probe").unwrap();
+    let (_, replayed) = units::check_unit_with_receipt("client", variant, client.clone(),
+        &[imports(&provider, &client)], &functions, &types, Some(previous)).unwrap();
+    assert_eq!(replayed, expected);
+    let image = unit_interpreter::link_provider("client", client, &provider, import.types, import.functions).unwrap();
+    let mut host: Vec<u8> = Vec::new();
+    let result = image.run(probe, &[0u64; 0], &mut host).unwrap();
+    assert!(matches!(result.value, interpreter::Scalar::Int { value: 42, .. }));
+}
+
+// Variant ordinals and reference-leaf modes are checking inputs even though
+// the dependent cannot inspect a sealed enum. Compare every replay to cold admission.
+fn enum_view_receipt_control(world: &mut World, previous: &units::Interface, variant: &str, expected: bool) {
+    let raw = load(world, &format!("enum_views_{variant}"));
+    let provider = units::check_unit("enum_views", variant, raw, &no_imports()).unwrap();
+    let client = load(world, &format!("enum_view_{variant}"));
+    let mut functions = Vec::new();
+    for at in 0usize..client.functions.len() { functions.push(at); }
+    let mut types = Vec::new();
+    for at in 0usize..client.types.len() { types.push(at); }
+    let replay = units::check_unit_with_receipt("client", variant, client.clone(),
+        &[imports(&provider, &client)], &functions, &types, Some(previous));
+    let fresh = units::check_unit("client", variant, client.clone(), &[imports(&provider, &client)]);
+    if variant == "mutable" {
+        match (replay, fresh) {
+            (Err(warm), Err(cold)) => {
+                assert!(warm[0].code == "E_TYPE" && warm[0].code == cold[0].code);
+                assert!(warm[0].line == cold[0].line && cold[0].line == 51usize);
+            }
+            _ => panic!("changed reference mode must match fresh refusal"),
+        }
+        return;
+    }
+    let (checked, replayed) = replay.unwrap();
+    let cold = fresh.unwrap();
+    assert_eq!(replayed, expected);
+    assert_eq!(checked.interface().admission_identity(), cold.interface().admission_identity());
+    let import = imports(&provider, &client);
+    let probe = client.functions.iter().position(|f| f.name == "probe").unwrap();
+    let image = unit_interpreter::link_provider("client", client, &provider, import.types, import.functions).unwrap();
+    let mut host: Vec<u8> = Vec::new();
+    let result = image.run(probe, &[0u64; 0], &mut host).unwrap();
+    assert!(matches!(result.value, interpreter::Scalar::Int { value: 42, .. }));
+}
+
+fn enum_view_receipts(world: &mut World) {
+    let raw = load(world, "enum_views_base");
+    let provider = units::check_unit("enum_views", "base", raw, &no_imports()).unwrap();
+    let client = load(world, "enum_view_base");
+    let previous = units::check_unit("client", "base", client.clone(), &[imports(&provider, &client)]).unwrap();
+    enum_view_receipt_control(world, previous.interface(), "trailing", true);
+    enum_view_receipt_control(world, previous.interface(), "leading", false);
+    enum_view_receipt_control(world, previous.interface(), "payload", false);
+    enum_view_receipt_control(world, previous.interface(), "mutable", false);
+}
+
+fn membership_receipts(world: &mut World) {
+    let original = load(world, "membership");
+    let exported = vec![3usize];
+    let types = vec![7usize];
+    let (previous, _) = units::check_unit_with_receipt("member", "original", original.clone(),
+        &no_imports(), &exported, &types, None).unwrap();
+    let mut swapped = original.clone();
+    swapped.functions[1].body = original.functions[2].body.clone();
+    swapped.functions[2].body = original.functions[1].body.clone();
+    swapped.functions[3].body[2].op = ir::Op::Bind { dst: 2, function: 2, environment: 1 };
+    for restored in [false, true] {
+        let receipt = if restored { Some(previous.interface()) } else { None };
+        let errors = units::check_unit_with_receipt("member", "swapped", swapped.clone(),
+            &no_imports(), &exported, &types, receipt).err().unwrap();
+        assert_eq!(errors[0].code, "E_SEAL");
+        assert_eq!(errors[0].line, 20usize);
+        assert!(errors[0].message.contains("Token") && errors[0].message.contains("sibling"));
+    }
+    let mut host: Vec<u8> = Vec::new();
+    let error = interpreter::run(&swapped, 3, &[0u64; 0], &mut host).err().unwrap();
+    assert_eq!(error.code(), "M_SEAL");
+    assert_eq!(error.function, 2usize);
+    assert_eq!(error.line, 20usize);
+    let mut expanded = original.clone();
+    expanded.types[7].seal_members = Some(vec![0usize, 1usize, 2usize, 3usize]);
+    let (changed, reused) = units::check_unit_with_receipt("member", "membership-only", expanded,
+        &no_imports(), &exported, &types, Some(previous.interface())).unwrap();
+    assert!(!reused);
+    assert!(previous.interface().identity() != changed.interface().identity());
+    for invalid in [vec![0usize, 0usize], vec![1usize, 0usize], vec![4usize]] {
+        let mut malformed = original.clone();
+        malformed.types[7].seal_members = Some(invalid);
+        assert!(units::check_unit("member", "invalid", malformed, &no_imports()).is_err());
+    }
+}
+
+fn run(world: &mut World, provider_name: &str, fixture: &str, line: usize) -> Result<(), String> {
+    let raw = load(world, provider_name);
+    let provider = units::check_unit(provider_name, "fixed-raw-owner", raw, &no_imports())
+        .map_err(|errors: Vec<Diagnostic>| describe(&errors[0]))?;
+    let client = load(world, fixture);
+    let probe = client.functions.iter().position(|f| f.name == "probe").unwrap();
+    let import = imports(&provider, &client);
+    let result = units::check_unit("client", fixture, client.clone(), &[imports(&provider, &client)]);
+    match result {
+        Ok(_) if line != 0usize => return Err("checker admitted the foreign access".to_string()),
+        Ok(unit) if fixture == "whole_view_relay" => {
+            view_receipt_control(world, unit.interface(), "trailing", true);
+            view_receipt_control(world, unit.interface(), "shifted", false);
+            enum_view_receipts(world);
+        }
+        Err(errors) => {
+            let diag = &errors[0];
+            if line == 0usize || diag.code != "E_SEAL" || diag.line != line { return Err(describe(diag)); }
+        }
+        _ => {}
+    }
+    if provider_name == "even" && fixture == "honest" {
+        identity_controls(&provider, &client, provider_name);
+        membership_receipts(world);
+    }
+    let image = unit_interpreter::link_provider("client", client, &provider, import.types, import.functions)
+        .map_err(|error: Diagnostic| describe(&error))?;
+    let mut host: Vec<u8> = Vec::new();
+    match image.run(probe, &[0u64; 0], &mut host) {
+        Ok(result) if line == 0usize && matches!(result.value, interpreter::Scalar::Int { value: 42, .. }) => Ok(()),
+        Err(error) if line != 0usize && error.line == line && error.code() == "M_SEAL" => Ok(()),
+        Err(error) => Err(format!("{} at {} {}", error.code(), error.line, error.message)),
+        Ok(_) => Err("interpreter returned an unexpected value".to_string()),
+    }
+}
+
+pub fn main(mut world: World) {
+    let args = world.args();
+    assert!(args.len() == 3usize);
+    let provider = String::from_utf8(args[0].clone()).unwrap();
+    let client = String::from_utf8(args[1].clone()).unwrap();
+    let line = String::from_utf8(args[2].clone()).unwrap().as_str().parse::<usize>().unwrap();
+    if let Err(detail) = run(&mut world, &provider, &client, line) {
+        world.stderr().write(format!("{provider}/{client}: {detail}\n").as_bytes());
+        world.set_exit_status(1u8);
+        return;
+    }
+    world.stdout().write(format!("{provider}/{client} {}\n",
+        if line == 0usize { "42".to_string() } else { format!("E_SEAL/M_SEAL at {line}") }).as_bytes());
+}

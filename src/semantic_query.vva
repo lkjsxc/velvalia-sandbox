@@ -1,0 +1,282 @@
+//! One-shot, bounded queries over an authenticated immutable snapshot.
+use crate::{semantic, semantic_facts, semantic_store, sha256, store};
+
+#[derive(Clone)]
+pub struct Options {
+    pub kind: String,
+    pub identity: String,
+    pub depth: usize,
+    pub limit: usize,
+    pub bytes: usize,
+    pub snapshot: Option<String>,
+    pub cursor: Option<String>,
+}
+impl Options {
+    pub fn new() -> Self {
+        Self { kind: "outline".to_string(), identity: "crate".to_string(), depth: 1usize,
+            limit: 30usize, bytes: 16384usize, snapshot: None, cursor: None }
+    }
+}
+#[derive(Clone)]
+struct Work {
+    kind: String,
+    identity: String,
+    depth: usize,
+    page: usize,
+    offset: usize,
+}
+fn work(kind: &str, identity: &str, depth: usize) -> Work {
+    Work { kind: kind.to_string(), identity: identity.to_string(), depth, page: 0usize, offset: 0usize }
+}
+fn expanded(kind: &str) -> bool {
+    matches!(kind, "outline" | "callees" | "callers" | "uses" | "dependents")
+}
+fn schedule(state: &mut Vec<Work>, kind: &str, identity: &str, depth: usize) {
+    if depth > 1usize && expanded(kind) { state.push(work(&format!("@{kind}"), identity, depth - 1usize)); }
+    state.push(work(kind, identity, depth));
+}
+// The neighborhood is always one edge deep. Only its root has authored text;
+// adjacent declarations contribute identities, locations and checked signatures.
+fn neighborhood(state: &mut Vec<Work>, identity: &str) {
+    state.push(work("text", identity, 1usize));
+    state.push(work("@neighborhood-uses", identity, 1usize));
+    state.push(work("uses", identity, 1usize));
+    state.push(work("@neighborhood-references", identity, 1usize));
+    state.push(work("references", identity, 1usize));
+    state.push(work("callees", identity, 1usize));
+    state.push(work("callers", identity, 1usize));
+    state.push(work("checked-signature", identity, 1usize));
+    state.push(work("signature", identity, 1usize));
+    state.push(work("meta", identity, 1usize));
+    state.push(work("neighborhood", identity, 1usize));
+}
+fn start(options: &Options) -> Vec<Work> {
+    let mut state = Vec::new();
+    if options.kind == "neighborhood" {
+        if options.identity.ends_with(".vva") {
+            state.push(work("@file-neighborhood", &options.identity, 1usize));
+        } else { neighborhood(&mut state, &options.identity); }
+    } else if options.kind == "slice" {
+        state.push(work("@slice", &options.identity, options.depth));
+        state.push(work("text", &options.identity, 1usize));
+        state.push(work("meta", &options.identity, 1usize));
+    } else if options.kind == "item" {
+        state.push(work("text", &options.identity, 1usize));
+        state.push(work("meta", &options.identity, 1usize));
+    } else { schedule(&mut state, &options.kind, &options.identity, options.depth); }
+    state
+}
+fn identity(snapshot: &str, options: &Options) -> String {
+    let mut bytes = b"velvalia-semantic-query-3"[..].to_vec();
+    store::push_bytes(&mut bytes, snapshot.as_bytes());
+    store::push_bytes(&mut bytes, options.kind.as_bytes()); store::push_bytes(&mut bytes, options.identity.as_bytes());
+    store::push_word(&mut bytes, options.depth);
+    sha256::hex_digest(&bytes)
+}
+fn encode(state: &[Work]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    store::push_word(&mut bytes, 3usize); store::push_word(&mut bytes, state.len());
+    for item in state {
+        store::push_bytes(&mut bytes, item.kind.as_bytes()); store::push_bytes(&mut bytes, item.identity.as_bytes());
+        store::push_word(&mut bytes, item.depth); store::push_word(&mut bytes, item.page); store::push_word(&mut bytes, item.offset);
+    }
+    bytes
+}
+fn decode(bytes: &[u8]) -> Option<Vec<Work>> {
+    let mut reader = store::Reader::new(bytes);
+    if reader.word()? != 3usize { return None; }
+    let count = reader.word()?;
+    if count > bytes.len() / 40usize { return None; }
+    let mut result = Vec::new();
+    for _ in 0usize..count {
+        let kind = reader.text()?; let identity = reader.text()?;
+        let depth = reader.word()?; let page = reader.word()?; let offset = reader.word()?;
+        if offset > 16usize { return None; }
+        result.push(Work { kind, identity, depth, page, offset });
+    }
+    if reader.done() { Some(result) } else { None }
+}
+fn hex(bytes: &[u8]) -> String {
+    let alphabet = b"0123456789abcdef"; let mut out = String::new();
+    for byte in bytes {
+        out.push(alphabet[(*byte >> 4u8) as usize] as char);
+        out.push(alphabet[(*byte & 15u8) as usize] as char);
+    }
+    out
+}
+fn digit(value: u8) -> Option<u8> {
+    if b'0' <= value && value <= b'9' { Some(value - b'0') }
+    else if b'a' <= value && value <= b'f' { Some(value - b'a' + 10u8) } else { None }
+}
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2usize != 0usize { return None; }
+    let mut out = Vec::new(); let mut at = 0usize;
+    while at < text.len() {
+        out.push(digit(text.as_bytes()[at])? * 16u8 + digit(text.as_bytes()[at + 1usize])?);
+        at += 2usize;
+    }
+    Some(out)
+}
+pub fn run<Q: store::QueryAccess>(store: &mut Q, selector: &str, options: &Options) -> Result<String, String> {
+    if !matches!(options.kind.as_str(), "outline" | "file-outline" | "neighborhood" | "item" | "text" | "slice" | "signature" | "meta" | "references" |
+        "uses" | "callers" | "callees" | "impls" | "instances" | "type" | "layout" | "authority" | "contracts" | "dependents") {
+        return Err("E_QUERY_KIND expected neighborhood|outline|file-outline|signature|meta|text|item|slice|references|uses|callers|callees|impls|instances|type|layout|authority|contracts|dependents; see velvalia query --help".to_string());
+    }
+    if options.limit == 0usize || options.bytes == 0usize || options.depth == 0usize {
+        return Err("E_QUERY_BOUND --limit, --bytes and --depth must be positive".to_string());
+    }
+    if options.kind == "neighborhood" && options.depth != 1usize {
+        return Err("E_QUERY_BOUND neighborhood only reports direct edges; use --depth 1".to_string());
+    }
+    let snapshot = semantic_store::open(&mut *store, selector, &options.snapshot)?;
+    // Selection reads authenticated metadata, never the current source tree.
+    // Literal historical, source-namespace and structural type keys have equal precedence.
+    let mut reader = semantic_store::Reader::new(snapshot.clone());
+    let mut choices: Vec<String> = Vec::new();
+    let mut detail = String::new();
+    let file_outline = options.kind == "file-outline" ||
+        (options.kind == "neighborhood" && options.identity.ends_with(".vva"));
+    let candidates = if file_outline { Vec::new() } else { semantic::selector_candidates(&options.identity, "QUERY")? };
+    for candidate in candidates {
+        if let Some(page) = reader.page(&mut *store, "meta", &candidate, 0usize)? {
+            let mut kind = "recorded identity".to_string();
+            for line in &page.lines {
+                if let Some(at) = line.find("kind=") {
+                    kind = line[at + 5usize..].split(' ').next().unwrap_or("").to_string();
+                }
+            }
+            if !detail.is_empty() { detail.push_str(", "); }
+            detail.push_str(&format!("{} ({kind})", semantic::quote(&candidate)));
+            choices.push(candidate);
+        }
+    }
+    if choices.len() > 1usize {
+        return Err(format!("{} E_QUERY_AMBIGUOUS select one canonical identity: {}; inspect its definition/dependencies with --kind neighborhood --id math::increment (use the selected identity)", semantic::quote(&options.identity), detail));
+    }
+    let requested = options.identity.clone();
+    let mut selected = options.clone();
+    if let Some(identity) = choices.pop() { selected.identity = identity; }
+    else if !file_outline {
+        if let Some(page) = reader.page(&mut *store, "@namespace-slot", &options.identity, 0usize)? {
+            let owner = page.lines.first().map_or("", |line| line.as_str());
+            return Err(format!("{} E_QUERY_ID constructor slot belongs to {}; inspect the owner with --kind neighborhood --id {}", semantic::quote(&options.identity), semantic::quote(owner), semantic::quote(owner)));
+        }
+    }
+    let options = &selected;
+    let request = identity(&snapshot.identity, options);
+    let mut state = match &options.cursor {
+        Some(cursor) => {
+            let raw = unhex(cursor).ok_or("E_QUERY_CURSOR malformed cursor")?;
+            let bytes = store.open_query_cursor(&request, &raw).ok_or("E_QUERY_CURSOR cursor does not authenticate for this snapshot and question")?;
+            decode(&bytes).ok_or("E_QUERY_CURSOR malformed authenticated state")?
+        }
+        None => start(options),
+    };
+    let mut output = semantic_facts::fact(&requested, "protocol", "query",
+        &format!("version=3 producer={} validation=authenticated-producing-compiler current-check=not-performed snapshot={} source={} checked-ir={} kind={} depth={} freshness=not-asserted source-reference-coverage=recorded-sites instance-coverage=demanded selection={}",
+            snapshot.producer, snapshot.identity, snapshot.source, snapshot.checked_ir, options.kind, options.depth,
+            if options.snapshot.is_some() { "explicit" } else { "stored-pointer" }));
+    if requested != options.identity { output.push_str(&format!(" selected={}", semantic::quote(&options.identity))); }
+    // This is reader guidance in the bounded protocol header, not a source
+    // or checked fact. The authenticated traversal and cursors are unchanged.
+    if matches!(options.kind.as_str(), "file-outline" | "outline") {
+        output.push_str(" next-query=\"For a returned declaration's definition and direct dependencies/users: query --kind neighborhood --id math::increment (use its returned ID)\"");
+    } else if matches!(options.kind.as_str(), "item" | "text" | "slice" | "signature" | "meta") {
+        let hint = format!("Definition and direct dependencies/users: query --kind neighborhood --id {}", semantic::quote(&options.identity));
+        output.push_str(&format!(" next-query={}", semantic::quote(&hint)));
+    }
+    output.push('\n');
+    let mut emitted = 0usize; let mut steps = 0usize;
+    let budget = options.limit.checked_mul(8usize).unwrap_or(!0usize - 32usize).checked_add(32usize).unwrap_or(!0usize);
+    while let Some(mut current) = state.pop() {
+        if emitted >= options.limit || steps >= budget { state.push(current); break; }
+        steps += 1usize;
+        let hidden = current.kind.starts_with('@');
+        let neighbor = current.kind.starts_with("neighbor-");
+        let query_kind = match current.kind.as_str() {
+            "@slice" | "@neighborhood-references" => "@references",
+            "@neighborhood-uses" => "@uses",
+            "neighbor-meta" => "meta",
+            "neighbor-signature" => "signature",
+            "neighbor-checked-signature" => "checked-signature",
+            _ => current.kind.as_str(),
+        };
+        let value = reader.page(&mut *store, query_kind, &current.identity, current.page)?;
+        let page = match value {
+            Some(page) => page,
+            None => {
+                if current.kind == "@file-neighborhood" {
+                    return Err(format!("E_QUERY_ID no authenticated file neighborhood for {} in this snapshot; build with --index; see velvalia query --help", semantic::quote(&current.identity)));
+                }
+                if hidden { continue; }
+                if current.kind == "file-outline" {
+                    return Err(format!("E_QUERY_ID no file outline for {} in this snapshot; use an indexed source path; for definition/dependencies: --kind neighborhood --id math::increment (use a declaration ID)", semantic::quote(&current.identity)));
+                }
+                if neighbor {
+                    semantic_store::Page { lines: vec![semantic_facts::fact(&current.identity, "protocol", "unavailable",
+                        &format!("kind={} reason=missing-authenticated-{}-fact", current.kind, query_kind))], next: None }
+                } else {
+                    if reader.page(&mut *store, "meta", &current.identity, 0usize)?.is_none() {
+                        if current.identity.ends_with(".vva") {
+                            return Err(format!("E_QUERY_ID no {} fact for {}; use --kind neighborhood --id src/math.vva (use your path) for definitions/dependencies, or file-outline for IDs",
+                                current.kind, semantic::quote(&current.identity)));
+                        }
+                        return Err(format!("E_QUERY_ID no {} fact for {}; use --kind outline --id crate to select an ID, then --kind neighborhood --id math::increment (use that ID) for definition/dependencies", current.kind, semantic::quote(&current.identity)));
+                    }
+                    semantic_store::Page { lines: vec![semantic_facts::fact(&current.identity, "protocol", "empty-indexed-result",
+                        &format!("kind={} claim=recorded-facts-only", current.kind))], next: None }
+                }
+            }
+        };
+        if current.offset >= page.lines.len() {
+            if current.offset > page.lines.len() { return Err("E_QUERY_CURSOR cursor exceeds its fact page".to_string()); }
+            if let Some(next) = page.next { current.page = next; current.offset = 0usize; state.push(current); }
+            continue;
+        }
+        let line = page.lines[current.offset].clone();
+        current.offset += 1usize;
+        if hidden {
+            let depth = current.depth;
+            let is_slice = current.kind == "@slice";
+            let is_file_member = current.kind == "@file-neighborhood";
+            let is_neighbor = matches!(current.kind.as_str(), "@neighborhood-references" | "@neighborhood-uses");
+            let child_kind = if is_slice { "signature".to_string() } else { current.kind[1usize..].to_string() };
+            state.push(current);
+            // The hidden edge keys carry canonical declaration IDs from the
+            // authenticated catalog. Never scrape identity guesses from text.
+            let mut cyclic = false;
+            for ancestor in &state { if ancestor.identity == line { cyclic = true; } }
+            if !cyclic {
+                if is_file_member { neighborhood(&mut state, &line); }
+                else if is_neighbor {
+                    state.push(work("neighbor-checked-signature", &line, 1usize));
+                    state.push(work("neighbor-signature", &line, 1usize));
+                    state.push(work("neighbor-meta", &line, 1usize));
+                } else {
+                    if is_slice && depth > 1usize { state.push(work("@slice", &line, depth - 1usize)); }
+                    schedule(&mut state, &child_kind, &line, depth);
+                }
+            }
+        } else {
+            let mut continuation_state = state.clone();
+            continuation_state.push(current.clone());
+            let continuation_reserve = semantic::quote(&options.identity).len() + 200usize
+                + (crate::reuse::header_size() + encode(&continuation_state).len()) * 2usize;
+            if output.len() + line.len() + 1usize + continuation_reserve > options.bytes {
+                current.offset -= 1usize; state.push(current);
+                if emitted == 0usize { return Err(format!("E_QUERY_BOUND one fact requires at least {} bytes", output.len() + line.len() + 1usize + continuation_reserve)); }
+                break;
+            }
+            output.push_str(&line); output.push('\n'); emitted += 1usize; state.push(current);
+        }
+    }
+    let continuation = if state.is_empty() { "none".to_string() }
+        else { hex(&store.query_cursor(&request, &encode(&state))) };
+    output.push_str(&semantic_facts::fact(&options.identity, "protocol", "continuation",
+        &format!("cursor={} facts={} pages-read={} traversal-steps={}", continuation, emitted, reader.reads, steps)));
+    output.push('\n');
+    if output.len() > options.bytes {
+        return Err(format!("E_QUERY_BOUND protocol and continuation require {} bytes", output.len()));
+    }
+    Ok(output)
+}

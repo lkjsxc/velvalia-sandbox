@@ -1,0 +1,117 @@
+//! Driver entry points for the checked UEFI routes and the child image format.
+use super::{entry, io, location, publish, report, text, trap_number, Options, Stats};
+use crate::{check, interpreter, ir_text};
+use crate::native::uefi::user;
+
+fn read_user_image(world: &mut World, path: &str) -> Result<(check::CheckedProgram, usize, Vec<u8>), String> {
+    let (parent, name) = location(path);
+    let mut directory = world.directory(&parent).map_err(|errno: i64| io(&parent, "open user image directory", errno))?;
+    let mut file = directory.open_regular(&name).map_err(|errno: i64| io(path, "open user image", errno))?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = file.read(&mut buffer[..]).map_err(|errno: i64| io(path, "read user image", errno))?;
+        if count == 0 { break; }
+        if bytes.len() + count > user::MAX_IR + 4096 + user::MAGIC.len() + 8 {
+            return Err(format!("{path}:1:1: E_TARGET velvalia-user image exceeds its extent"));
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    let Some((entry, ir, code)) = user::unpack(&bytes) else {
+        return Err(format!("{path}:1:1: E_TARGET expected velvalia-user v1 image"));
+    };
+    let ir = text(ir.to_vec(), path)?;
+    let program = ir_text::read_located(&ir, path).map_err(|problem| report(path, problem))?;
+    let checked = check::check(program).map_err(|problem| report(path, problem))?;
+    let image = user::emit(&checked, entry).map_err(|problem| report(path, problem))?;
+    if image.bytes[..] != code[..] {
+        return Err(format!("{path}:1:1: E_TARGET velvalia-user bytes differ from checked IR"));
+    }
+    Ok((checked, entry, image.bytes))
+}
+
+pub(super) fn run(world: &mut World, options: &Options, stats: &mut Stats, original: &check::CheckedProgram) -> Result<u8, String> {
+    let selected = entry(original.program(), &options.entry)?;
+    if options.user_target {
+        let image = user::emit(original, selected).map_err(|problem| report(&options.path, problem))?;
+        if options.command == "build" {
+            let bytes = user::pack(original, selected, &image).map_err(|problem| report(&options.path, problem))?;
+            stats.count("user_checked_text_bytes", image.checked_text);
+            stats.count("user_platform_text_bytes", image.platform_text);
+            stats.count("user_entry_text_bytes", image.entry_text);
+            stats.count("user_trap_text_bytes", image.trap_text);
+            stats.count("user_format_bytes", bytes.len() - image.bytes.len());
+            stats.count("emitted_bytes", bytes.len());
+            let path = match &options.output {
+                Some(path) => path.clone(),
+                None => format!("{}.vvauser", options.path),
+            };
+            publish(world, &path, &bytes, false)?;
+        }
+        return Ok(0);
+    }
+    let admitted = crate::native::uefi::admit(original, selected, &options.grants)
+        .map_err(|problem| report(&options.path, problem))?;
+    if admitted.memory != options.user_image.is_some() {
+        return Err("E_TARGET the UEFI memory route requires exactly one --user-image".to_string());
+    }
+    let child = if let Some(path) = &options.user_image {
+        Some(read_user_image(world, path)?)
+    } else { None };
+    if options.command == "run" {
+        let slots = admitted.model_leaves().ok_or("E_TARGET machine model requires a BootServices entry".to_string())?;
+        let input = if options.arguments.len() == 1 {
+            String::from_utf8(options.arguments[0].clone()).ok().and_then(|text| trap_number(&text))
+        } else if admitted.memory && options.arguments.is_empty() { Some(0) } else { None };
+        let byte = input.filter(|value: &u64| *value < 256)
+            .ok_or("E_USAGE provide one decimal input byte (0..255) after --".to_string())?;
+        let mut model = interpreter::MachineModel::new(slots, byte as u8);
+        if let Some((checked, entry, _)) = child {
+            model.child = Some(interpreter::MachineChild {
+                program: checked.program().clone(),
+                entry,
+            });
+        }
+        let result = interpreter::run_machine(original.program(), selected, &mut model).map_err(|problem| {
+            let path = original.program().sources.get(problem.file).map_or(options.path.as_str(), |path| path.as_str());
+            crate::runtime_diagnostics::full_located(path, problem.line, &problem.code(), &problem.message)
+        })?;
+        let mut report = "serial".to_string();
+        for byte in model.serial { report.push_str(&format!(" {:02x}", byte)); }
+        let vector = match model.vector {
+            Some(vector) => format!("{}", vector),
+            None => "none".to_string(),
+        };
+        let exit = match result {
+            Some(interpreter::Scalar::Int { value, .. }) => format!("{}", value),
+            Some(_) => return Err("E_TARGET machine model exit must be a u8".to_string()),
+            None => "idle".to_string(),
+        };
+        report.push_str(&format!("\nvector {}\nretries {}\nexit {}\n", vector, model.retries, exit));
+        world.stdout().write(report.as_bytes());
+    } else if options.command == "build" {
+        let empty = [0u8; 0];
+        let code = match &child { Some((_, _, code)) => &code[..], None => &empty[..] };
+        let image = admitted.emit(code).map_err(|problem| report(&options.path, problem))?;
+        stats.count("emitted_bytes", image.bytes.len());
+        stats.count("uefi_platform_text_bytes", image.platform_text);
+        stats.count("uefi_checked_text_bytes", image.checked_text);
+        if admitted.memory {
+            stats.count("uefi_entry_text_bytes", image.entry_text);
+            stats.count("uefi_trap_text_bytes", image.trap_text);
+            stats.count("uefi_leaf_text_bytes", image.leaf_text);
+            stats.count("uefi_veneer_text_bytes", image.veneer_text);
+            stats.count("uefi_embedded_text_bytes", image.embedded_text);
+            stats.count("uefi_section_padding_bytes", image.section_padding);
+        }
+        stats.mark("native_encode")?;
+        let path = match &options.output {
+            Some(path) => path.clone(),
+            None => format!("{}.efi", options.path),
+        };
+        publish(world, &path, &image.bytes, false)?;
+        stats.mark("write")?;
+    }
+    return Ok(0);
+
+}

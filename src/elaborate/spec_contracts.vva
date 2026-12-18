@@ -1,0 +1,414 @@
+//! Total scalar and length specification expressions are separate from ordinary expressions.
+//! No lookup, call, inference or expression lowering can enter this fragment.
+use super::{a, err, ir, Result, Compiler};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scalar { Bool, I64, Usize, Delta }
+
+fn scalar(types: &[ir::Type], ty: usize) -> Option<Scalar> {
+    match types.get(ty).map(|ty: &ir::Type| &ty.kind) {
+        Some(ir::TypeKind::Bool) => Some(Scalar::Bool),
+        Some(ir::TypeKind::Int { signed: true, bits: 64 }) => Some(Scalar::I64),
+        Some(ir::TypeKind::Int { signed: false, bits: 64 }) => Some(Scalar::Usize),
+        _ => None,
+    }
+}
+
+fn length(types: &[ir::Type], ty: usize) -> bool {
+    match types.get(ty).map(|ty: &ir::Type| &ty.kind) {
+        Some(ir::TypeKind::Ref { inner, mutable: false }) => matches!(
+            types.get(*inner).map(|ty: &ir::Type| &ty.kind),
+            Some(ir::TypeKind::Slice { mutable: false, .. }) | Some(ir::TypeKind::Str)),
+        _ => false,
+    }
+}
+
+fn owned_length(types: &[ir::Type], ty: usize, parameter: bool) -> bool {
+    let actual = match types.get(ty).map(|value: &ir::Type| &value.kind) {
+        Some(ir::TypeKind::Ref { inner, mutable: true }) if parameter => *inner,
+        Some(ir::TypeKind::Ref { .. }) => return false,
+        _ => ty,
+    };
+    let Some(value) = types.get(actual) else { return false; };
+    match &value.kind {
+        ir::TypeKind::Vec { .. } => true,
+        ir::TypeKind::Struct { fields, copy: false, .. }
+            if value.name == "$std::string::String" && fields.len() == 1usize
+                && fields[0].name == "bytes" => {
+            matches!(types.get(fields[0].ty).map(|value: &ir::Type| &value.kind),
+                Some(ir::TypeKind::Vec { inner }) if matches!(
+                    types.get(*inner).map(|value: &ir::Type| &value.kind),
+                    Some(ir::TypeKind::Int { bits: 8, signed: false })))
+        }
+        _ => false,
+    }
+}
+
+fn unsigned_decimal(text: &str) -> Option<u64> {
+    if text.is_empty() { return None; }
+    let mut value = 0u64;
+    for byte in text.as_bytes() {
+        if *byte < b'0' || *byte > b'9' { return None; }
+        let digit = (*byte - b'0') as u64;
+        if value > (18446744073709551615u64 - digit) / 10u64 { return None; }
+        value = value * 10u64 + digit;
+    }
+    Some(value)
+}
+
+fn decimal(text: &str, negative: bool) -> Option<i64> {
+    if text.is_empty() { return None; }
+    let limit = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 };
+    let mut value = 0u64;
+    for byte in text.as_bytes() {
+        if *byte < b'0' || *byte > b'9' { return None; }
+        let digit = (*byte - b'0') as u64;
+        if value > (limit - digit) / 10u64 { return None; }
+        value = value * 10u64 + digit;
+    }
+    if !negative { Some(value as i64) }
+    else if value == 9223372036854775808u64 { Some(-9223372036854775807i64 - 1i64) }
+    else { Some(-(value as i64)) }
+}
+
+fn precedence(operation: &str) -> usize {
+    match operation {
+        "||" => 1,
+        "&&" => 2,
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => 3,
+        "+" | "-" => 4,
+        "!" => 5,
+        _ => 0,
+    }
+}
+
+struct Parser<'a> {
+    declaration: &'a a::Function,
+    attribute: &'a a::Attribute,
+    types: &'a [ir::Type],
+    locals: &'a [ir::Local],
+    result: usize,
+    post: bool,
+    nodes: Vec<ir::SpecOp>,
+    kinds: Vec<Scalar>,
+    values: Vec<usize>,
+    operators: Vec<String>,
+    comparisons: Vec<bool>,
+}
+
+impl Parser<'_> {
+    fn problem(&self, message: &str) -> a::Diagnostic {
+        err(self.attribute.span, "E_CONTRACT", message)
+    }
+    fn push(&mut self, node: ir::SpecOp, kind: Scalar) {
+        self.values.push(self.nodes.len());
+        self.nodes.push(node);
+        self.kinds.push(kind);
+    }
+    fn promote_unsigned_literal(&mut self, index: usize) {
+        let literal = match &self.nodes[index] {
+            ir::SpecOp::Int(value) if *value >= 0 => Some(*value as u64),
+            _ => None,
+        };
+        if let Some(value) = literal {
+            self.nodes[index] = ir::SpecOp::Usize(value);
+            self.kinds[index] = Scalar::Usize;
+        }
+    }
+    fn reduce(&mut self, operation: &str) -> Result<()> {
+        let Some(right) = self.values.pop() else {
+            return Err(self.problem("specification operator has no operand"));
+        };
+        if operation == "!" {
+            if self.kinds[right] != Scalar::Bool {
+                return Err(self.problem("specification ! requires bool"));
+            }
+            self.push(ir::SpecOp::Not(right), Scalar::Bool);
+            return Ok(());
+        }
+        let Some(left) = self.values.pop() else {
+            return Err(self.problem("specification binary operator requires two operands"));
+        };
+        let Some(op) = ir::BinaryOp::parse(operation) else {
+            return Err(self.problem("operator is outside the specification fragment"));
+        };
+        if matches!(op, ir::BinaryOp::Add | ir::BinaryOp::Sub) {
+            // Only positive decimal literals gain a contextual usize type.
+            // Named i64 operands never silently change their signed meaning.
+            if self.kinds[left] == Scalar::Usize { self.promote_unsigned_literal(right); }
+            if self.kinds[right] == Scalar::Usize { self.promote_unsigned_literal(left); }
+        }
+        let kind = match op {
+            ir::BinaryOp::Add | ir::BinaryOp::Sub => {
+                if self.kinds[left] != Scalar::Usize || self.kinds[right] != Scalar::Usize {
+                    return Err(self.problem("specification arithmetic requires two usize operands (no chained arithmetic)"));
+                }
+                Scalar::Delta
+            }
+            ir::BinaryOp::Eq | ir::BinaryOp::Ne => {
+                if self.kinds[left] != self.kinds[right]
+                    && !(matches!(self.kinds[left], Scalar::Usize | Scalar::Delta)
+                        && matches!(self.kinds[right], Scalar::Usize | Scalar::Delta)) {
+                    return Err(self.problem("specification equality requires matching scalar or widened usize operands"));
+                }
+                Scalar::Bool
+            }
+            ir::BinaryOp::Lt | ir::BinaryOp::Le | ir::BinaryOp::Gt | ir::BinaryOp::Ge => {
+                if !((self.kinds[left] == Scalar::I64 && self.kinds[right] == Scalar::I64)
+                    || (matches!(self.kinds[left], Scalar::Usize | Scalar::Delta)
+                        && matches!(self.kinds[right], Scalar::Usize | Scalar::Delta))) {
+                    return Err(self.problem("specification ordering requires matching i64 or widened usize operands"));
+                }
+                Scalar::Bool
+            }
+            ir::BinaryOp::And | ir::BinaryOp::Or => {
+                if self.kinds[left] != Scalar::Bool || self.kinds[right] != Scalar::Bool {
+                    return Err(self.problem("specification boolean operators require bool operands"));
+                }
+                Scalar::Bool
+            }
+            _ => return Err(self.problem("operator is outside the specification fragment")),
+        };
+        self.push(ir::SpecOp::Binary { op, left, right }, kind);
+        Ok(())
+    }
+    fn atom(&mut self, token: &str, observe_length: bool) -> Result<()> {
+        if !observe_length && (token == "true" || token == "false") {
+            self.push(ir::SpecOp::Bool(token == "true"), Scalar::Bool);
+            return Ok(());
+        }
+        if !observe_length && token.as_bytes().first().is_some_and(|byte| byte.is_ascii_digit()) {
+            if token.ends_with("usize") {
+                let literal = &token[..token.len() - 5usize];
+                let Some(value) = unsigned_decimal(literal) else {
+                    return Err(self.problem("specification integer literal is outside the usize range"));
+                };
+                self.push(ir::SpecOp::Usize(value), Scalar::Usize);
+                return Ok(());
+            }
+            let Some(value) = decimal(token, false) else {
+                return Err(self.problem("specification integer literal is outside the i64 range"));
+            };
+            self.push(ir::SpecOp::Int(value), Scalar::I64);
+            return Ok(());
+        }
+        let name = crate::syntax::identifier_name(token);
+        if name == "result" {
+            if !self.post {
+                return Err(self.problem("result is available only in a postcondition"));
+            }
+            if observe_length {
+                if length(self.types, self.result) {
+                    self.push(ir::SpecOp::ResultLen, Scalar::Usize);
+                } else if owned_length(self.types, self.result, false) {
+                    self.push(ir::SpecOp::ResultOwnedLen, Scalar::Usize);
+                } else {
+                    return Err(self.problem("specification result length requires an immutable view or an owned Vec/String"));
+                }
+                return Ok(());
+            }
+            let Some(kind) = scalar(self.types, self.result) else {
+                return Err(self.problem("a specification can read only a bool, i64 or usize result"));
+            };
+            self.push(ir::SpecOp::Result, kind);
+            return Ok(());
+        }
+        let parameter = {
+            let mut found = None;
+            for (index, parameter) in self.declaration.params.iter().enumerate() {
+                if parameter.name == name { found = Some(index); break; }
+            }
+            found
+        };
+        let Some(index) = parameter else {
+            return Err(self.problem(&format!("unknown specification parameter {name}")));
+        };
+        if observe_length {
+            if length(self.types, self.locals[index].ty) {
+                self.push(ir::SpecOp::ParamLen(index), Scalar::Usize);
+            } else if owned_length(self.types, self.locals[index].ty, true) {
+                self.push(ir::SpecOp::ParamOwnedLen(index), Scalar::Usize);
+            } else {
+                return Err(self.problem("specification length requires an immutable view, owned Vec/String, or exclusive owned-container loan"));
+            }
+            return Ok(());
+        }
+        let Some(kind) = scalar(self.types, self.locals[index].ty) else {
+            return Err(self.problem("a specification can read only bool, i64 or usize parameters"));
+        };
+        self.push(ir::SpecOp::Param(index), kind);
+        Ok(())
+    }
+    fn parse(mut self) -> Result<ir::SpecClause> {
+        let mut at = 0usize;
+        let mut operand = true;
+        while at < self.attribute.args.len() {
+            let token = self.attribute.args[at].clone();
+            at += 1usize;
+            if operand {
+                if token == "!" || token == "(" {
+                    if token == "(" { self.comparisons.push(false); }
+                    self.operators.push(token);
+                    continue;
+                }
+                if token == "old" {
+                    if !self.post {
+                        return Err(self.problem("old is available only in a postcondition"));
+                    }
+                    // Only old(name.len()) is total: a named entry owned-container
+                    // snapshot, never an arbitrary expression or a return read.
+                    if at + 6usize >= self.attribute.args.len()
+                        || self.attribute.args[at] != "("
+                        || self.attribute.args[at + 2usize] != "."
+                        || self.attribute.args[at + 3usize] != "len"
+                        || self.attribute.args[at + 4usize] != "("
+                        || self.attribute.args[at + 5usize] != ")"
+                        || self.attribute.args[at + 6usize] != ")" {
+                        return Err(self.problem("old requires exactly a named owned-container .len()"));
+                    }
+                    let name = self.attribute.args[at + 1usize].clone();
+                    self.atom(&name, true)?;
+                    if !matches!(self.nodes.last(), Some(ir::SpecOp::ParamOwnedLen(_))) {
+                        return Err(self.problem("old requires an owned-container entry parameter"));
+                    }
+                    at += 7usize;
+                    operand = false;
+                    continue;
+                }
+                if token == "-" {
+                    let value = {
+                        if at >= self.attribute.args.len() {
+                            return Err(self.problem("specification minus must precede a decimal i64 literal"));
+                        }
+                        let literal = self.attribute.args[at].clone();
+                        match decimal(&literal, true) {
+                            Some(value) => value,
+                            None => return Err(self.problem("specification minus requires a decimal literal in the i64 range")),
+                        }
+                    };
+                    at += 1usize;
+                    self.push(ir::SpecOp::Int(value), Scalar::I64);
+                } else {
+                    if precedence(&token) != 0usize || token == ")" {
+                        return Err(self.problem("expected a specification scalar or parenthesized expression"));
+                    }
+                    let observe_length = at < self.attribute.args.len() && self.attribute.args[at] == ".";
+                    if observe_length {
+                        if at + 3usize >= self.attribute.args.len()
+                            || self.attribute.args[at + 1usize] != "len"
+                            || self.attribute.args[at + 2usize] != "("
+                            || self.attribute.args[at + 3usize] != ")" {
+                            return Err(self.problem("specification length must be a named parameter or result followed by .len()"));
+                        }
+                        at += 4usize;
+                    }
+                    self.atom(&token, observe_length)?;
+                }
+                operand = false;
+                continue;
+            }
+            if token == ")" {
+                let mut opened = false;
+                while let Some(operation) = self.operators.pop() {
+                    if operation == "(" { opened = true; break; }
+                    self.reduce(&operation)?;
+                }
+                if !opened {
+                    return Err(self.problem("specification has an unmatched closing parenthesis"));
+                }
+                self.comparisons.pop();
+                continue;
+            }
+            let level = precedence(&token);
+            if level == 0usize || token == "!" {
+                return Err(self.problem("expected an admitted specification operator; calls and non-unsigned arithmetic are outside the fragment"));
+            }
+            let group = self.comparisons.len() - 1usize;
+            if level == 3usize && self.comparisons[group] {
+                return Err(self.problem("specification comparisons cannot be chained without parentheses"));
+            }
+            self.comparisons[group] = level == 3usize;
+            while !self.operators.is_empty() {
+                let operation = {
+                    let index = self.operators.len() - 1usize;
+                    self.operators[index].clone()
+                };
+                if operation == "(" || precedence(&operation) < level { break; }
+                self.operators.pop();
+                self.reduce(&operation)?;
+            }
+            self.operators.push(token);
+            operand = true;
+        }
+        if operand {
+            return Err(self.problem("specification expression is empty or incomplete"));
+        }
+        while let Some(operation) = self.operators.pop() {
+            if operation == "(" {
+                return Err(self.problem("specification has an unclosed parenthesis"));
+            }
+            self.reduce(&operation)?;
+        }
+        if self.values.len() != 1usize || self.kinds[self.values[0usize]] != Scalar::Bool {
+            return Err(self.problem("a specification clause must have type bool"));
+        }
+        let span = self.attribute.span;
+        Ok(ir::SpecClause { nodes: self.nodes, file: span.file, line: span.line, column: span.column })
+    }
+}
+
+pub(super) fn lower(declaration: &a::Function, types: &[ir::Type], locals: &[ir::Local],
+    result: usize) -> Result<(Vec<ir::SpecClause>, Vec<ir::SpecClause>)> {
+    let mut requires = Vec::new();
+    let mut ensures = Vec::new();
+    for attribute in &declaration.attrs {
+        let post = match attribute.name.as_str() {
+            "requires" => false,
+            "ensures" => true,
+            _ => continue,
+        };
+        let parser = Parser {
+            declaration, attribute, types, locals, result, post,
+            nodes: Vec::new(), kinds: Vec::new(), values: Vec::new(), operators: Vec::new(), comparisons: vec![false],
+        };
+        let clause = parser.parse()?;
+        if post { ensures.push(clause); } else { requires.push(clause); }
+    }
+    Ok((requires, ensures))
+}
+
+
+pub(super) fn authored(function: &a::Function) -> bool {
+    function.attrs.iter().any(|attr| attr.name == "requires" || attr.name == "ensures")
+}
+
+impl Compiler<'_> {
+    pub(super) fn instance_specification(&self, index: usize, source: &a::Function,
+        locals: &[ir::Local], result: usize) -> Result<(Vec<ir::SpecClause>, Vec<ir::SpecClause>)> {
+        if let Some(method) = self.trait_authority_source(index) {
+            if method != index {
+                let declaration = &self.source.functions[method];
+                if !authored(declaration) && !authored(source) { return Ok((Vec::new(), Vec::new())); }
+                if declaration.params.len() != locals.len() {
+                    return Err(err(source.span, "E_CONTRACT", "implementation specification signature differs from its trait"));
+                }
+                let (requires, ensures) = lower(declaration, &self.types, locals, result)?;
+                if authored(source) {
+                    let (actual_pre, actual_post) = lower(source, &self.types, locals, result)?;
+                    // Omitted kinds inherit. Explicit restatements must preserve
+                    // the entire ordered graph; do not attempt implication.
+                    if !actual_pre.is_empty() && !ir::same_spec_clauses(&requires, &actual_pre) {
+                        return Err(err(source.attrs.iter().find(|attr| attr.name == "requires").unwrap().span,
+                            "E_CONTRACT", "implementation preconditions must exactly match the trait declaration"));
+                    }
+                    if !actual_post.is_empty() && !ir::same_spec_clauses(&ensures, &actual_post) {
+                        return Err(err(source.attrs.iter().find(|attr| attr.name == "ensures").unwrap().span,
+                            "E_CONTRACT", "implementation postconditions must exactly match the trait declaration"));
+                    }
+                }
+                return Ok((requires, ensures));
+            }
+        }
+        lower(source, &self.types, locals, result)
+    }
+}

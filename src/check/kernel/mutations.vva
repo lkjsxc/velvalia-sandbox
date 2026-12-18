@@ -1,0 +1,499 @@
+//! Write footprints and protected-loan uses from the ownership flow.
+use super::*;
+
+// Dynamic indices and indirect descriptor paths widen to their enclosing
+// place. Bound recursive call-path growth by the same prefix representation.
+pub(super) const PATH_LIMIT: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Kind { Write, Extract, Escape }
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Effect {
+    pub(super) input: InputLeaf,
+    pub(super) path: Vec<Projection>,
+    pub(super) kind: Kind,
+}
+
+pub(super) type Summary = Vec<Effect>;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Target {
+    input: Option<InputLeaf>,
+    path: Vec<Projection>,
+    exact: bool,
+    protected: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Transfer {
+    site: usize,
+    callee: usize,
+    input: InputLeaf,
+    target: Target,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ActualEffect {
+    pub(super) kind: Kind,
+    pub(super) origin: Origin,
+    pub(super) mutable: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Body {
+    effects: BTreeSet<Effect>,
+    calls: BTreeSet<Transfer>,
+}
+
+fn field_step(types: &[Type], ty: usize, projection: &Projection) -> Option<usize> {
+    match (projection, &types[ty].kind) {
+        (Projection::Field(slot), TypeKind::Struct { fields, .. }) => Some(fields.get(*slot)?.ty),
+        (Projection::Field(slot), TypeKind::Array { inner, len }) if *slot < *len => Some(*inner),
+        (Projection::VariantField(tag, slot), TypeKind::Enum { variants, .. }) =>
+            Some(variants.get(*tag)?.fields.get(*slot)?.ty),
+        _ => None,
+    }
+}
+
+pub(super) fn input_referent(types: &[Type], function: &Function, input: &InputLeaf) -> Option<usize> {
+    if input.index >= function.params { return None; }
+    for step in &input.projections {
+        if !matches!(step, Projection::Field(_) | Projection::VariantField(_, _)) { return None; }
+    }
+    let ty = projected_type(types, function.locals[input.index].ty, &input.projections)?;
+    let TypeKind::Ref { inner, .. } = types[ty].kind else { return None; };
+    Some(inner)
+}
+
+pub(super) fn valid(types: &[Type], function: &Function, row: &[Effect]) -> bool {
+    for index in 0usize..row.len() {
+        let effect = &row[index];
+        if (index != 0usize && row[index - 1usize] >= *effect) || effect.path.len() > PATH_LIMIT {
+            return false;
+        }
+        let Some(mut ty) = input_referent(types, function, &effect.input) else { return false; };
+        for projection in &effect.path {
+            let Some(next) = field_step(types, ty, projection) else { return false; };
+            ty = next;
+        }
+        if covered(&row[..index], effect) { return false; }
+    }
+    true
+}
+
+pub(super) fn parameter_path(function: &Function, types: &[Type], index: usize,
+    path: &[Projection]) -> Option<(InputLeaf, usize, usize)> {
+    let ty = function.locals[index].ty;
+    let start = if matches!(types[ty].kind, TypeKind::Ref { .. }) {
+        0usize
+    } else {
+        path.iter().position(|step| *step == Projection::Deref)? + 1usize
+    };
+    let selector = if start == 0usize { &path[..0usize] } else { &path[..start - 1usize] };
+    let leaf = projected_type(types, ty, selector)?;
+    let TypeKind::Ref { inner, .. } = types[leaf].kind else { return None; };
+    Some((InputLeaf { index, projections: selector.to_vec() }, inner, start))
+}
+
+fn protected_path(types: &[Type], function: &Function, mut ty: usize, path: &[Projection]) -> bool {
+    for step in path {
+        if linear_vector_owner(types, ty) { return true; }
+        let Some(next) = place_step(types, function, ty, step) else { return false; };
+        ty = next;
+    }
+    linear_vector_owner(types, ty)
+}
+
+pub(super) fn eligible_ancestor(types: &[Type], function: &Function, place: &Place) -> bool {
+    protected_path(types, function, function.locals[place.local].ty, &place.projections)
+}
+
+fn target(types: &[Type], function: &Function, source: &SourceBound, through_loan: bool) -> Target {
+    let origin = &source.origin;
+    let mut result = Target { input: None, path: Vec::new(), exact: source.exact, protected: false };
+    match origin.root {
+        Root::Static => {}
+        Root::Local(local) => {
+            result.protected = through_loan
+                && protected_path(types, function, function.locals[local].ty, &origin.projections);
+        }
+        Root::Parameter(index) => {
+            if let Some((input, mut ty, start)) = parameter_path(function, types, index, &origin.projections) {
+                let path = &origin.projections[start..];
+                result.protected = protected_path(types, function, ty, path);
+                result.input = Some(input);
+                for projection in path {
+                    let Some(next) = field_step(types, ty, projection) else { break; };
+                    if result.path.len() == PATH_LIMIT { break; }
+                    result.path.push(projection.clone());
+                    ty = next;
+                }
+                result.exact = result.exact && result.path.len() == path.len();
+            }
+        }
+    }
+    result
+}
+
+fn destructive(line: usize) -> Diagnostic {
+    error(line, "E_OBLIGATION", "a protected linear owner loan may not replace, move, drop or escape its payload")
+}
+
+pub(super) fn check_destructive(types: &[Type], function: &Function, state: &State,
+    place: &Place, line: usize) -> Result<(), Diagnostic> {
+    if state.reachable {
+        let resolved = resolve_origin(state, place);
+        for source in &resolved.sources {
+            if target(types, function, source, !resolved.parents.is_empty()).protected {
+                return Err(destructive(line));
+            }
+        }
+    }
+    Ok(())
+}
+
+// A descriptor can address storage containing other descriptors. Preserve
+// where each actual points even if its owner is local to this body.
+pub(super) fn exposed_sources(state: &State, mut pending: Vec<(SourceBound, bool, bool)>)
+    -> BTreeSet<(SourceBound, bool, bool)> {
+    let mut seen = BTreeSet::new();
+    while let Some((source, direct, mutable)) = pending.pop() {
+        if !seen.insert((source.clone(), direct, mutable)) { continue; }
+        if let Root::Local(local) = source.origin.root {
+            for holder in state.loans.for_holder(local) {
+                if is_prefix(&source.origin.projections, &holder.projections) {
+                    let nested = state.loans.get(&holder).unwrap();
+                    for source in &nested.sources { pending.push((source.clone(), false, mutable && nested.mutable)); }
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn exposed_targets(types: &[Type], function: &Function, state: &State, loan: &Loan) -> BTreeSet<Target> {
+    let mut result = BTreeSet::new();
+    let mut pending = Vec::new();
+    for source in &loan.sources { pending.push((source.clone(), true, loan.mutable)); }
+    for (source, direct, _) in exposed_sources(state, pending) {
+        let mut found = target(types, function, &source, true);
+        found.exact = found.exact && direct;
+        if found.input.is_some() || found.protected { result.insert(found); }
+    }
+    result
+}
+
+// Substitute the completed transitive row at the incoming call edge, before
+// transfer forgets the loans in the actual slots. Opaque origins keep their
+// enclosing prefix. The checked effect path has already been bounded.
+pub(super) fn actual_effects(state: &State, args: &[usize], row: &Summary) -> Vec<ActualEffect> {
+    let mut effects = BTreeSet::new();
+    for effect in row {
+        let holder = Place { local: args[effect.input.index], projections: effect.input.projections.clone() };
+        let Some(loan) = state.loans.get(&holder) else { continue; };
+        if !loan_active(state, loan) { continue; }
+        let mut pending = Vec::new();
+        for source in &loan.sources {
+            let mut mapped = source.clone();
+            if mapped.exact { mapped.origin = mapped.origin.project(&effect.path); }
+            pending.push((mapped, true, loan.mutable));
+        }
+        for (source, _, mutable) in exposed_sources(state, pending) {
+            effects.insert(ActualEffect { kind: effect.kind, origin: source.origin, mutable });
+        }
+    }
+    effects.into_iter().collect()
+}
+
+fn record(body: &mut Body, target: Target, kind: Kind, line: usize) -> Result<(), Diagnostic> {
+    if target.protected && kind != Kind::Write { return Err(destructive(line)); }
+    if let Some(input) = target.input {
+        body.effects.insert(Effect { input, path: target.path, kind });
+    }
+    Ok(())
+}
+
+fn place_effect(body: &mut Body, types: &[Type], function: &Function, state: &State,
+    place: &Place, kind: Kind, line: usize) -> Result<(), Diagnostic> {
+    if place.projections.is_empty() { return Ok(()); }
+    let resolved = resolve_origin(state, place);
+    for source in &resolved.sources {
+        let target = target(types, function, source, !resolved.parents.is_empty());
+        record(body, target, kind, line)?;
+    }
+    // A guard's payload dereference uses its hidden cell loan. Report a write
+    // on the cell because its interior is outside the summary path grammar.
+    let mut prefix = Place::local(place.local);
+    let mut ty = function.locals[place.local].ty;
+    for step in &place.projections {
+        if *step == Projection::Deref && matches!(types[ty].kind, TypeKind::Guard { .. }) {
+            let holder = resolve_origin(state, &prefix).storage(&prefix);
+            let mut cell = holder;
+            cell.projections.push(Projection::Field(0usize));
+            if let Some(loan) = state.loans.get(&cell) {
+                for source in &loan.sources {
+                    record(body, target(types, function, source, true), kind, line)?;
+                }
+            }
+        }
+        let Some(next) = place_step(types, function, ty, step) else { break; };
+        ty = next;
+        prefix.projections.push(step.clone());
+    }
+    Ok(())
+}
+
+fn descriptor_effect(body: &mut Body, types: &[Type], function: &Function, state: &State,
+    value: usize, kind: Kind, line: usize) -> Result<(), Diagnostic> {
+    for holder in state.loans.for_holder(value) {
+        let loan = state.loans.get(&holder).unwrap();
+        for target in exposed_targets(types, function, state, loan) {
+            record(body, target, kind, line)?;
+        }
+    }
+    Ok(())
+}
+
+fn opaque_use(body: &mut Body, types: &[Type], function: &Function, state: &State,
+    value: usize, line: usize) -> Result<(), Diagnostic> {
+    descriptor_effect(body, types, function, state, value, Kind::Write, line)?;
+    descriptor_effect(body, types, function, state, value, Kind::Extract, line)?;
+    descriptor_effect(body, types, function, state, value, Kind::Escape, line)
+}
+
+// Implicit cleanup can execute a registered destructor or release a guard.
+fn cleanup_effects(body: &mut Body, facts: &TypeFacts, types: &[Type], function: &Function,
+    state: &State, place: &Place, ty: usize, line: usize) -> Result<(), Diagnostic> {
+    if facts.release_shells[ty] || !facts.views.at(ty) || !state.maybe_live.at(place.local) {
+        return Ok(());
+    }
+    for source in &resolve_origin(state, place).sources {
+        if let Root::Local(local) = source.origin.root {
+            let prefix = &source.origin.projections;
+            for holder in state.loans.for_holder(local) {
+                if !is_prefix(prefix, &holder.projections) { continue; }
+                let mut selected = ty;
+                let mut custom = facts.destructors[selected];
+                for step in &holder.projections[prefix.len()..] {
+                    if matches!(types[selected].kind, TypeKind::Guard { .. }) { break; }
+                    let Some(next) = field_step(types, selected, step) else { break; };
+                    selected = next;
+                    custom = custom || facts.destructors[selected];
+                }
+                if custom || matches!(types[selected].kind, TypeKind::Guard { .. }) {
+                    let loan = state.loans.get(&holder).unwrap();
+                    for target in exposed_targets(types, function, state, loan) {
+                        record(body, target.clone(), Kind::Write, line)?;
+                        if custom {
+                            record(body, target.clone(), Kind::Extract, line)?;
+                            record(body, target, Kind::Escape, line)?;
+                        }
+                    }
+                }
+            }
+        } else if matches!(source.origin.root, Root::Parameter(_)) {
+            let target = target(types, function, source, true);
+            record(body, target.clone(), Kind::Write, line)?;
+            record(body, target.clone(), Kind::Extract, line)?;
+            record(body, target, Kind::Escape, line)?;
+        }
+    }
+    Ok(())
+}
+
+fn receiver(local: usize) -> Place {
+    Place { local, projections: vec![Projection::Deref] }
+}
+
+pub(super) fn observe(body: &mut Body, program: &Program, facts: &TypeFacts, function: &Function,
+    state: &State, site: usize) -> Result<(), Diagnostic> {
+    let types = &program.types;
+    let row = &function.body[site];
+    let line = row.line;
+    match &row.op {
+        Op::Assign { place, .. } | Op::Drop { place } | Op::DropIf { place }
+        | Op::Read { moving: true, place, .. } => {
+            let ty = place_type(types, function, place).unwrap();
+            let copying = is_copy(types, ty);
+            if matches!(row.op, Op::Assign { .. }) || !copying {
+                place_effect(body, types, function, state, place, Kind::Write, line)?;
+            }
+            if !copying { place_effect(body, types, function, state, place, Kind::Extract, line)?; }
+            if !matches!(row.op, Op::Read { .. }) {
+                cleanup_effects(body, facts, types, function, state, place, ty, line)?;
+            }
+        }
+        Op::Call { function: callee, args, .. } => {
+            for (index, value) in args.iter().enumerate() {
+                for holder in state.loans.for_holder(*value) {
+                    let loan = state.loans.get(&holder).unwrap();
+                    let input = InputLeaf { index, projections: holder.projections };
+                    for target in exposed_targets(types, function, state, loan) {
+                        body.calls.insert(Transfer { site, callee: *callee, input: input.clone(), target });
+                    }
+                }
+            }
+        }
+        Op::Return { src } => descriptor_effect(body, types, function, state, *src, Kind::Escape, line)?,
+        Op::Bind { environment, .. } | Op::DynBind { source: environment, .. } =>
+            opaque_use(body, types, function, state, *environment, line)?,
+        Op::Invoke { callee, args, .. } | Op::DynCall { callee, args, .. } => {
+            opaque_use(body, types, function, state, *callee, line)?;
+            for value in args { opaque_use(body, types, function, state, *value, line)?; }
+        }
+        Op::Intrinsic { name: IntrinsicOp::VecPush, args, .. } =>
+            place_effect(body, types, function, state, &receiver(args[0]), Kind::Write, line)?,
+        Op::Intrinsic { name: IntrinsicOp::Replace, dst, args } => {
+            let place = receiver(args[0]);
+            place_effect(body, types, function, state, &place, Kind::Write, line)?;
+            if !is_copy(types, function.locals[*dst].ty) {
+                place_effect(body, types, function, state, &place, Kind::Extract, line)?;
+            }
+        }
+        Op::Intrinsic { name: IntrinsicOp::VecPop | IntrinsicOp::CellReplace, args, .. } => {
+            let place = receiver(args[0]);
+            place_effect(body, types, function, state, &place, Kind::Write, line)?;
+            place_effect(body, types, function, state, &place, Kind::Extract, line)?;
+        }
+        Op::Intrinsic { name: IntrinsicOp::RefCellTryBorrow | IntrinsicOp::RefCellTryBorrowMut, args, .. } =>
+            place_effect(body, types, function, state, &receiver(args[0]), Kind::Write, line)?,
+        // Standard stream writes use the authority and borrow the byte view
+        // for the operation. Neither IR place is changed or retained.
+        Op::Intrinsic { name: IntrinsicOp::StdoutWrite | IntrinsicOp::StderrWrite, .. } => {}
+        Op::Intrinsic { name: IntrinsicOp::Clone | IntrinsicOp::VecLen | IntrinsicOp::CellGet
+            | IntrinsicOp::StrLen | IntrinsicOp::StrAsBytes | IntrinsicOp::StrFromUtf8
+            | IntrinsicOp::DisjointMut | IntrinsicOp::ReadRegionBytes | IntrinsicOp::ReadRegionLen, .. } => {}
+        Op::Intrinsic { args, .. } => {
+            for value in args { opaque_use(body, types, function, state, *value, line)?; }
+        }
+        Op::Text { .. } | Op::ImageRef { .. } | Op::Int { .. } | Op::Float { .. } | Op::Unit { .. }
+        | Op::Read { moving: false, .. } | Op::Borrow { .. } | Op::SliceBorrow { .. } | Op::ViewRange { .. }
+        | Op::Array { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Struct { .. } | Op::Variant { .. }
+        | Op::Discriminant { .. } | Op::TagTest { .. } | Op::If { .. } | Op::Else | Op::End | Op::Loop
+        | Op::Break { .. } | Op::Continue { .. } | Op::BreakTo { .. } | Op::ContinueTo { .. } | Op::Trap { .. } => {}
+    }
+    Ok(())
+}
+
+fn from_call(call: &Transfer, effect: &Effect) -> Option<Effect> {
+    if call.input != effect.input { return None; }
+    let input = call.target.input.as_ref()?.clone();
+    let mut path = call.target.path.clone();
+    if call.target.exact {
+        let count = effect.path.len().min(PATH_LIMIT - path.len());
+        path.extend_from_slice(&effect.path[..count]);
+    }
+    Some(Effect { input, path, kind: effect.kind })
+}
+
+// All rows grow monotonically over a finite prefix domain. Newly discovered
+// effects revisit the callers, including earlier rows in recursive components.
+pub(super) fn finish(program: &Program, bodies: &[Body], imported: Vec<Summary>)
+    -> Result<Vec<Summary>, Diagnostic> {
+    let len = program.functions.len();
+    let mut summaries: Vec<BTreeSet<Effect>> = Vec::new();
+    let mut callers = vec![BTreeSet::<usize>::new(); len];
+    let mut queued = vec![true; len];
+    let mut work = Vec::new();
+    for (index, row) in imported.into_iter().enumerate() {
+        let mut summary = bodies[index].effects.clone();
+        for effect in row { summary.insert(effect); }
+        summaries.push(summary);
+        work.push(index);
+        for call in &bodies[index].calls { callers[call.callee].insert(index); }
+    }
+    while let Some(index) = work.pop() {
+        queued[index] = false;
+        let mut incoming: BTreeSet<Effect> = BTreeSet::new();
+        for call in &bodies[index].calls {
+            for effect in &summaries[call.callee] {
+                if let Some(effect) = from_call(call, effect) { incoming.insert(effect); }
+            }
+        }
+        let before = summaries[index].len();
+        for effect in incoming { summaries[index].insert(effect); }
+        if before != summaries[index].len() {
+            for caller in &callers[index] {
+                if !queued[*caller] {
+                    queued[*caller] = true;
+                    work.push(*caller);
+                }
+            }
+        }
+    }
+    let mut enclosing = None;
+    for (index, body) in bodies.iter().enumerate() {
+        let function = &program.functions[index];
+        for call in &body.calls {
+            if !call.target.protected { continue; }
+            if summaries[call.callee].iter().any(|effect| effect.input == call.input && effect.kind != Kind::Write) {
+                let row = &function.body[call.site];
+                let mut problem = destructive(row.line);
+                problem.file = row.file.unwrap_or(function.file);
+                problem.column = row.column;
+                // A callee with an explicitly protected formal can diagnose
+                // the operation inside its body. Prefer an edge where the
+                // protected loan crosses into an unmarked formal.
+                let callee = &program.functions[call.callee];
+                if !input_referent(&program.types, callee, &call.input)
+                    .is_some_and(|ty| linear_vector_owner(&program.types, ty)) {
+                    return Err(problem);
+                }
+                if enclosing.is_none() { enclosing = Some(problem); }
+            }
+        }
+    }
+    if let Some(problem) = enclosing { return Err(problem); }
+    Ok(summaries.into_iter().map(canonical).collect())
+}
+
+pub(super) fn conservative(types: &[Type], function: &Function) -> Summary {
+    let mut row: BTreeSet<Effect> = BTreeSet::new();
+    for index in 0usize..function.params {
+        for (projections, _) in reference_paths(types, function.locals[index].ty) {
+            let input = InputLeaf { index, projections };
+            for kind in [Kind::Write, Kind::Extract, Kind::Escape] {
+                row.insert(Effect { input: input.clone(), path: Vec::new(), kind });
+            }
+        }
+    }
+    row.into_iter().collect()
+}
+
+// A field under a sealed referent is private. Its nearest visible ancestor is
+// still a sound write bound and is stable across private field reordering.
+pub(super) fn opaque(types: &[Type], function: &Function, row: &[Effect]) -> Summary {
+    let mut effects: BTreeSet<Effect> = BTreeSet::new();
+    for effect in row {
+        let mut effect = effect.clone();
+        let mut ty = input_referent(types, function, &effect.input).expect("checked mutation selector");
+        let mut visible = 0usize;
+        for step in &effect.path {
+            if types[ty].sealed() { break; }
+            let Some(next) = field_step(types, ty, step) else { break; };
+            visible += 1usize;
+            ty = next;
+        }
+        effect.path.truncate(visible);
+        effects.insert(effect);
+    }
+    canonical(effects)
+}
+
+fn canonical(effects: BTreeSet<Effect>) -> Summary {
+    let mut result: Summary = Vec::new();
+    for effect in effects {
+        if !covered(&result, &effect) { result.push(effect); }
+    }
+    result
+}
+
+fn covered(row: &[Effect], effect: &Effect) -> bool {
+    for prior in row {
+        if prior.input == effect.input && prior.kind == effect.kind && is_prefix(&prior.path, &effect.path) {
+            return true;
+        }
+    }
+    false
+}

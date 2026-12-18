@@ -1,0 +1,449 @@
+//! Trait applications are source evidence. Their argument identities never
+//! become trusted IR kinds, and recorded calls retain source recipes rather
+//! than disposable definition-verification type IDs.
+use super::{Compiler, Result, a, err, ir};
+use crate::generics::TraitIdentity;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone)]
+pub(super) enum Argument {
+    Parameter(String),
+    Named(String, Vec<usize>),
+    Constant(usize),
+    Reference(bool, usize),
+    Slice(bool, usize),
+    Vector(usize),
+    Boxed(usize),
+    Array(usize, usize),
+    Tuple(Vec<usize>),
+    Projection(usize, usize, Vec<usize>, String),
+    Opaque(a::TypeId, Vec<String>, Vec<usize>),
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Recipe {
+    nodes: Vec<Argument>,
+    roots: Vec<usize>,
+    pub(super) region: Option<crate::generics::trait_regions::Argument>,
+}
+
+impl super::Builder<'_, '_> {
+    /// Different applications of the same trait can use distinct direct input
+    /// types. Inspect the argument's known type without evaluating it or
+    /// manufacturing a coercion or reborrow site.
+    pub(super) fn select_regional_method(&mut self, candidates: &mut Vec<super::generic_check::MethodWitness>,
+        arguments: &[a::ExprId], span: a::Span) {
+        let first = candidates[0usize].clone();
+        let Some(regional) = first.identity.region() else { return; };
+        let owner = first.declaration;
+        let position = regional.position;
+        if !candidates.iter().all(|candidate: &super::generic_check::MethodWitness| {
+            candidate.declaration == owner && candidate.identity.region()
+                .is_some_and(|region| region.position == position)
+        }) { return; }
+        let Some(input) = crate::resolve::trait_regions::method_input(
+            self.compiler.source, owner, first.method, position) else { return; };
+        if input == 0usize { return; }
+        let Some(argument) = arguments.get(input - 1usize) else { return; };
+        let actual = self.hint(*argument).or_else(|| self.inferred.expressions.get(argument).copied());
+        let Some(actual) = actual else { return; };
+        let ir::TypeKind::Ref { inner: have, mutable: have_mut } = self.compiler.types[actual].kind else { return; };
+        let mut matching = Vec::new();
+        for candidate in candidates.iter() {
+            let ty = candidate.identity.arguments()[position];
+            let ir::TypeKind::Ref { inner: want, mutable: want_mut } = self.compiler.types[ty].kind else { return; };
+            if want_mut && !have_mut { continue; }
+            let mut inner = have;
+            while let ir::TypeKind::Box { inner: child } = self.compiler.types[inner].kind { inner = child; }
+            let fits = want == have || want == inner || match self.compiler.types[want].kind {
+                ir::TypeKind::Str => !want_mut && self.library_string(have, span),
+                ir::TypeKind::Slice { inner: element, .. } => !self.compiler.applications.contains_key(&have)
+                    && matches!(self.compiler.types[have].kind, ir::TypeKind::Vec { inner }
+                        | ir::TypeKind::Array { inner, .. } if inner == element),
+                _ => false,
+            };
+            if fits { matching.push(candidate.clone()); }
+        }
+        if matching.len() == 1usize { *candidates = matching; }
+    }
+
+    pub(super) fn record_trait_input_region(&mut self, owner: usize,
+        regional: Option<&crate::generics::trait_regions::Argument>, method: &str) {
+        let Some(regional) = regional else { return; };
+        let region = match &regional.region {
+            a::TraitRegion::Static => crate::check::scoped::Region { scope: 0, name: "'static".to_string() },
+            a::TraitRegion::Function(scope, name) => crate::check::scoped::Region { scope: *scope, name: name.clone() },
+            a::TraitRegion::Fresh | a::TraitRegion::Implementation(_, _) => return,
+        };
+        for index in &self.compiler.source.traits[owner].methods {
+            if self.compiler.source.functions[*index].name.as_str() != method { continue; }
+            let Some(argument) = crate::resolve::trait_regions::method_input(
+                self.compiler.source, owner, *index, regional.position) else { return; };
+            let instruction = self.function.body.len() - 1usize;
+            self.scoped_body.calls.insert(instruction, crate::check::scoped::Requirement {
+                argument, projections: Vec::new(), region, preserve: false, mutable_storage: false,
+            });
+            return;
+        }
+    }
+}
+
+impl Compiler<'_> {
+    pub(super) fn bound_method_target(&mut self, identity: &TraitIdentity,
+        substitutions: &BTreeMap<String, usize>, span: a::Span) -> Result<super::generic_check::MethodTarget> {
+        if let TraitIdentity::Applied(owner, arguments, region) = identity {
+            let mut recipe = self.trait_recipe(arguments, substitutions, span)?;
+            recipe.region = region.clone();
+            Ok(super::generic_check::MethodTarget::AppliedTrait(*owner, recipe))
+        } else { Ok(super::generic_check::MethodTarget::Trait(identity.clone())) }
+    }
+
+    pub(super) fn environment_trait_identity(&self, owner: usize, substitutions: &BTreeMap<String, usize>) -> TraitIdentity {
+        let mut arguments = Vec::new();
+        for parameter in &self.source.traits[owner].generics {
+            if !parameter.lifetime { arguments.push(*substitutions.get(&parameter.name).unwrap()); }
+        }
+        TraitIdentity::application(owner, arguments)
+    }
+
+    pub(super) fn binding_identity(&mut self, receiver: usize, path: &a::Path,
+        binding: &a::AssociatedBinding, substitutions: &BTreeMap<String, usize>) -> Result<TraitIdentity> {
+        let first = self.trait_identity(receiver, path, substitutions, binding.span)?;
+        let mut pending = vec![first]; let mut seen: BTreeSet<TraitIdentity> = BTreeSet::new(); let mut selected: Option<TraitIdentity> = None;
+        while let Some(identity) = pending.pop() {
+            if !seen.insert(identity.clone()) { continue; }
+            let Some(owner) = identity.declaration() else { continue; };
+            let declaration = self.source.traits[owner].clone();
+            if declaration.associated.iter().any(|member: &a::AssociatedType| member.name == binding.name) {
+                if selected.is_some() { return Err(err(binding.span, "E_TRAIT", "associated-type equality binding is ambiguous between supertraits")); }
+                selected = Some(identity.clone());
+            }
+            let environment = self.trait_environment(receiver, &identity);
+            for parent in &declaration.bounds {
+                if let a::Type::Path(path) = self.source.types[*parent].kind.clone() {
+                    let span = self.source.types[*parent].span;
+                    pending.push(self.trait_identity(receiver, &path, &environment, span)?);
+                }
+            }
+        }
+        selected.ok_or_else(|| err(binding.span, "E_TRAIT", "associated-type equality binding names unknown member"))
+    }
+
+    pub(super) fn trait_identity(&mut self, receiver: usize, path: &a::Path,
+        substitutions: &BTreeMap<String, usize>, span: a::Span) -> Result<TraitIdentity> {
+        let identity = crate::generics::bound_identity(self.source, path);
+        let Some(owner) = identity.declaration() else {
+            if !path.args.is_empty() {
+                return Err(err(span, "E_UNSUPPORTED", "positional arguments require a declared source trait"));
+            }
+            return Ok(identity);
+        };
+        let parameters = self.source.traits[owner].generics.clone();
+        // Lifetime-bearing trait families need a region-argument identity, not
+        // erasure of their written lifetime. Keep that separate source boundary.
+        if parameters.iter().any(|parameter: &a::GenericParam| parameter.lifetime || parameter.constant) {
+            return Err(err(span, "E_UNSUPPORTED", "trait lifetime and const arguments require a separate source contract"));
+        }
+        if path.args.len() > parameters.len() {
+            return Err(err(span, "E_TRAIT", "trait type argument count differs"));
+        }
+        let mut arguments = Vec::new();
+        let region = crate::generics::trait_regions::argument(self.source, path);
+        for argument in &path.args {
+            let regions = crate::resolve::trait_regions::trait_argument_regions(self.source, *argument);
+            let ty = self.resolve(*argument, substitutions)?;
+            if self.source.types[*argument].trait_region.is_none()
+                && (regions.0 || (regions.1 && self.has_view(ty))) {
+                return Err(err(self.source.types[*argument].span, "E_UNSUPPORTED",
+                    "lifetime-bearing positional trait arguments require region-aware witness identity"));
+            }
+            arguments.push(ty);
+        }
+        if arguments.len() < parameters.len() {
+            let mut defaults = BTreeMap::new();
+            defaults.insert("Self".to_string(), receiver);
+            defaults.insert(format!("$family::trait:{owner}"), receiver);
+            let written = arguments.len();
+            for (index, parameter) in parameters.iter().enumerate() {
+                if index < written {
+                    defaults.insert(parameter.name.clone(), arguments[index]);
+                } else {
+                    let default = parameter.default.ok_or_else(||
+                        err(span, "E_TRAIT", "trait type argument count differs"))?;
+                    let value = self.resolve(default, &defaults)?;
+                    if crate::resolve::trait_regions::trait_argument_regions(self.source, default).1
+                        && self.has_view(value) {
+                        return Err(err(self.source.types[default].span, "E_UNSUPPORTED",
+                            "lifetime-bearing trait defaults require a source region recipe"));
+                    }
+                    arguments.push(value);
+                    defaults.insert(parameter.name.clone(), value);
+                }
+            }
+        }
+        self.check_regional_arguments(&arguments, region.as_ref(), span)?;
+        if region.is_some() { Ok(TraitIdentity::Applied(owner, arguments, region)) }
+        else { Ok(TraitIdentity::application(owner, arguments)) }
+    }
+
+    pub(super) fn check_regional_arguments(&self, arguments: &[usize], regional: Option<&crate::generics::trait_regions::Argument>,
+        span: a::Span) -> Result<()> {
+        let Some(regional) = regional else { return Ok(()); };
+        for (position, argument) in arguments.iter().enumerate() {
+            let stored = if position == regional.position {
+                let ir::TypeKind::Ref { inner, .. } = self.types[*argument].kind else {
+                    return Err(err(span, "E_TRAIT", "regional trait witness requires a direct reference"));
+                };
+                match self.types[inner].kind { ir::TypeKind::Slice { inner, .. } => inner, _ => inner }
+            } else { *argument };
+            if self.regional_type_has_views(stored) {
+                return Err(err(span, "E_UNSUPPORTED", "regional trait witness cannot contain nested views"));
+            }
+        }
+        Ok(())
+    }
+
+    fn regional_type_has_views(&self, ty: usize) -> bool {
+        let mut pending = vec![ty];
+        let mut seen = BTreeSet::new();
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) { continue; }
+            if self.opaque_recipe(ty).is_some() { return true; }
+            // Type applications can carry borrowed dependencies even when the
+            // representation has no reference fields, as with PhantomData.
+            if let Some((_, arguments)) = self.applications.get(&ty) {
+                pending.extend_from_slice(arguments);
+            }
+            match &self.types[ty].kind {
+                ir::TypeKind::Ref { .. } | ir::TypeKind::Slice { .. } => return true,
+                ir::TypeKind::Struct { fields, .. } => {
+                    for field in fields { pending.push(field.ty); }
+                }
+                ir::TypeKind::Enum { variants, .. } => {
+                    for variant in variants {
+                        for field in &variant.fields { pending.push(field.ty); }
+                    }
+                }
+                ir::TypeKind::Array { inner, .. } | ir::TypeKind::Vec { inner } | ir::TypeKind::Box { inner }
+                | ir::TypeKind::Cell { inner } | ir::TypeKind::RefCell { inner } =>
+                    pending.push(*inner),
+                ir::TypeKind::Guard { reference, .. } => pending.push(*reference),
+                ir::TypeKind::Function { params, result, .. } => {
+                    pending.extend_from_slice(params);
+                    pending.push(*result);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn trait_environment(&self, receiver: usize, identity: &TraitIdentity)
+        -> BTreeMap<String, usize> {
+        let mut environment = BTreeMap::new();
+        environment.insert("Self".to_string(), receiver);
+        if let Some(owner) = identity.declaration() {
+            let arguments = identity.arguments();
+            let parameters = &self.source.traits[owner].generics;
+            for index in 0..arguments.len() {
+                environment.insert(parameters[index].name.clone(), arguments[index]);
+            }
+        }
+        if let Some(owner) = identity.declaration() { environment.insert(format!("$family::trait:{owner}"), receiver); }
+        environment
+    }
+
+    pub(super) fn trait_argument_contract(&mut self, receiver: usize, identity: &TraitIdentity, span: a::Span) -> Result<()> {
+        let Some(owner) = identity.declaration() else { return Ok(()); };
+        let parameters = self.source.traits[owner].generics.clone();
+        let arguments = identity.arguments();
+        if parameters.len() != arguments.len() {
+            return Err(err(span, "E_TRAIT", "trait type argument count differs"));
+        }
+        if parameters.is_empty() { return Ok(()); }
+        let environment = self.trait_environment(receiver, identity);
+        let goal = crate::generics::Goal { ty: receiver, bound: identity.clone() };
+        let outermost = self.trait_proofs.is_none();
+        if outermost { self.trait_proofs = Some(super::trait_proofs::Session::default()); }
+        if self.trait_proofs.as_ref().unwrap().arguments.contains(&goal) { return Ok(()); }
+        let expanding = self.trait_proofs.as_ref().unwrap().arguments.iter()
+            .any(|previous: &crate::generics::Goal| self.expanding_trait_goal(&goal, previous));
+        if expanding {
+            if outermost { self.trait_proofs = None; }
+            return Err(err(span, "E_TRAIT", "trait type-argument obligations expand recursively"));
+        }
+        self.trait_proofs.as_mut().unwrap().arguments.push(goal);
+        let result = self.bounds(&parameters, &environment);
+        self.trait_proofs.as_mut().unwrap().arguments.pop();
+        if outermost { self.trait_proofs = None; }
+        result
+    }
+
+    pub(super) fn instantiate_trait_identity(&mut self, owner: usize, recipe: &Recipe,
+        substitutions: &BTreeMap<String, usize>, span: a::Span) -> Result<TraitIdentity> {
+        let arguments = self.instantiate_trait_recipe(recipe, substitutions, span)?;
+        self.check_regional_arguments(&arguments, recipe.region.as_ref(), span)?;
+        Ok(TraitIdentity::Applied(owner, arguments, recipe.region.clone()))
+    }
+
+    pub(super) fn trait_recipe(&mut self, arguments: &[usize], substitutions: &BTreeMap<String, usize>,
+        span: a::Span) -> Result<Recipe> {
+        let mut recipe = Recipe::default();
+        let mut known = BTreeMap::new();
+        let mut active = BTreeSet::new();
+        let mut pending = Vec::new();
+        for argument in arguments { pending.push((*argument, false)); }
+        while let Some((ty, ready)) = pending.pop() {
+            if known.contains_key(&ty) { continue; }
+            let mut parameter: Option<String> = None;
+            for (name, value) in substitutions {
+                if *value == ty && !name.contains("::") { parameter = Some(name.clone()); break; }
+            }
+            if let Some(name) = parameter {
+                let id = recipe.nodes.len(); recipe.nodes.push(Argument::Parameter(name));
+                known.insert(ty, id); continue;
+            }
+            let mut children = Vec::new();
+            let application: Option<(String, Vec<usize>)> = self.applications.get(&ty).cloned();
+            let rigid = self.contracts.as_ref().is_some_and(|contracts| contracts.rigid.contains_key(&ty));
+            let projection = if rigid { self.trait_projection_recipe(ty) } else { None };
+            let node = if let Some((source, captures)) = self.opaque_recipe(ty) {
+                let mut names = Vec::new();
+                for (name, value) in captures { names.push(name); children.push(value); }
+                Argument::Opaque(source, names, children.clone())
+            } else if let Some((receiver, identity, member, family)) = projection {
+                let mut arguments = identity.arguments(); arguments.extend_from_slice(&family);
+                children.push(receiver); children.extend_from_slice(&arguments);
+                Argument::Projection(receiver, identity.declaration().unwrap(), arguments, member)
+            } else if let Some((name, arguments)) = application {
+                children.extend_from_slice(&arguments);
+                Argument::Named(name, arguments)
+            } else if let Some(crate::generics::const_arguments::Value::Known(value)) = crate::generics::const_arguments::value(&self.types, ty) {
+                Argument::Constant(value)
+            } else {
+                if self.contracts.as_ref().is_some_and(|contracts| contracts.rigid.contains_key(&ty)) {
+                    return Err(err(span, "E_UNSUPPORTED", "trait argument cannot retain an unnamed definition variable"));
+                }
+                match self.types[ty].kind.clone() {
+                    ir::TypeKind::Ref { inner, mutable } => { children.push(inner); Argument::Reference(mutable, inner) }
+                    ir::TypeKind::Slice { inner, mutable } => { children.push(inner); Argument::Slice(mutable, inner) }
+                    ir::TypeKind::Vec { inner } => { children.push(inner); Argument::Vector(inner) }
+                    ir::TypeKind::Box { inner } => { children.push(inner); Argument::Boxed(inner) }
+                    ir::TypeKind::Array { inner, .. } => {
+                        let length = crate::generics::const_arguments::array_length(&self.types, ty).unwrap();
+                        let count = match length { crate::generics::const_arguments::Value::Known(value) => self.constant(value),
+                            crate::generics::const_arguments::Value::Rigid(value) => value };
+                        children.push(inner); children.push(count); Argument::Array(inner, count)
+                    }
+                    ir::TypeKind::Struct { fields, .. } if self.types[ty].name.is_empty()
+                        || self.types[ty].name.starts_with('(') => {
+                        for field in fields { children.push(field.ty); }
+                        Argument::Tuple(children.clone())
+                    }
+                    _ => Argument::Named(self.types[ty].name.clone(), Vec::new()),
+                }
+            };
+            if !ready {
+                if !active.insert(ty) { return Err(err(span, "E_TYPE", "cyclic trait argument recipe")); }
+                pending.push((ty, true));
+                for child in &children { pending.push((*child, false)); }
+                continue;
+            }
+            let node = match node {
+                Argument::Named(name, args) => Argument::Named(name, args.iter().map(|value: &usize| *known.get(value).unwrap()).collect()),
+                Argument::Reference(mutable, inner) => Argument::Reference(mutable, *known.get(&inner).unwrap()),
+                Argument::Slice(mutable, inner) => Argument::Slice(mutable, *known.get(&inner).unwrap()),
+                Argument::Vector(inner) => Argument::Vector(*known.get(&inner).unwrap()),
+                Argument::Boxed(inner) => Argument::Boxed(*known.get(&inner).unwrap()),
+                Argument::Array(inner, count) => Argument::Array(*known.get(&inner).unwrap(), *known.get(&count).unwrap()),
+                Argument::Tuple(args) => Argument::Tuple(args.iter().map(|value: &usize| *known.get(value).unwrap()).collect()),
+                Argument::Projection(receiver, owner, args, member) => Argument::Projection(*known.get(&receiver).unwrap(),
+                    owner, args.iter().map(|value: &usize| *known.get(value).unwrap()).collect(), member),
+                Argument::Opaque(source, names, args) => Argument::Opaque(source, names, args.iter().map(|value: &usize| *known.get(value).unwrap()).collect()),
+                other => other,
+            };
+            let id = recipe.nodes.len(); recipe.nodes.push(node); known.insert(ty, id); active.remove(&ty);
+        }
+        for argument in arguments { recipe.roots.push(*known.get(argument).unwrap()); }
+        Ok(recipe)
+    }
+
+    pub(super) fn instantiate_trait_recipe(&mut self, recipe: &Recipe, substitutions: &BTreeMap<String, usize>,
+        span: a::Span) -> Result<Vec<usize>> {
+        let mut values: Vec<usize> = Vec::new();
+        for node in &recipe.nodes {
+            let value = match node {
+                Argument::Parameter(name) => *substitutions.get(name).ok_or_else(||
+                    err(span, "E_GENERIC", "checked trait argument is missing its source substitution"))?,
+                Argument::Constant(value) => self.constant(*value),
+                Argument::Named(name, arguments) => {
+                    let direct = self.type_names.get(name).copied();
+                    if arguments.is_empty() && direct.is_some() { direct.unwrap() }
+                    else {
+                        let mut environment = BTreeMap::new();
+                        let declaration = self.declaration_names.get(name).copied();
+                        let parameters = match declaration.map(|index| self.source.declarations[index].item) {
+                            Some(a::Item::Struct(index)) => self.source.structs[index].generics.clone(),
+                            Some(a::Item::Enum(index)) => self.source.enums[index].generics.clone(),
+                            _ => Vec::new(),
+                        };
+                        let mut index = 0usize;
+                        for parameter in parameters {
+                            if parameter.lifetime { continue; }
+                            if index >= arguments.len() { return Err(err(span, "E_GENERIC", "checked nominal trait argument count differs")); }
+                            environment.insert(parameter.name, values[arguments[index]]); index += 1;
+                        }
+                        if index != arguments.len() { return Err(err(span, "E_GENERIC", "checked nominal trait argument count differs")); }
+                        if let Some(declaration) = declaration {
+                            let mut applied = Vec::new();
+                            for argument in arguments { applied.push(values[*argument]); }
+                            self.nominal_type(declaration, applied, span)?
+                        } else {
+                            self.named_type(&a::Path { qualification: None, declaration, name: name.clone(),
+                                args: Vec::new(), bindings: Vec::new() }, &environment, span)?
+                        }
+                    }
+                }
+                Argument::Reference(mutable, inner) => self.reference(values[*inner], *mutable),
+                Argument::Slice(mutable, inner) => self.intern(String::new(), ir::TypeKind::Slice { inner: values[*inner], mutable: *mutable }),
+                Argument::Vector(inner) => self.intern(String::new(), ir::TypeKind::Vec { inner: values[*inner] }),
+                Argument::Boxed(inner) => self.intern(String::new(), ir::TypeKind::Box { inner: values[*inner] }),
+                Argument::Array(inner, count) => self.array_type(values[*inner], values[*count], span)?,
+                Argument::Tuple(arguments) => {
+                    let mut fields = Vec::new(); let mut copy = true;
+                    for (index, argument) in arguments.iter().enumerate() {
+                        let ty = values[*argument]; copy = copy && super::is_copy(&self.types, ty);
+                        fields.push(ir::Field { name: format!("{index}"), ty });
+                    }
+                    if fields.is_empty() { ir::UNIT } else { self.intern(String::new(), ir::TypeKind::Struct { sealed: false, must_consume: false, fields, copy }) }
+                }
+                Argument::Projection(receiver, owner, arguments, member) => {
+                    let arguments: Vec<usize> = arguments.iter().map(|argument| values[*argument]).collect();
+                    let count = self.source.traits[*owner].generics.len();
+                    self.associated_family_for_identity(values[*receiver], &TraitIdentity::application(*owner, arguments[..count].to_vec()),
+                        member, &arguments[count..], span)?
+                }
+                Argument::Opaque(source, names, arguments) => {
+                    let mut environment = BTreeMap::new();
+                    for index in 0..names.len() { environment.insert(names[index].clone(), values[arguments[index]]); }
+                    self.opaque_type(*source, &environment)?
+                }
+            };
+            values.push(value);
+        }
+        Ok(recipe.roots.iter().map(|root| values[*root]).collect())
+    }
+
+    fn trait_projection_recipe(&self, ty: usize) -> Option<(usize, TraitIdentity, String, Vec<usize>)> {
+        let contracts = self.contracts.as_ref()?;
+        for ((receiver, identity), members) in &contracts.traits {
+            for (member, value) in members {
+                if *value == ty && *receiver != ty { return Some((*receiver, identity.clone(), member.clone(), Vec::new())); }
+            }
+        }
+        for ((receiver, identity, member, arguments), value) in &contracts.families {
+            if *value == ty && *receiver != ty { return Some((*receiver, identity.clone(), member.clone(), arguments.clone())); }
+        }
+        None
+    }
+}

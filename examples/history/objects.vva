@@ -1,0 +1,388 @@
+//! Content-addressed objects under `objects/` in the history root.
+//!
+//! A blob is the exact bytes of one file or one authored request. A revision
+//! record lists its parents, its files as path and blob ID sorted by path bytes,
+//! and its requests as blob IDs in authored order. Every object is named by the
+//! SHA-256 of its bytes, so the revision ID is the SHA-256 of the record.
+//!
+//! Record: magic `VVAREV01`, parent count (u64 LE), each parent ID, file count,
+//! each file as path length, path bytes and blob ID, request count, each request
+//! blob ID. The second parent slot is reserved. `put` writes at most one.
+//! Nothing a compiler prints is in a record.
+//!
+//! An object is staged as `.stage`, synced, renamed to its name without
+//! replacing, and the directory is synced. It is never changed. Every read
+//! rehashes, and a missing, changed or oversized object is incomplete. Nothing
+//! here repairs or skips one.
+use std::collections::HashSet;
+
+const REVISION_MAGIC: &[u8] = b"VVAREV01";
+const STAGE: &str = ".stage";
+const LOCK: &str = ".lock";
+/// Bytes in one file or one request.
+pub const BLOB_LIMIT: usize = 16777216usize;
+/// Bytes of all files and requests of one revision together.
+pub const TREE_LIMIT: usize = 67108864usize;
+/// Files in one revision.
+pub const FILE_LIMIT: usize = 4096usize;
+/// Requests in one revision.
+pub const REQUEST_LIMIT: usize = 256usize;
+/// Bytes in one path.
+pub const PATH_LIMIT: usize = 1024usize;
+/// Segments in one path.
+pub const DEPTH_LIMIT: usize = 16usize;
+/// Parent slots in the format. Admission requires exactly one.
+pub const PARENT_LIMIT: usize = 2usize;
+/// The largest record the limits above allow.
+pub const RECORD_LIMIT: usize = 8usize + 8usize + PARENT_LIMIT * 32usize + 8usize
+    + FILE_LIMIT * (8usize + PATH_LIMIT + 32usize) + 8usize + REQUEST_LIMIT * 32usize;
+
+pub struct Revision {
+    pub parents: Vec<[u8; 32]>,
+    pub files: Vec<(Vec<u8>, [u8; 32])>,
+    pub requests: Vec<[u8; 32]>,
+}
+/// A complete revision: its record and every blob, each rehashed.
+pub struct Loaded {
+    pub revision: Revision,
+    pub contents: Vec<Vec<u8>>,
+    pub requests: Vec<Vec<u8>>,
+}
+/// Incomplete answers the request. Uncertain means an I/O step failed, so the
+/// caller must not reply.
+pub enum Fault { Incomplete(String), Uncertain(String) }
+
+pub fn hex(bytes: &[u8; 32]) -> String {
+    let alphabet = b"0123456789abcdef";
+    let mut text = String::new();
+    for byte in &bytes[..] {
+        text.push(alphabet[(*byte >> 4u8) as usize] as char);
+        text.push(alphabet[(*byte & 15u8) as usize] as char);
+    }
+    text
+}
+fn digit(byte: u8) -> Option<u8> {
+    if byte >= b'0' && byte <= b'9' { Some(byte - b'0') }
+    else if byte >= b'a' && byte <= b'f' { Some(byte - b'a' + 10u8) }
+    else { None }
+}
+/// Exactly 64 lowercase hex digits.
+pub fn parse_id(text: &[u8]) -> Option<[u8; 32]> {
+    if text.len() != 64usize { return None; }
+    let mut bytes = [0u8; 32];
+    for index in 0usize..32usize {
+        bytes[index] = (digit(text[2usize * index])? << 4u8) | digit(text[2usize * index + 1usize])?;
+    }
+    Some(bytes)
+}
+/// One path segment: printable ASCII, no slash, not empty, `.` or `..`.
+pub fn segment_ok(segment: &[u8]) -> bool {
+    if segment.is_empty() || segment == b"." || segment == b".." { return false; }
+    for byte in segment {
+        if *byte < 0x20u8 || *byte > 0x7eu8 || *byte == b'/' { return false; }
+    }
+    true
+}
+/// A relative path of valid segments within the path and depth limits.
+pub fn path_ok(path: &[u8]) -> bool {
+    if path.is_empty() || path.len() > PATH_LIMIT { return false; }
+    let mut segments = 0usize;
+    let mut start = 0usize;
+    for at in 0usize..path.len() + 1usize {
+        if at == path.len() || path[at] == b'/' {
+            if !segment_ok(&path[start..at]) { return false; }
+            segments += 1usize;
+            start = at + 1usize;
+        }
+    }
+    segments <= DEPTH_LIMIT
+}
+fn put_word(bytes: &mut Vec<u8>, value: usize) {
+    let value = value as u64;
+    for index in 0usize..8usize { bytes.push((value >> ((index * 8usize) as u64)) as u8); }
+}
+fn word(bytes: &[u8], at: usize) -> Option<usize> {
+    if at + 8usize > bytes.len() { return None; }
+    let mut value = 0u64;
+    for index in 0usize..8usize {
+        value |= (bytes[at + index] as u64) << ((index * 8usize) as u64);
+    }
+    if value > RECORD_LIMIT as u64 { return None; }
+    Some(value as usize)
+}
+fn id_at(bytes: &[u8], at: usize) -> Option<[u8; 32]> {
+    if at + 32usize > bytes.len() { return None; }
+    let mut id = [0u8; 32];
+    id[..].copy_from_slice(&bytes[at..at + 32usize]);
+    Some(id)
+}
+pub fn encode(revision: &Revision) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(REVISION_MAGIC);
+    put_word(&mut bytes, revision.parents.len());
+    for parent in &revision.parents { bytes.extend_from_slice(&parent[..]); }
+    put_word(&mut bytes, revision.files.len());
+    for (path, blob) in &revision.files {
+        put_word(&mut bytes, path.len());
+        bytes.extend_from_slice(path);
+        bytes.extend_from_slice(&blob[..]);
+    }
+    put_word(&mut bytes, revision.requests.len());
+    for request in &revision.requests { bytes.extend_from_slice(&request[..]); }
+    bytes
+}
+/// Paths must be valid, strictly increasing by bytes, and no file may also be a
+/// directory of another file.
+fn files_ok(files: &[(Vec<u8>, [u8; 32])]) -> bool {
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    for index in 0usize..files.len() {
+        let path = &files[index].0;
+        if !path_ok(path) { return false; }
+        if index > 0usize && !(files[index - 1usize].0 < *path) { return false; }
+        seen.insert(path.clone());
+    }
+    for (path, _) in files {
+        for at in 0usize..path.len() {
+            if path[at] == b'/' && seen.contains(&path[..at].to_vec()) { return false; }
+        }
+    }
+    true
+}
+/// The record, or None when these bytes are not a well-formed revision.
+pub fn decode(bytes: &[u8]) -> Option<Revision> {
+    if bytes.len() < 8usize || &bytes[..8] != REVISION_MAGIC { return None; }
+    let mut at = 8usize;
+    let parent_count = word(bytes, at)?;
+    at += 8usize;
+    if parent_count > PARENT_LIMIT { return None; }
+    let mut parents = Vec::new();
+    for _ in 0usize..parent_count {
+        parents.push(id_at(bytes, at)?);
+        at += 32usize;
+    }
+    let file_count = word(bytes, at)?;
+    at += 8usize;
+    if file_count > FILE_LIMIT { return None; }
+    let mut files = Vec::new();
+    for _ in 0usize..file_count {
+        let length = word(bytes, at)?;
+        at += 8usize;
+        if length > PATH_LIMIT || at + length > bytes.len() { return None; }
+        let path = bytes[at..at + length].to_vec();
+        at += length;
+        files.push((path, id_at(bytes, at)?));
+        at += 32usize;
+    }
+    if !files_ok(&files) { return None; }
+    let request_count = word(bytes, at)?;
+    at += 8usize;
+    if request_count > REQUEST_LIMIT { return None; }
+    let mut requests = Vec::new();
+    for _ in 0usize..request_count {
+        requests.push(id_at(bytes, at)?);
+        at += 32usize;
+    }
+    if at != bytes.len() { return None; }
+    Some(Revision { parents, files, requests })
+}
+fn uncertain<T>(result: Result<T, i64>, action: &str) -> Result<T, Fault> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(errno) => Err(Fault::Uncertain(format!("{action}: errno {errno}"))),
+    }
+}
+/// Read a whole regular file, refusing it as soon as it exceeds `limit` bytes.
+pub fn read_bounded(file: &mut ReadFile, limit: usize) -> Result<Option<Vec<u8>>, i64> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        let count = file.read(&mut chunk)?;
+        if count == 0usize { return Ok(Some(bytes)); }
+        if bytes.len() + count > limit { return Ok(None); }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+fn read_owned(file: &mut File, limit: usize) -> Result<Option<Vec<u8>>, i64> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        let count = file.read(&mut chunk)?;
+        if count == 0usize { return Ok(Some(bytes)); }
+        if bytes.len() + count > limit { return Ok(None); }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
+enum Source { Writable(Directory), Readable(ReadDirectory) }
+enum Opened { Missing, Oversized, Bytes(Vec<u8>) }
+pub struct Objects { source: Source }
+impl Objects {
+    /// `objects/` for reading, or None before the first `put`.
+    pub fn find(root: &mut Directory) -> Result<Option<Objects>, Fault> {
+        match root.open_directory("objects") {
+            Ok(directory) => Ok(Some(Objects { source: Source::Writable(directory) })),
+            Err(2i64) => Ok(None),
+            Err(errno) => Err(Fault::Uncertain(format!("open objects: errno {errno}"))),
+        }
+    }
+    /// `objects/` through a read-only grant, or None before the first `put`.
+    pub fn find_readable(root: &mut ReadDirectory) -> Result<Option<Objects>, Fault> {
+        match root.open_directory("objects") {
+            Ok(directory) => Ok(Some(Objects { source: Source::Readable(directory) })),
+            Err(2i64) => Ok(None),
+            Err(errno) => Err(Fault::Uncertain(format!("open objects: errno {errno}"))),
+        }
+    }
+    /// `objects/`, created and made durable on first use.
+    pub fn create(root: &mut Directory) -> Result<Objects, Fault> {
+        match root.create_directory("objects") {
+            Ok(()) => uncertain(root.sync(), "sync history root after objects")?,
+            Err(17i64) => {}
+            Err(errno) => return Err(Fault::Uncertain(format!("create objects: errno {errno}"))),
+        }
+        let directory = uncertain(root.open_directory("objects"), "open objects")?;
+        Ok(Objects { source: Source::Writable(directory) })
+    }
+    fn writable(&mut self) -> Result<&mut Directory, Fault> {
+        match &mut self.source {
+            Source::Writable(directory) => Ok(directory),
+            Source::Readable(_) => Err(Fault::Uncertain("objects are read-only here".to_string())),
+        }
+    }
+    /// The writer lock. Writes happen only while the returned File is alive.
+    pub fn lock(&mut self) -> Result<File, Fault> {
+        let directory = self.writable()?;
+        let mut lock = uncertain(directory.open_append(LOCK), "open objects lock")?;
+        uncertain(lock.lock_wait(), "lock objects")?;
+        Ok(lock)
+    }
+    fn fetch(&mut self, name: &str, limit: usize) -> Result<Opened, i64> {
+        let bytes = match &mut self.source {
+            Source::Writable(directory) => {
+                let mut file = match directory.open(name) {
+                    Ok(file) => file,
+                    Err(2i64) => return Ok(Opened::Missing),
+                    Err(errno) => return Err(errno),
+                };
+                read_owned(&mut file, limit)?
+            }
+            Source::Readable(directory) => {
+                let mut file = match directory.open(name) {
+                    Ok(file) => file,
+                    Err(2i64) => return Ok(Opened::Missing),
+                    Err(errno) => return Err(errno),
+                };
+                read_bounded(&mut file, limit)?
+            }
+        };
+        match bytes {
+            Some(bytes) => Ok(Opened::Bytes(bytes)),
+            None => Ok(Opened::Oversized),
+        }
+    }
+    /// The bytes of object `id`, rehashed.
+    pub fn read(&mut self, id: &[u8; 32], limit: usize) -> Result<Vec<u8>, Fault> {
+        let name = hex(id);
+        match self.fetch(&name, limit) {
+            Ok(Opened::Missing) => Err(Fault::Incomplete(format!("object {name} is missing"))),
+            Ok(Opened::Oversized) => Err(Fault::Incomplete(format!("object {name} exceeds its limit"))),
+            Ok(Opened::Bytes(bytes)) => {
+                if std::sha256::digest(&bytes) != *id {
+                    return Err(Fault::Incomplete(format!("object {name} has changed")));
+                }
+                Ok(bytes)
+            }
+            Err(errno) => Err(Fault::Uncertain(format!("read object {name}: errno {errno}"))),
+        }
+    }
+    /// Revision `id` with every blob, each rehashed, before anything uses it.
+    pub fn load(&mut self, id: &[u8; 32]) -> Result<Loaded, Fault> {
+        let record = self.read(id, RECORD_LIMIT)?;
+        let revision = match decode(&record) {
+            Some(revision) => revision,
+            None => return Err(Fault::Incomplete(format!("object {} is not a revision record", hex(id)))),
+        };
+        let mut contents = Vec::new();
+        let mut total = 0usize;
+        for (_, blob) in &revision.files {
+            let bytes = self.read(blob, BLOB_LIMIT)?;
+            total += bytes.len();
+            if total > TREE_LIMIT {
+                return Err(Fault::Incomplete(format!("revision {} exceeds the tree limit", hex(id))));
+            }
+            contents.push(bytes);
+        }
+        let mut requests = Vec::new();
+        for request in &revision.requests {
+            let bytes = self.read(request, BLOB_LIMIT)?;
+            total += bytes.len();
+            if total > TREE_LIMIT {
+                return Err(Fault::Incomplete(format!("revision {} exceeds the tree limit", hex(id))));
+            }
+            requests.push(bytes);
+        }
+        Ok(Loaded { revision, contents, requests })
+    }
+    /// Store `bytes` under their SHA-256 unless already present. Returns the ID
+    /// and whether anything was written. The caller holds `lock()`. A present
+    /// object that does not rehash is incomplete; it is not replaced.
+    pub fn store(&mut self, bytes: &[u8], limit: usize) -> Result<([u8; 32], bool), Fault> {
+        let id = std::sha256::digest(bytes);
+        let name = hex(&id);
+        match self.fetch(&name, limit) {
+            Ok(Opened::Missing) => {}
+            Ok(Opened::Oversized) => return Err(Fault::Incomplete(format!("object {name} exceeds its limit"))),
+            Ok(Opened::Bytes(present)) => {
+                if present == bytes.to_vec() { return Ok((id, false)); }
+                return Err(Fault::Incomplete(format!("object {name} has changed")));
+            }
+            Err(errno) => return Err(Fault::Uncertain(format!("read object {name}: errno {errno}"))),
+        }
+        let directory = self.writable()?;
+        // A crash can leave a stage behind; only the lock holder stages.
+        match directory.remove(STAGE) {
+            Ok(()) | Err(2i64) => {}
+            Err(errno) => return Err(Fault::Uncertain(format!("remove abandoned stage: errno {errno}"))),
+        }
+        let mut file = uncertain(directory.create_new(STAGE), "create object stage")?;
+        uncertain(file.write_all(bytes), "write object stage")?;
+        uncertain(file.sync(), "sync object stage")?;
+        drop(file);
+        uncertain(directory.rename_new(STAGE, &name), "publish object")?;
+        uncertain(directory.sync(), "sync objects")?;
+        Ok((id, true))
+    }
+}
+
+#[test]
+fn records_round_trip_and_refuse_malformed_bytes() {
+    let blob = std::sha256::digest(b"fn main() {}\n");
+    let parent = std::sha256::digest(b"parent");
+    let revision = Revision {
+        parents: vec![parent],
+        files: vec![(b"a/b.vva"[..].to_vec(), blob), (b"main.vva"[..].to_vec(), blob)],
+        requests: vec![blob],
+    };
+    let bytes = encode(&revision);
+    assert!(bytes.len() == 8usize + 8usize + 32usize + 8usize + 2usize * 40usize + 7usize + 8usize + 8usize + 32usize);
+    let decoded = match decode(&bytes) {
+        Some(decoded) => decoded,
+        None => panic!("valid record refused"),
+    };
+    assert!(decoded.parents.len() == 1usize && decoded.parents[0] == parent);
+    assert!(decoded.files.len() == 2usize && decoded.files[1].0 == b"main.vva"[..].to_vec());
+    assert!(decoded.requests.len() == 1usize && encode(&decoded) == bytes);
+    assert!(decode(&bytes[..bytes.len() - 1usize]).is_none());
+    let mut longer = bytes.clone();
+    longer.push(0u8);
+    assert!(decode(&longer).is_none());
+    let unsorted = Revision { parents: Vec::new(),
+        files: vec![(b"main.vva"[..].to_vec(), blob), (b"a/b.vva"[..].to_vec(), blob)], requests: Vec::new() };
+    assert!(decode(&encode(&unsorted)).is_none());
+    let shadowed = Revision { parents: Vec::new(),
+        files: vec![(b"a"[..].to_vec(), blob), (b"a-b"[..].to_vec(), blob), (b"a/b"[..].to_vec(), blob)], requests: Vec::new() };
+    assert!(decode(&encode(&shadowed)).is_none());
+    assert!(!path_ok(b"") && !path_ok(b"/a") && !path_ok(b"a/") && !path_ok(b"a//b"));
+    assert!(!path_ok(b"./a") && !path_ok(b"a/../b") && !path_ok(b"a\nb"));
+    assert!(path_ok(b"notes/read me.md"));
+}

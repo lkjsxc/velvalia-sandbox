@@ -1,0 +1,179 @@
+//! Item bodies inherit item lookup through the written block, but cannot capture its values.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct ItemBoundary {
+    pub(super) span: Span,
+    pub(super) block: BlockId,
+    pub(super) item: Item,
+}
+
+#[derive(Default)]
+pub(super) struct ValueContexts {
+    entries: BTreeMap<BlockId, Vec<String>>,
+    regions: BTreeMap<BlockId, Vec<(Span, Vec<String>)>>,
+}
+
+fn pattern_names(program: &Program, roots: &[PatternId]) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut pending = roots.to_vec();
+    while let Some(id) = pending.pop() {
+        match &program.patterns[id].kind {
+            Pattern::Bind { name, .. } => result.push(name.clone()),
+            Pattern::Tuple(fields) | Pattern::Slice(fields) | Pattern::Variant { fields, .. } =>
+                pending.extend_from_slice(fields),
+            Pattern::Struct { fields, .. } => {
+                for (_, field) in fields { pending.push(*field); }
+            }
+            Pattern::Ref { inner, .. } => pending.push(*inner),
+            Pattern::At { binding, inner } => { pending.push(*binding); pending.push(*inner); }
+            Pattern::Or(fields) => {
+                if let Some(first) = fields.first() { pending.push(*first); }
+            }
+            Pattern::MacroInvocation(_) | Pattern::Wild | Pattern::Rest | Pattern::Path(_)
+            | Pattern::Literal(_) | Pattern::Range { .. } => {}
+        }
+    }
+    result
+}
+
+impl ValueContexts {
+    pub(super) fn new(program: &Program) -> Self {
+        let mut result = Self::default();
+        for (id, function) in program.functions.iter().enumerate() {
+            let Some(block) = function.body else { continue; };
+            let mut names = Vec::new();
+            for param in &function.params { names.push(param.name.clone()); }
+            if let Some(patterns) = program.function_patterns.get(&id) {
+                for (_, pattern) in patterns { names.extend_from_slice(&pattern_names(program, &[*pattern])); }
+            }
+            if !names.is_empty() { result.entries.insert(block, names); }
+        }
+        for node in &program.exprs {
+            match &node.kind {
+                Expr::IfLet { pattern, then_block, .. } | Expr::WhileLet { pattern, body: then_block, .. }
+                | Expr::For { pattern, body: then_block, .. } => {
+                    result.entries.insert(*then_block, pattern_names(program, &[*pattern]));
+                }
+                Expr::Closure { params, patterns, body, .. } => {
+                    let Some(block) = node.block else { continue; };
+                    let mut names = pattern_names(program, patterns);
+                    for param in params { names.push(param.name.clone()); }
+                    result.region(block, program.exprs[*body].span, names);
+                }
+                Expr::Match { arms, .. } => {
+                    let Some(block) = node.block else { continue; };
+                    for arm in arms {
+                        let names = pattern_names(program, &[arm.pattern]);
+                        if let Some(guard) = arm.guard {
+                            result.region(block, program.exprs[guard].span, names.clone());
+                        }
+                        result.region(block, program.exprs[arm.value].span, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (body, pattern) in &program.for_patterns {
+            result.entries.insert(*body, pattern_names(program, &[*pattern]));
+        }
+        result
+    }
+
+    fn region(&mut self, block: BlockId, span: Span, names: Vec<String>) {
+        if names.is_empty() { return; }
+        if !self.regions.contains_key(&block) { self.regions.insert(block, Vec::new()); }
+        self.regions.get_mut(&block).unwrap().push((span, names));
+    }
+}
+
+impl Resolver<'_> {
+    pub(super) fn index_block_lifetime_binders(&mut self) {
+        if self.item_boundaries.is_empty() { return; }
+        for node in &self.program.types {
+            let mut lifetime = node.higher_ranked.as_ref().map(|name: &String| name.as_str());
+            if let Type::Path(path) = &node.kind {
+                if let Some(marked) = path.name.as_str().strip_prefix(crate::syntax::higher_ranked::CALLABLE_PREFIX) {
+                    lifetime = marked.split_once(':').map(|(_, name): (&str, &str)| name);
+                }
+            }
+            let Some(lifetime) = lifetime else { continue; };
+            let key = (node.span.file, lifetime.to_string());
+            if !self.generic_ranges.contains_key(&key) { self.generic_ranges.insert(key.clone(), Vec::new()); }
+            self.generic_ranges.get_mut(&key).unwrap().push(node.span);
+        }
+    }
+
+    pub(super) fn check_block_lifetime(&self, name: &str, span: Span) -> Result<()> {
+        if self.item_boundaries.is_empty() { return Ok(()); }
+        if self.generic_ranges.get(&(span.file, name.to_string()))
+            .is_some_and(|ranges: &Vec<Span>| self.generic_range(ranges, span)) {
+            return Ok(());
+        }
+        self.check_block_generic(name, Namespace::Type, None, span)
+    }
+
+    pub(super) fn check_block_self(&self, span: Span) -> Result<()> {
+        let Some(boundary) = self.item_boundary(span) else { return Ok(()); };
+        if matches!(boundary.item, Item::Trait(_) | Item::Impl(_)) { return Ok(()); }
+        if self.program.impls.iter().any(|owner| in_span(owner.span, boundary.span))
+            || self.program.traits.iter().any(|owner| in_span(owner.span, boundary.span)) {
+            return Err(Diagnostic::new(span, "E_TYPE", "a block item cannot use Self from its enclosing item"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_block_generic(&self, name: &str, namespace: Namespace,
+        owner: Option<ModuleId>, span: Span) -> Result<()> {
+        let Some(boundary) = self.item_boundary(span) else { return Ok(()); };
+        let tables = if namespace == Namespace::Value { &self.generic_value_ranges } else { &self.generic_ranges };
+        let Some(ranges) = tables.get(&(span.file, name.to_string())) else { return Ok(()); };
+        let modules = self.program.scopes.len();
+        for range in ranges {
+            if !in_span(*range, span) || in_span(boundary.span, *range) { continue; }
+            if owner.is_some_and(|scope| scope >= modules && in_span(*range, self.program.blocks[scope - modules].span)) {
+                continue;
+            }
+            return Err(Diagnostic::new(span, "E_TYPE", &format!("a block item cannot use enclosing generic parameter {name}")));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_block_capture(&self, scope: ModuleId, name: &str, span: Span) -> Result<()> {
+        let Some(boundary) = self.item_boundary(span) else { return Ok(()); };
+        let modules = self.program.scopes.len();
+        let spelling = crate::ast::macros::source_name(name);
+        if self.lookup_owner(scope, spelling, Namespace::Value, span)
+            .is_some_and(|owner| owner > modules + boundary.block) {
+            return Ok(());
+        }
+        let mut enclosing = Some(boundary.block);
+        while let Some(id) = enclosing {
+            let block = &self.program.blocks[id];
+            let capture = || -> Diagnostic {
+                Diagnostic::new(span, "E_NAME", &format!("a block item cannot capture local {spelling}"))
+            };
+            if self.value_contexts.regions.get(&id).is_some_and(|regions: &Vec<(Span, Vec<String>)>|
+                regions.iter().any(|(region, names): &(Span, Vec<String>)|
+                    in_span(*region, boundary.span) && names.iter().any(|binding: &String| binding == name))) {
+                return Err(capture());
+            }
+            for statement in &block.statements {
+                if id == boundary.block && matches!(statement, Stmt::Item(item) if *item == boundary.item) { break; }
+                if let Stmt::Let { pattern, span: declaration, .. } = statement {
+                    if (id == boundary.block || declaration.file == boundary.span.file && declaration.end <= boundary.span.start)
+                        && pattern_names(self.program, &[*pattern]).iter().any(|binding: &String| binding == name) {
+                        return Err(capture());
+                    }
+                }
+            }
+            if self.lookup(id + modules, spelling, Namespace::Value).is_some() { return Ok(()); }
+            if self.value_contexts.entries.get(&id).is_some_and(|names: &Vec<String>|
+                names.iter().any(|binding: &String| binding == name)) {
+                return Err(capture());
+            }
+            enclosing = block.parent;
+        }
+        Ok(())
+    }
+}

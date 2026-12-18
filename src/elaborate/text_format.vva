@@ -1,0 +1,445 @@
+//! Formatting expands to source String/Formatter calls. IR still sees ordinary
+//! references, calls, aggregates and control flow; formatting owns no authority.
+use super::{Builder, Result, a, err, ir, place_type};
+use crate::syntax::formatting::{self, Part, Specification};
+use std::collections::BTreeMap;
+impl Builder<'_, '_> {
+    // This is source-only literal expansion. No dynamic argument is evaluated,
+    // and the ordinary checker still admits the resulting static Trap.
+    fn panic_literal_capture(&self, name: &str, span: a::Span) -> Option<String> {
+        let local = self.binding(name)?;
+        if local < self.function.params || self.function.locals[local].mutable
+            || self.capture_locals.contains(&local) || self.guard_binding(name).is_some()
+        { return None; }
+        let ir::TypeKind::Ref { inner, mutable: false } = self.compiler.types[self.ty(local)].kind else {
+            return None;
+        };
+        if !matches!(self.compiler.types[inner].kind, ir::TypeKind::Str) { return None; }
+        let source = self.compiler.source;
+        let function = &source.functions[self.source_function()];
+        if function.span.file != span.file || function.params.iter().any(|param| param.name == name) {
+            return None;
+        }
+        // A same-named binding anywhere in the function, including a nested or
+        // later shadow, makes this intentionally narrow expansion ineligible.
+        let mut unique = None;
+        for (index, pattern) in source.patterns.iter().enumerate() {
+            if pattern.span.file != span.file || pattern.span.start < function.span.start
+                || pattern.span.end > function.span.end
+            { continue; }
+            if let a::Pattern::Bind { name: bound, mutable, by_ref, ref_mut } = &pattern.kind {
+                if bound == name {
+                    if unique.is_some() || *mutable || *by_ref || *ref_mut { return None; }
+                    unique = Some(index);
+                }
+            }
+        }
+        let unique = unique?;
+        let block = &source.blocks[function.body?];
+        for statement in &block.statements {
+            if let a::Stmt::Let { pattern, value: Some(value), span: binding, .. } = statement {
+                if *pattern == unique && binding.file == span.file && binding.end <= span.start {
+                    if let a::Expr::String(text) = &source.exprs[*value].kind {
+                        return Some(text.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn static_panic_message(&self, args: &[usize], span: a::Span) -> Option<String> {
+        if args.len() != 1usize { return None; }
+        let a::Expr::String(text) = &self.compiler.source.exprs[args[0]].kind else { return None; };
+        let parts = formatting::parse(text, span).ok()?;
+        let mut message = String::new();
+        for part in parts {
+            match part {
+                Part::Text(text) => message.push_str(&text),
+                Part::Value { argument, spelling, .. } => {
+                    if !spelling.is_empty() || argument.is_empty() || argument.as_bytes()[0].is_ascii_digit() {
+                        return None;
+                    }
+                    message.push_str(&self.panic_literal_capture(&argument, span)?);
+                }
+            }
+        }
+        Some(message)
+    }
+
+    pub(super) fn panic_message(&self, args: &[usize], span: a::Span) -> String {
+        if args.is_empty() { return "explicit panic".to_string(); }
+        self.static_panic_message(args, span).unwrap_or_else(|| {
+            "explicit panic; help: write format!(...) bytes through an already granted output capability before panic!() (docs/language.md, Statements, control and patterns)".to_string()
+        })
+    }
+
+    pub(super) fn text_equality_values(
+        &mut self,
+        operation: &str,
+        left: usize,
+        right: usize,
+        span: a::Span,
+    ) -> Result<(usize, usize)> {
+        let equal = self.source_library_call(
+            "str",
+            "__velvalia_eq",
+            BTreeMap::new(),
+            vec![left, right],
+            span,
+        )?;
+        if operation == "==" {
+            Ok(equal)
+        } else {
+            let dst = self.temp(ir::BOOL);
+            self.emit(
+                ir::Op::Unary {
+                    dst,
+                    op: ir::UnaryOp::Not,
+                    src: equal.0,
+                },
+                span.line,
+            );
+            Ok((dst, ir::BOOL))
+        }
+    }
+
+    pub(super) fn source_library_call(
+        &mut self,
+        module: &str,
+        name: &str,
+        substitutions: BTreeMap<String, usize>,
+        arguments: Vec<usize>,
+        span: a::Span,
+    ) -> Result<(usize, usize)> {
+        let source = self.compiler.names.library_function(module, name, span)?;
+        let function = self.compiler.instantiate(source, substitutions)?;
+        let signature = &self.compiler.functions[function];
+        if signature.params != arguments.len()
+            || signature
+                .locals
+                .iter()
+                .zip(&arguments)
+                .any(|(parameter, value)| parameter.ty != self.ty(*value))
+        {
+            return Err(err(
+                span,
+                "E_TYPE",
+                "source library operation has incompatible arguments",
+            ));
+        }
+        let ty = signature.result;
+        let dst = self.temp(ty);
+        self.emit(
+            ir::Op::Call {
+                dst,
+                function,
+                args: arguments,
+            },
+            span.line,
+        );
+        Ok((dst, ty))
+    }
+    pub(super) fn source_text_method(
+        &mut self,
+        target: ir::Place,
+        name: &str,
+        args: &[usize],
+        span: a::Span,
+    ) -> Result<(usize, usize)> {
+        let pattern = matches!(
+            name,
+            "starts_with" | "ends_with" | "contains" | "find" | "rfind" | "replace"
+        );
+        let count = if name == "replace" {
+            2
+        } else if pattern || name == "repeat" || name == "eq_ignore_ascii_case" {
+            1
+        } else {
+            0
+        };
+        if args.len() != count {
+            return Err(err(span, "E_TYPE", "text method argument count differs"));
+        }
+        let receiver = self.borrow(target, false, span.line)?.0;
+        let mut values = vec![receiver];
+        let mut substitutions = BTreeMap::new();
+        for (index, arg) in args.iter().enumerate() {
+            let expected = if name == "repeat" {
+                Some(ir::U64)
+            } else if name == "eq_ignore_ascii_case" || (name == "replace" && index == 1) {
+                Some(self.ty(receiver))
+            } else {
+                None
+            };
+            let value = self.expr(*arg, expected)?;
+            if pattern && index == 0 {
+                substitutions.insert("P".to_string(), value.1);
+            }
+            values.push(value.0);
+        }
+        self.source_library_call(
+            "str",
+            &format!("__velvalia_{name}"),
+            substitutions,
+            values,
+            span,
+        )
+    }
+    fn format_constant(&mut self, ty: usize, value: i64, line: usize) -> usize {
+        let dst = self.temp(ty);
+        self.emit(ir::Op::Int { dst, value }, line);
+        dst
+    }
+    pub(super) fn format_text(&mut self, text: String, line: usize) -> usize {
+        let inner = self.compiler.intern(String::new(), ir::TypeKind::Str);
+        let ty = self.compiler.reference(inner, false);
+        let dst = self.temp(ty);
+        self.emit(
+            ir::Op::Text {
+                dst,
+                bytes: text.into_bytes(),
+            },
+            line,
+        );
+        dst
+    }
+    fn formatter_type(&mut self, span: a::Span) -> Result<usize> {
+        let path = self.compiler.names.library_type("fmt", "Formatter", span)?;
+        self.compiler.named_type(&path, &BTreeMap::new(), span)
+    }
+    pub(super) fn format_argument(&mut self, expression: a::ExprId, span: a::Span) -> Result<(usize, usize)> {
+        let mut place = self.addressable(expression)?;
+        let mut ty = place_type(&self.compiler.types, self.function, &place)
+            .ok_or_else(|| err(span, "E_TYPE", "format argument is not addressable"))?;
+        while let Some(inner) = self.compiler.pointee(ty) {
+            place.projections.push(ir::Projection::Deref);
+            ty = inner;
+        }
+        let reference = self.borrow(place, false, span.line)?.0;
+        Ok((reference, ty))
+    }
+    fn format_settings(
+        &mut self,
+        formatter: usize,
+        specification: &Specification,
+        span: a::Span,
+    ) -> Result<()> {
+        let receiver = self.borrow(ir::Place::local(formatter), true, span.line)?.0;
+        let width = self.format_constant(ir::U64, specification.width as i64, span.line);
+        let flags = self.format_constant(ir::U8, specification.flags as i64, span.line);
+        let character = *self.compiler.type_names.get(&"char".to_string()).unwrap();
+        let fill = self.format_constant(character, specification.fill as i64, span.line);
+        let unit = self
+            .source_library_call(
+                "fmt",
+                "__velvalia_settings",
+                BTreeMap::new(),
+                vec![receiver, width, flags, fill],
+                span,
+            )?
+            .0;
+        self.cleanup_place(ir::Place::local(unit), span.line);
+        Ok(())
+    }
+    pub(super) fn format_macro(
+        &mut self,
+        name: &str,
+        args: &[usize],
+        span: a::Span,
+    ) -> Result<(usize, usize)> {
+        let writing = name != "format";
+        let format_index = writing as usize;
+        let Some(&literal) = args.get(format_index) else {
+            return Err(err(span, "E_FORMAT", "format macro requires a literal"));
+        };
+        let parts = {
+            let a::Expr::String(text) = &self.compiler.source.exprs[literal].kind else {
+                return Err(err(span, "E_FORMAT", "format argument must be a literal"));
+            };
+            formatting::parse(text, span)?
+        };
+        let target = if writing {
+            Some(self.addressable(args[0])?)
+        } else {
+            None
+        };
+        let mut arguments = Vec::new();
+        for argument in &args[format_index + 1..] {
+            arguments.push(self.format_argument(*argument, span)?);
+        }
+        let mut output = None;
+        let formatter = if let Some(mut target) = target {
+            let mut ty = place_type(&self.compiler.types, self.function, &target)
+                .ok_or_else(|| err(span, "E_TYPE", "format output is not addressable"))?;
+            while let ir::TypeKind::Ref { inner, .. } = self.compiler.types[ty].kind {
+                target.projections.push(ir::Projection::Deref);
+                ty = inner;
+            }
+            let formatter_type = self.formatter_type(span)?;
+            if ty != formatter_type && !self.has_declared_method(ty, "write_str", span)? {
+                return Err(err(
+                    span,
+                    "E_TRAIT",
+                    "write! requires the source Write trait in scope",
+                ));
+            }
+            let receiver = self.borrow(target, true, span.line)?.0;
+            self.source_library_call(
+                "fmt",
+                if ty == formatter_type {
+                    "__velvalia_nested"
+                } else {
+                    "__velvalia_new"
+                },
+                BTreeMap::new(),
+                vec![receiver],
+                span,
+            )?
+            .0
+        } else {
+            let string = self
+                .source_library_call(
+                    "string",
+                    "__velvalia_new",
+                    BTreeMap::new(),
+                    Vec::new(),
+                    span,
+                )?
+                .0;
+            self.function.locals[string].mutable = true;
+            output = Some(string);
+            let receiver = self.borrow(ir::Place::local(string), true, span.line)?.0;
+            self.source_library_call(
+                "fmt",
+                "__velvalia_new",
+                BTreeMap::new(),
+                vec![receiver],
+                span,
+            )?
+            .0
+        };
+        self.function.locals[formatter].mutable = true;
+        let (initial, result_type) = self.source_library_call(
+            "fmt",
+            "__velvalia_success",
+            BTreeMap::new(),
+            Vec::new(),
+            span,
+        )?;
+        let result = self.local(result_type, "$format_result", true);
+        self.emit(
+            ir::Op::Assign {
+                place: ir::Place::local(result),
+                src: initial,
+            },
+            span.line,
+        );
+        for part in parts {
+            let first = self.live.len();
+            let success = self.temp(ir::BOOL);
+            self.emit(
+                ir::Op::TagTest {
+                    dst: success,
+                    place: ir::Place::local(result),
+                    variant: 0,
+                },
+                span.line,
+            );
+            self.emit(ir::Op::If { condition: success }, span.line);
+            let before = self.snapshot();
+            let produced = match part {
+                Part::Text(text) => {
+                    let receiver = self.borrow(ir::Place::local(formatter), true, span.line)?.0;
+                    let text = self.format_text(text, span.line);
+                    self.source_library_call(
+                        "fmt",
+                        "__velvalia_literal",
+                        BTreeMap::new(),
+                        vec![receiver, text],
+                        span,
+                    )?
+                }
+                Part::Value {
+                    argument,
+                    specification,
+                    ..
+                } => {
+                    let index = argument
+                        .as_str()
+                        .parse::<usize>()
+                        .map_err(|_| err(span, "E_FORMAT", "format argument was not normalized"))?;
+                    let Some(&(reference, ty)) = arguments.get(index) else {
+                        return Err(err(span, "E_FORMAT", "format argument is out of bounds"));
+                    };
+                    self.format_settings(formatter, &specification, span)?;
+                    let receiver = self.borrow(ir::Place::local(formatter), true, span.line)?.0;
+                    let value = self.read(ir::Place::local(reference), span.line)?.0;
+                    let mut substitutions = BTreeMap::new();
+                    substitutions.insert("T".to_string(), ty);
+                    let helper = if matches!(self.compiler.types[ty].kind, ir::TypeKind::Str)
+                        && specification.method == "display"
+                    {
+                        "__velvalia_display_str".to_string()
+                    } else {
+                        format!("__velvalia_{}", specification.method)
+                    };
+                    self.source_library_call(
+                        "fmt",
+                        &helper,
+                        substitutions,
+                        vec![receiver, value],
+                        span,
+                    )?
+                }
+            };
+            if produced.1 != result_type {
+                return Err(err(span, "E_TYPE", "format helper result differs"));
+            }
+            self.cleanup_place(ir::Place::local(result), span.line);
+            self.emit(
+                ir::Op::Assign {
+                    place: ir::Place::local(result),
+                    src: produced.0,
+                },
+                span.line,
+            );
+            self.cleanup(first, None, span.line);
+            let after = self.snapshot();
+            self.emit(ir::Op::Else, span.line);
+            self.restore(&before);
+            self.emit(ir::Op::End, span.line);
+            self.merge_carriers(&after);
+        }
+        self.cleanup_place(ir::Place::local(formatter), span.line);
+        for (reference, _) in arguments {
+            self.cleanup_place(ir::Place::local(reference), span.line);
+        }
+        if let Some(output) = output {
+            let success = self.temp(ir::BOOL);
+            self.emit(
+                ir::Op::TagTest {
+                    dst: success,
+                    place: ir::Place::local(result),
+                    variant: 0,
+                },
+                span.line,
+            );
+            self.emit(ir::Op::If { condition: success }, span.line);
+            let valid = self.snapshot();
+            self.emit(ir::Op::Else, span.line);
+            self.emit(
+                ir::Op::Trap {
+                    message: "formatting trait returned an error".to_string(),
+                },
+                span.line,
+            );
+            self.emit(ir::Op::End, span.line);
+            self.restore(&valid);
+            self.cleanup_place(ir::Place::local(result), span.line);
+            Ok((output, self.ty(output)))
+        } else {
+            Ok((result, result_type))
+        }
+    }
+}

@@ -1,0 +1,2141 @@
+//! Module and declaration identity. Later phases consume resolved paths, never bare-name guesses.
+mod associated_constants;
+mod block_items;
+mod higher_ranked;
+pub(crate) mod trait_regions;
+mod trait_constants;
+mod import_scopes;
+mod iteration;
+mod primitive_limits;
+mod library_crates;
+use crate::ast::*;
+use crate::names::qualified;
+use block_items::{ItemBoundary, ValueContexts};
+use import_scopes::ImportScopes;
+use library_crates::{core_borrow_name, core_prelude_name, library_intrinsic};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+pub(crate) const SCALAR_SIZE_OF: &str = "std::mem::size_of";
+
+fn scalar_size_path(path: &str) -> bool {
+    path == SCALAR_SIZE_OF
+        || matches!(path, "::std::mem::size_of" | "core::mem::size_of" | "::core::mem::size_of")
+}
+
+// A root nominal can share a primitive spelling; associated owner identities
+// retain its stable declaration qualification rather than a parse-order ID.
+pub(crate) fn nominal_receiver_name(name: &str) -> String {
+    if matches!(name, "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "bool" | "char" | "f32" | "f64") {
+        format!("crate::{name}")
+    } else { name.to_string() }
+}
+#[derive(Clone)]
+struct Binding {
+    declaration: DeclarationId,
+    target: String,
+    scope: ModuleId,
+    public: Visibility,
+    glob: bool,
+    ambiguous: bool,
+    import: Option<usize>,
+    // Whether this final spelling is fixed by an explicit import alias.
+    semantic_alias: bool,
+}
+struct Resolved {
+    name: String,
+    binding: Option<Binding>,
+    importable_intrinsic: bool,
+    intrinsic_source: Option<Binding>,
+}
+impl Resolved {
+    fn intrinsic(name: String) -> Self {
+        Self {
+            name,
+            binding: None,
+            importable_intrinsic: false,
+            intrinsic_source: None,
+        }
+    }
+    fn item(binding: Binding) -> Self {
+        Self {
+            name: binding.target.clone(),
+            binding: Some(binding),
+            importable_intrinsic: false,
+            intrinsic_source: None,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Namespace {
+    Type,
+    Value,
+}
+#[derive(Clone)]
+pub(crate) struct LookupRead {
+    pub owner: usize,
+    pub spelling: String,
+    pub namespace: Namespace,
+    pub binding: Option<(String, Item)>,
+    pub import: Option<usize>,
+    pub visibility: Option<(ModuleId, Visibility)>,
+}
+#[derive(Clone)]
+pub(crate) struct LookupTrace {
+    pub result: Option<(String, Option<Item>)>,
+    pub reads: Vec<LookupRead>,
+}
+/// The declaration slots used by both resolution and semantic source identity.
+pub(crate) fn declaration_namespaces(program: &Program, item: Item) -> (bool, bool) {
+    match item {
+        Item::Function(_) | Item::Constant(_) => (false, true),
+        Item::Struct(index) => (true, program.structs[index].tuple || program.structs[index].fields.is_empty()),
+        Item::Module(_) | Item::Enum(_) | Item::Trait(_) | Item::Alias(_) => (true, false),
+        _ => (false, false),
+    }
+}
+pub struct Resolver<'a> {
+    program: &'a Program,
+    declarations: Vec<Declaration>,
+    names: BTreeMap<(ModuleId, String, Namespace), Binding>,
+    modules: BTreeMap<String, ModuleId>,
+    block_modules: BTreeMap<String, ModuleId>,
+    block_paths: BTreeMap<BlockId, String>,
+    block_items: BTreeMap<Item, BlockId>,
+    library_imports: BTreeMap<usize, DeclarationId>,
+    alternatives: BTreeMap<(ModuleId, String, Namespace), Vec<Binding>>,
+    generic_ranges: BTreeMap<(FileId, String), Vec<Span>>,
+    generic_value_ranges: BTreeMap<(FileId, String), Vec<Span>>,
+    item_boundaries: BTreeMap<FileId, Vec<ItemBoundary>>,
+    value_contexts: ValueContexts,
+    import_scopes: ImportScopes,
+    block_values: BTreeMap<BlockId, Vec<String>>,
+    trait_names: BTreeMap<(usize, DeclarationId), BTreeSet<String>>,
+    anonymous_traits: BTreeSet<(usize, DeclarationId)>,
+    // Only an unresolved input needs a newly built relation. Resolved inputs
+    // retain the program's authoritative table without constructing another.
+    function_owners: Option<Vec<FunctionOwner>>,
+    associated_constants: associated_constants::Constants,
+}
+
+fn first_name(path: &str) -> &str {
+    match path.find("::") {
+        Some(at) => &path[..at],
+        None => path,
+    }
+}
+fn last_name(path: &str) -> &str {
+    match path.rfind("::") {
+        Some(at) => &path[at + 2..],
+        None => path,
+    }
+}
+fn path_parts(path: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.split("::") {
+        parts.push(part.to_string());
+    }
+    parts
+}
+fn join_parts(parts: &[String]) -> String {
+    let mut result = String::new();
+    for i in 0..parts.len() {
+        if i > 0 {
+            result.push_str("::");
+        }
+        result.push_str(&parts[i]);
+    }
+    result
+}
+pub(crate) fn module_scope(program: &Program, scope: ModuleId) -> ModuleId {
+    if scope < program.scopes.len() { scope }
+    else { program.blocks[scope - program.scopes.len()].scope }
+}
+
+fn in_span(outer: Span, inner: Span) -> bool {
+    outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
+}
+fn within(program: &Program, mut scope: ModuleId, ancestor: ModuleId) -> bool {
+    scope = module_scope(program, scope);
+    let ancestor = module_scope(program, ancestor);
+    loop {
+        if scope == ancestor {
+            return true;
+        }
+        if let Some(parent) = program.scopes[scope].parent {
+            scope = parent;
+        } else {
+            return false;
+        }
+    }
+}
+pub(crate) fn region(program: &Program, scope: ModuleId, visibility: Visibility) -> Option<ModuleId> {
+    let scope = module_scope(program, scope);
+    match visibility {
+        Visibility::Public => None,
+        Visibility::Crate => Some(program.scopes[scope].crate_root),
+        Visibility::Parent => program.scopes[scope].parent,
+        Visibility::Private => Some(scope),
+        Visibility::Restricted(ancestor) => Some(ancestor),
+    }
+}
+pub fn visible(program: &Program, owner: ModuleId, visibility: Visibility, from: ModuleId) -> bool {
+    region(program, owner, visibility).is_none_or(|root| within(program, from, root))
+}
+pub fn module(program: &Program, name: &str) -> ModuleId {
+    program
+        .scopes
+        .iter()
+        .position(|s| s.path == name)
+        .unwrap_or(0)
+}
+
+/// Intrinsic value types, separate from the resolver's builtin predicates.
+pub(crate) fn intrinsic_type_name(name: &str) -> bool {
+    matches!(name, "bool" | "u8" | "u16" | "u32"
+            | "u64" | "u128" | "usize" | "i8" | "i16"
+            | "i32" | "i64" | "i128" | "isize" | "f32" | "f64"
+            | "str" | "char" | "Vec" | "Box"
+            | "World" | "Arguments" | "Environment" | "ExitStatus"
+            | "Stdout" | "Stdin" | "Stderr" | "Directory"
+            | "ReadDirectory" | "ReadFile" | "Image" | "Channel"
+            | "Worker" | "ReadRegion" | "ForeignCommand" | "ForeignSession"
+            | "NullDevice" | "File" | "Process" | "Clock"
+            | "Child" | "Listener" | "Connector" | "TcpPort" | "TemporaryFiles" | "Readiness"
+            | "Entropy" | "Stop")
+}
+fn builtin(name: &str) -> bool {
+    intrinsic_type_name(name) || matches!(name, "Copy" | "Clone" | "Ord" | "Eq"
+            | "PartialEq" | "PartialOrd" | "Send" | "Sync"
+            | "Data" | "Drop" | "Sized" | "Fn" | "FnMut"
+            | "FnOnce")
+}
+fn insert_function_owner(
+    owners: &mut [FunctionOwner],
+    function: FunctionId,
+    owner: FunctionOwner,
+    span: Span,
+) -> Result<()> {
+    let slot = owners.get_mut(function.index).ok_or_else(|| {
+        Diagnostic::new(span, "E_NAME", "method owner refers to an unknown function")
+    })?;
+    if *slot != FunctionOwner::Free {
+        return Err(Diagnostic::new(
+            span,
+            "E_NAME",
+            "a function cannot have more than one method owner",
+        ));
+    }
+    *slot = owner;
+    Ok(())
+}
+
+fn index_function_owners(program: &Program) -> Result<Vec<FunctionOwner>> {
+    let mut owners = vec![FunctionOwner::Free; program.functions.len()];
+    for (index, implementation) in program.impls.iter().enumerate() {
+        for function in &implementation.methods {
+            insert_function_owner(
+                &mut owners,
+                FunctionId { index: *function },
+                FunctionOwner::Implementation(ImplId { index }),
+                implementation.span,
+            )?;
+        }
+    }
+    for (index, declaration) in program.traits.iter().enumerate() {
+        for function in &declaration.methods {
+            insert_function_owner(
+                &mut owners,
+                FunctionId { index: *function },
+                FunctionOwner::Trait(TraitId { index }),
+                declaration.span,
+            )?;
+        }
+    }
+    Ok(owners)
+}
+
+impl<'a> Resolver<'a> {
+    pub fn new(program: &'a Program) -> Result<Self> {
+        let (resolver, problems) = Self::catalog(program, false)?;
+        if let Some((_, failure)) = problems.into_iter().next() {
+            Err(failure)
+        } else {
+            Ok(resolver)
+        }
+    }
+    /// Unloaded module declarations still occupy their original names. The
+    /// diagnostic consumer must reject lookups affected by their loader errors.
+    pub(crate) fn partial_catalog(program: &'a Program) -> Result<(Self, Vec<(usize, Diagnostic)>)> {
+        Self::catalog(program, true)
+    }
+    fn catalog(program: &'a Program, partial: bool) -> Result<(Self, Vec<(usize, Diagnostic)>)> {
+        if program.resolved && program.function_owners.len() != program.functions.len() {
+            return Err(Diagnostic::new(
+                Span::default(),
+                "E_NAME",
+                "resolved source is missing its function ownership relation",
+            ));
+        }
+        let function_owners = if program.resolved {
+            None
+        } else {
+            Some(index_function_owners(program)?)
+        };
+        let mut result = Resolver {
+            program,
+            declarations: Vec::new(),
+            names: BTreeMap::new(),
+            modules: BTreeMap::new(),
+            block_modules: BTreeMap::new(),
+            block_paths: BTreeMap::new(),
+            block_items: BTreeMap::new(),
+            library_imports: BTreeMap::new(),
+            alternatives: BTreeMap::new(),
+            generic_ranges: BTreeMap::new(),
+            generic_value_ranges: BTreeMap::new(),
+            item_boundaries: BTreeMap::new(),
+            value_contexts: ValueContexts::default(),
+            import_scopes: ImportScopes::default(),
+            block_values: BTreeMap::new(),
+            trait_names: BTreeMap::new(),
+            anonymous_traits: BTreeSet::new(),
+            function_owners,
+            associated_constants: associated_constants::Constants::default(),
+        };
+        for (id, scope) in program.scopes.iter().enumerate() {
+            result.modules.insert(scope.path.clone(), id);
+        }
+        result.import_scopes = ImportScopes::new(program, &result.modules)?;
+        result.index_block_items()?;
+        if !result.block_items.is_empty() { result.value_contexts = ValueContexts::new(program); }
+        for item in &program.impls {
+            result.generics(item.span, &item.generics);
+            for member in &item.associated { result.generics(member.span, &member.generics); }
+        }
+        for (id, item) in program.functions.iter().enumerate() {
+            result.generics(item.span, &item.generics);
+            if result.function_owner(FunctionId { index: id }) == FunctionOwner::Free {
+                result.declare(
+                    &item.name,
+                    &item.module,
+                    Item::Function(id),
+                    item.public,
+                    item.span,
+                    declaration_namespaces(program, Item::Function(id)),
+                )?;
+            }
+        }
+        for (id, item) in program.structs.iter().enumerate() {
+            result.generics(item.span, &item.generics);
+            result.declare(
+                &item.name,
+                &item.module,
+                Item::Struct(id),
+                item.public,
+                item.span,
+                declaration_namespaces(program, Item::Struct(id)),
+            )?;
+        }
+        for (id, item) in program.enums.iter().enumerate() {
+            result.generics(item.span, &item.generics);
+            result.declare(
+                &item.name,
+                &item.module,
+                Item::Enum(id),
+                item.public,
+                item.span,
+                declaration_namespaces(program, Item::Enum(id)),
+            )?;
+        }
+        for (id, item) in program.traits.iter().enumerate() {
+            result.generics(item.span, &item.generics);
+            for member in &item.associated { result.generics(member.span, &member.generics); }
+            result.declare(
+                &item.name,
+                &item.module,
+                Item::Trait(id),
+                item.public,
+                item.span,
+                declaration_namespaces(program, Item::Trait(id)),
+            )?;
+        }
+        for (id, item) in program.aliases.iter().enumerate() {
+            result.generics(item.span, &item.generics);
+            result.declare(
+                &item.name,
+                &item.module,
+                Item::Alias(id),
+                item.public,
+                item.span,
+                declaration_namespaces(program, Item::Alias(id)),
+            )?;
+        }
+        for (id, item) in program.constants.iter().enumerate() {
+            if item.owner.is_some() { continue; }
+            result.declare(
+                &item.name,
+                &item.module,
+                Item::Constant(id),
+                item.public,
+                item.span,
+                declaration_namespaces(program, Item::Constant(id)),
+            )?;
+        }
+        for (id, item) in program.modules.iter().enumerate() {
+            if item.external && !partial {
+                return Err(Diagnostic::new(
+                    item.span,
+                    "E_UNSUPPORTED",
+                    "external modules require a source bundle or the normal CLI",
+                ));
+            }
+            result.declare(
+                &item.name,
+                &item.parent,
+                Item::Module(id),
+                item.public,
+                item.span,
+                declaration_namespaces(program, Item::Module(id)),
+            )?;
+        }
+        result.index_block_lifetime_binders();
+        let mut problems = result.library_declarations();
+        for problem in result.imports() { problems.push(problem); }
+        // Freeze each block's hoisted value slots after explicit/glob selection.
+        // Ambiguous slots still hide inherited locals; access reports ambiguity
+        // only when an expression actually selects the import.
+        let mut block_values: BTreeMap<BlockId, Vec<String>> = BTreeMap::new();
+        for ((owner, name, namespace), _) in &result.names {
+            if *owner < program.scopes.len() || *namespace != Namespace::Value { continue; }
+            let block = *owner - program.scopes.len();
+            if !block_values.contains_key(&block) { block_values.insert(block, Vec::new()); }
+            block_values.get_mut(&block).unwrap().push(name.clone());
+        }
+        result.block_values = block_values;
+        for provider in &program.macro_providers {
+            if let Some(span) = provider.declaration {
+                if result.lookup(0usize, &provider.input.alias, Namespace::Type).is_some() {
+                    return Err(Diagnostic::new(span, "E_MACRO_PROVIDER",
+                        "macro provider alias conflicts with a crate-root type or module name"));
+                }
+            }
+            if let Some(owner) = provider.root {
+                for (index, dependency) in provider.input.dependencies.iter().enumerate() {
+                    if let Some(span) = provider.dependency_declarations[index].span {
+                        if result.lookup(owner, &dependency.alias, Namespace::Type).is_some() {
+                            return Err(Diagnostic::new(span, "E_MACRO_PROVIDER",
+                                "macro provider dependency alias conflicts with a crate-root type or module name"));
+                        }
+                    }
+                }
+            }
+        }
+        if !partial && problems.is_empty() {
+            if !program.resolved { result.check_inherent_owners()?; }
+            result.index_associated_constants()?;
+        }
+        Ok((result, problems))
+    }
+    pub(crate) fn block_value_imports(&self, block: BlockId) -> Vec<String> {
+        match self.block_values.get(&block) { Some(names) => names.clone(), None => Vec::new() }
+    }
+    fn index_block_items(&mut self) -> Result<()> {
+        let mut next_in_module: BTreeMap<ModuleId, usize> = BTreeMap::new();
+        for (block, owner) in self.program.blocks.iter().enumerate() {
+            for statement in &owner.statements {
+                let Stmt::Item(item) = statement else { continue; };
+                let span = match *item {
+                    Item::Function(id) => self.program.functions[id].span,
+                    Item::Struct(id) => self.program.structs[id].span,
+                    Item::Enum(id) => self.program.enums[id].span,
+                    Item::Trait(id) => self.program.traits[id].span,
+                    Item::Impl(id) => self.program.impls[id].span,
+                    Item::Alias(id) => self.program.aliases[id].span,
+                    Item::Constant(id) => self.program.constants[id].span,
+                    _ => continue,
+                };
+                if self.block_items.insert(*item, block).is_some() {
+                    return Err(Diagnostic::new(span, "E_NAME", "a declaration cannot have more than one block owner"));
+                }
+                if !self.item_boundaries.contains_key(&span.file) {
+                    self.item_boundaries.insert(span.file, Vec::new());
+                }
+                self.item_boundaries.get_mut(&span.file).unwrap().push(ItemBoundary { span, block, item: *item });
+                if !self.block_paths.contains_key(&block) {
+                    // Resolve through the block owner. Linkage names count only
+                    // declaration-owning blocks within each containing module.
+                    let ordinal = next_in_module.get(&owner.scope).copied().unwrap_or(0usize);
+                    next_in_module.insert(owner.scope, ordinal + 1usize);
+                    let path = qualified(&self.program.scopes[owner.scope].path, &format!("$block{ordinal}"));
+                    self.block_modules.insert(path.clone(), self.program.scopes.len() + block);
+                    self.block_paths.insert(block, path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_block_item_names(&self, program: &mut Program) {
+        for (item, block) in &self.block_items {
+            let module = self.block_paths.get(block).unwrap().clone();
+            match *item {
+                Item::Function(id) => program.functions[id].module = module,
+                Item::Struct(id) => program.structs[id].module = module,
+                Item::Enum(id) => program.enums[id].module = module,
+                Item::Trait(id) => {
+                    for method in &program.traits[id].methods { program.functions[*method].module = module.clone(); }
+                    program.traits[id].module = module;
+                }
+                Item::Alias(id) => program.aliases[id].module = module,
+                Item::Constant(id) => program.constants[id].module = module,
+                _ => {}
+            }
+        }
+        for id in 0usize..program.impls.len() {
+            let implementation = &mut program.impls[id];
+            let block = if implementation.authored.is_some() {
+                self.block_items.get(&Item::Impl(id)).copied()
+            } else { program.types[implementation.target].block };
+            if let Some(block) = block {
+                let Some(module) = self.block_paths.get(&block) else { continue; };
+                for method in &implementation.methods { program.functions[*method].module = module.clone(); }
+                for constant in &implementation.constants { program.constants[*constant].module = module.clone(); }
+                implementation.module = module.clone();
+            }
+        }
+    }
+
+    pub(crate) fn block_value_imported(&self, scope: ModuleId, name: &str, span: Span) -> bool {
+        self.lookup_owner(scope, crate::ast::macros::source_name(name), Namespace::Value, span)
+            .is_some_and(|owner| owner >= self.program.scopes.len())
+    }
+    fn function_owner(&self, function: FunctionId) -> FunctionOwner {
+        match &self.function_owners {
+            Some(owners) => owners[function.index],
+            None => self.program.function_owner(function),
+        }
+    }
+    fn generics(&mut self, span: Span, params: &[GenericParam]) {
+        for param in params {
+            let key = (span.file, param.name.clone());
+            if !self.generic_ranges.contains_key(&key) {
+                self.generic_ranges.insert(key.clone(), Vec::new());
+            }
+            self.generic_ranges.get_mut(&key).unwrap().push(span);
+            if param.constant {
+                if !self.generic_value_ranges.contains_key(&key) { self.generic_value_ranges.insert(key.clone(), Vec::new()); }
+                self.generic_value_ranges.get_mut(&key).unwrap().push(span);
+            }
+        }
+    }
+    fn item_boundary(&self, span: Span) -> Option<ItemBoundary> {
+        let mut best: Option<ItemBoundary> = None;
+        for owner in self.item_boundaries.get(&span.file)? {
+            if in_span(owner.span, span) && best.is_none_or(|previous: ItemBoundary|
+                owner.span.end - owner.span.start < previous.span.end - previous.span.start) {
+                best = Some(*owner);
+            }
+        }
+        best
+    }
+    fn generic_range(&self, ranges: &[Span], span: Span) -> bool {
+        let boundary = self.item_boundary(span);
+        ranges.iter().any(|range| in_span(*range, span)
+            && boundary.is_none_or(|owner: ItemBoundary| in_span(owner.span, *range)))
+    }
+    pub(crate) fn generic(&self, span: Span, name: &str) -> bool {
+        if name == "Self" || name.starts_with('\'') {
+            return true;
+        }
+        match self.generic_ranges.get(&(span.file, name.to_string())) {
+            Some(ranges) => self.generic_range(ranges, span),
+            None => false,
+        }
+    }
+    fn generic_value(&self, span: Span, name: &str) -> bool {
+        match self.generic_value_ranges.get(&(span.file, name.to_string())) {
+            Some(ranges) => self.generic_range(ranges, span),
+            None => false,
+        }
+    }
+    fn value_pattern(&self, scope: ModuleId, name: &str, span: Span) -> Result<Option<Path>> {
+        let Some(resolved) = self.path(scope, name, Namespace::Value, span, true)? else { return Ok(None); };
+        let constructor = match &resolved.binding {
+            Some(binding) => matches!(self.declarations[binding.declaration].item,
+                Item::Struct(_) | Item::Enum(_) | Item::Constant(_)),
+            None => self.generic_value(span, name) || matches!(name, "Some" | "None" | "Ok" | "Err"),
+        };
+        if !constructor { return Ok(None); }
+        Ok(Some(Path { name: resolved.name, declaration: resolved.binding.map(|binding| binding.declaration),
+            qualification: None, bindings: Vec::new(), args: Vec::new() }))
+    }
+    fn declare(
+        &mut self,
+        name: &str,
+        path: &str,
+        item: Item,
+        public: Visibility,
+        span: Span,
+        namespaces: (bool, bool),
+    ) -> Result<()> {
+        let (ty, value) = namespaces;
+        let local = self.block_items.get(&item).copied();
+        let scope = local.map(|block| self.program.scopes.len() + block).unwrap_or_else(|| self.scope(path));
+        let target = match local {
+            Some(block) => qualified(self.block_paths.get(&block).unwrap(), name),
+            None => qualified(path, name),
+        };
+        let declaration = self.declarations.len();
+        self.declarations.push(Declaration {
+            name: target.clone(),
+            scope,
+            item,
+            public,
+            span,
+        });
+        if ty && matches!(item, Item::Trait(_)) {
+            let key = (scope, declaration);
+            if !self.trait_names.contains_key(&key) {
+                self.trait_names.insert(key, BTreeSet::new());
+            }
+            self.trait_names
+                .get_mut(&key)
+                .unwrap()
+                .insert(name.to_string());
+        }
+        for index in 0..2 {
+            let enabled = if index == 0 { ty } else { value };
+            let namespace = if index == 0 {
+                Namespace::Type
+            } else {
+                Namespace::Value
+            };
+            if enabled {
+                let key = (scope, name.to_string(), namespace);
+                if self
+                    .names
+                    .insert(
+                        key,
+                        Binding {
+                            declaration,
+                            target: target.clone(),
+                            scope,
+                            public,
+                            glob: false,
+                            ambiguous: false,
+                            import: None,
+                            semantic_alias: false,
+                        },
+                    )
+                    .is_some()
+                {
+                    let label = if local.is_some() { name.to_string() } else { target.clone() };
+                    return Err(Diagnostic::new(
+                        span,
+                        "E_NAME",
+                        &format!("duplicate declaration: {label}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn access(&self, binding: &Binding, from: ModuleId, span: Span) -> Result<()> {
+        if binding.ambiguous {
+            return Err(Diagnostic::new(
+                span,
+                "E_NAME",
+                &format!("ambiguous glob import {}", last_name(&binding.target)),
+            ));
+        }
+        if !visible(self.program, binding.scope, binding.public, from) {
+            return Err(Diagnostic::new(
+                span,
+                "E_PRIVACY",
+                &format!("{} is private", self.declarations[binding.declaration].name),
+            ));
+        }
+        Ok(())
+    }
+    fn lookup(&self, scope: ModuleId, name: &str, namespace: Namespace) -> Option<Binding> {
+        self.names
+            .get(&(scope, name.to_string(), namespace))
+            .cloned()
+    }
+    fn lookup_owner(
+        &self,
+        scope: ModuleId,
+        name: &str,
+        namespace: Namespace,
+        span: Span,
+    ) -> Option<usize> {
+        let mut owner = scope;
+        loop {
+            if self
+                .names
+                .contains_key(&(owner, name.to_string(), namespace))
+            {
+                return Some(owner);
+            }
+            owner = self.import_scopes.parent(owner)?;
+        }
+    }
+    fn lookup_lexical(
+        &self,
+        scope: ModuleId,
+        name: &str,
+        namespace: Namespace,
+        span: Span,
+    ) -> Option<Binding> {
+        self.lookup_owner(scope, name, namespace, span)
+            .and_then(|owner| {
+                self.names
+                    .get(&(owner, name.to_string(), namespace))
+                    .cloned()
+            })
+    }
+    fn lookup_prelude(&self, name: &str, namespace: Namespace) -> Option<Binding> {
+        let scope = self.modules.get(&"$std::prelude".to_string())?;
+        self.lookup(*scope, name, namespace)
+    }
+    fn path_read(&self, owner: usize, name: &str, namespace: Namespace,
+        reads: &mut Option<Vec<LookupRead>>) -> Option<Binding> {
+        let result = self.lookup(owner, name, namespace);
+        if let Some(reads) = reads {
+            reads.push(LookupRead { owner, spelling: name.to_string(), namespace,
+                binding: result.as_ref().map(|binding|
+                    (binding.target.clone(), self.declarations[binding.declaration].item)),
+                import: result.as_ref().and_then(|binding| binding.import),
+                visibility: result.as_ref().map(|binding| (binding.scope, binding.public)) });
+        }
+        result
+    }
+    fn lexical_path_reads(&self, scope: usize, name: &str, namespace: Namespace, span: Span,
+        reads: &mut Option<Vec<LookupRead>>) -> Option<Binding> {
+        if reads.is_none() { return self.lookup_lexical(scope, name, namespace, span); }
+        let mut owner = scope;
+        loop {
+            if let Some(binding) = self.path_read(owner, name, namespace, reads) { return Some(binding); }
+            owner = self.import_scopes.parent(owner)?;
+        }
+    }
+    fn provider_root(&self, module: ModuleId, name: &str, declared: bool, span: Span)
+        -> Result<Option<ModuleId>> {
+        let Some(index) = crate::syntax::macros::imports::selected_provider(self.program, module, name)
+            else { return Ok(None); };
+        let provider = &self.program.macro_providers[index];
+        let owner = self.program.scopes[module].crate_root;
+        let (authored, failed) = if owner == 0usize {
+            (provider.declaration.is_some(), provider.declaration_failed)
+        } else {
+            let caller = self.program.macro_providers.iter().position(|entry| entry.root == Some(owner)).unwrap();
+            let edge = self.program.macro_providers[caller].input.dependencies.iter()
+                .position(|edge| edge.alias == name).unwrap();
+            let declaration = &self.program.macro_providers[caller].dependency_declarations[edge];
+            (declaration.span.is_some(), declaration.failed)
+        };
+        if declared && !authored { return Ok(None); }
+        // Macro aliases do not replace intrinsic or source-prelude types.
+        // Check authored prelude import slots as well as resolved bindings:
+        // imports are hoisted and must not temporarily expose provider members.
+        if builtin(name) || matches!(name, "std" | "core" | "String")
+            || self.lookup_prelude(name, Namespace::Type).is_some()
+            || self.program.uses.iter().any(|import|
+                import.module == "$std::prelude" && import.block.is_none()
+                    && !import.glob && import.alias == name) {
+            return Err(Diagnostic::new(span, "E_MACRO_PROVIDER",
+                "ordinary macro provider alias collides with an intrinsic or prelude name"));
+        }
+        if failed || provider.root.is_none() {
+            return Err(Diagnostic::new(span, "E_MACRO_PROVIDER",
+                "selected macro provider binding is unavailable"));
+        }
+        Ok(provider.root)
+    }
+    /// External roots are selected by the caller's explicit input graph. They
+    /// reuse ordinary module traversal, but are not synthetic source modules.
+    fn provider_ordinary_path(&self, scope: ModuleId, path: &str, parts: &[String],
+        namespace: Namespace, span: Span, reads: &mut Option<Vec<LookupRead>>)
+        -> Result<Option<(ModuleId, usize)>> {
+        if self.program.macro_providers.is_empty() || parts.is_empty() { return Ok(None); }
+        let from = module_scope(self.program, scope);
+        let mut current = from;
+        let absolute = path.starts_with("::");
+        let mut first = if absolute { 1usize } else { 0usize };
+        let mut declared = false;
+        if !absolute {
+            if parts[0] == "crate" {
+                current = self.program.scopes[from].crate_root; first = 1usize; declared = true;
+            } else if parts[0] == "self" {
+                first = 1usize; declared = true;
+            } else if parts[0] == "super" {
+                while first < parts.len() && parts[first] == "super" {
+                    current = self.program.scopes[current].parent
+                        .ok_or_else(|| Diagnostic::new(span, "E_NAME", "super has no parent module"))?;
+                    first += 1usize;
+                }
+                declared = true;
+            } else if parts[0].starts_with("$macro_provider") {
+                if let Some(root) = self.modules.get(&parts[0]).copied().filter(|root|
+                    self.program.macro_providers.iter().any(|provider| provider.root == Some(*root))) {
+                    current = root; first = 1usize; declared = true;
+                }
+            }
+        }
+        let Some(name) = parts.get(first) else { return Ok(None); };
+        if (parts.len() == first + 1usize && namespace == Namespace::Value)
+            || (declared && current != self.program.scopes[current].crate_root)
+            || crate::syntax::macros::imports::selected_provider(self.program, current, name).is_none() {
+            return Ok(None);
+        }
+        if declared {
+            if self.path_read(current, name, Namespace::Type, reads).is_some() { return Ok(None); }
+        } else if !absolute {
+            let ordinary = self.lexical_path_reads(scope, name, Namespace::Type, span, reads);
+            let shadow = crate::syntax::macros::imports::external_shadow(self.program, scope, name, span)?;
+            if shadow == Some(true) {
+                return Err(Diagnostic::new(span, "E_MACRO_PROVIDER",
+                    "relative external alias with a glob or generated binding is not implemented; use an explicit crate or absolute path"));
+            }
+            if ordinary.is_some() { return Ok(None); }
+            if shadow.is_some() {
+                // Imports are hoisted. Wait for the ordinary alias rather than
+                // leaving external members behind when a later pass selects it.
+                return Err(Diagnostic::new(span, "E_MACRO_PROVIDER",
+                    "external alias depends on an unresolved ordinary import"));
+            }
+        }
+        let Some(root) = self.provider_root(current, name, declared, span)? else { return Ok(None); };
+        if declared && !visible(self.program, current, Visibility::Private, from) {
+            return Err(Diagnostic::new(span, "E_PRIVACY", "external crate binding is private"));
+        }
+        Ok(Some((root, first + 1usize)))
+    }
+    fn path(
+        &self,
+        scope: ModuleId,
+        path: &str,
+        namespace: Namespace,
+        span: Span,
+        prelude: bool,
+    ) -> Result<Option<Resolved>> {
+        self.path_traced(scope, path, namespace, span, prelude, &mut None)
+    }
+    fn path_traced(
+        &self, scope: ModuleId, path: &str, namespace: Namespace, span: Span, prelude: bool,
+        reads: &mut Option<Vec<LookupRead>>,
+    ) -> Result<Option<Resolved>> {
+        let parts = path_parts(path);
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        if parts[0].as_str() == "Self" {
+            self.check_block_self(span)?;
+            if let Some(resolved) = self.constant_self(scope, &parts, namespace, span)? {
+                return Ok(Some(resolved));
+            }
+        }
+        let first_namespace = if parts.len() > 1usize { Namespace::Type } else { namespace };
+        let owner = self.lookup_owner(scope, parts[0].as_str(), first_namespace, span);
+        let block_item = owner
+            .is_some_and(|owner| owner >= self.program.scopes.len()
+                && (self.item_boundary(span).is_none_or(|boundary: ItemBoundary|
+                    owner > self.program.scopes.len() + boundary.block)
+                    || self.lookup(owner, parts[0].as_str(), first_namespace).is_some_and(|binding| binding.import.is_some())));
+        if !block_item && self.generic(span, parts[0].as_str())
+            && (namespace == Namespace::Type || parts[0] == "Self" || parts.len() > 1usize || self.generic_value(span, parts[0].as_str())) {
+            if reads.is_some() { self.lexical_path_reads(scope, parts[0].as_str(), first_namespace, span, reads); }
+            return Ok(Some(Resolved::intrinsic(path.to_string())));
+        }
+        self.check_block_generic(&parts[0], first_namespace, owner, span)?;
+        let provider = self.provider_ordinary_path(scope, path, &parts, namespace, span, reads)?;
+        if provider.is_none() {
+            if let Some(limit) = self.primitive_limit(scope, path, &parts, namespace, span)? {
+                return Ok(Some(limit));
+            }
+        }
+        let core_only = self.core_prelude(scope);
+        let absolute = parts[0].is_empty();
+        let ordinary_intrinsics = !core_only || !(path.starts_with("std::") || path.starts_with("::std::"));
+        if provider.is_none() && ordinary_intrinsics && namespace == Namespace::Value && scalar_size_path(path)
+            && (path.starts_with("::")
+                || self.lexical_path_reads(scope, parts[0].as_str(), Namespace::Type, span, reads).is_none()) {
+            return Ok(Some(Resolved::intrinsic(SCALAR_SIZE_OF.to_string())));
+        }
+        if provider.is_none() && !core_only && matches!(
+            path,
+            "std::mem::replace"
+                | "std::fmt::__velvalia_invoke"
+                | "std::mem::drop"
+                | "mem::replace"
+                | "std::thread::scope"
+                | "std::str::from_utf8"
+                | "std::char::from_u32"
+        ) && self
+            .lexical_path_reads(scope, parts[0].as_str(), Namespace::Type, span, reads)
+            .is_none()
+        {
+            return Ok(Some(Resolved::intrinsic(path.to_string())));
+        }
+        let mut at = 0;
+        let mut current = module_scope(self.program, scope);
+        let mut rooted = false;
+        if let Some((root, consumed)) = provider {
+            current = root; at = consumed; rooted = true;
+            if at == parts.len() {
+                return Err(Diagnostic::new(span, "E_MACRO_PROVIDER",
+                    "importing a selected provider root as an ordinary module is not implemented"));
+            }
+        } else if absolute {
+            at = 1;
+        } else if parts[0] == "$std" {
+            let Some(root) = self.modules.get(&"$std".to_string()) else { return Ok(None); };
+            current = *root;
+            at = 1;
+            rooted = true;
+        } else if parts[0].as_str() == "crate" {
+            current = self.program.scopes[current].crate_root;
+            at = 1;
+            rooted = true;
+        } else if parts[0].as_str() == "self" {
+            at = 1;
+            rooted = true;
+        } else if parts[0].as_str() == "super" {
+            while at < parts.len() && parts[at].as_str() == "super" {
+                current = self.program.scopes[current]
+                    .parent
+                    .ok_or_else(|| Diagnostic::new(span, "E_NAME", "super has no parent module"))?;
+                at += 1;
+            }
+            rooted = true;
+        }
+        if !rooted && parts[0].starts_with("$macro_provider") {
+            if let Some(root) = self.module_anchor(scope, &parts[0], span)? {
+                current = root;
+                at = 1;
+                rooted = true;
+            }
+        }
+        if at == parts.len() {
+            return Ok(None);
+        }
+        let first_namespace = if parts.len() - at > 1 {
+            Namespace::Type
+        } else {
+            namespace
+        };
+        let mut binding = if rooted {
+            self.path_read(current, parts[at].as_str(), first_namespace, reads)
+        } else if absolute {
+            None
+        } else {
+            self.lexical_path_reads(scope, parts[at].as_str(), first_namespace, span, reads)
+        };
+        if binding.is_none() && !rooted {
+            if first_namespace == Namespace::Type {
+                binding = self.declared_library(scope, parts[at].as_str(), reads);
+            }
+            if !absolute && (binding.is_some() || core_only && parts[at] == "core") {
+                self.defer_library_fallback(scope, &parts[at], span)?;
+            }
+            if binding.is_none() {
+                if let Some(krate) = self.implicit_library(scope, &parts[at]) {
+                    if let Some(root) = self.modules.get(&krate.module().to_string()).copied() {
+                        if at + 1usize == parts.len() {
+                            if first_namespace == Namespace::Type && krate == LibraryCrate::Core {
+                                return Ok(self.path_read(self.program.scopes[root].parent.unwrap(),
+                                    "core", Namespace::Type, reads).map(|binding| Resolved::item(binding)));
+                            }
+                            return Ok(None);
+                        }
+                        let tail = join_parts(&parts[at + 1usize..]);
+                        if let Some(intrinsic) = library_intrinsic(krate.module(), &tail) {
+                            return Ok(Some(intrinsic));
+                        }
+                        current = root;
+                        at += 1usize;
+                        rooted = true;
+                        let ns = if parts.len() - at > 1usize { Namespace::Type } else { namespace };
+                        binding = self.library_path_read(current, parts[at].as_str(), ns, core_only, reads);
+                    }
+                } else if core_only && parts[at] == "std" {
+                    return Err(Diagnostic::new(span, "E_NAME", "std is unavailable in this no_std crate"));
+                }
+            }
+        }
+        if binding.is_none() && !rooted && !absolute && prelude {
+            if parts.len() == 1
+                && namespace == Namespace::Value
+                && matches!(parts[0].as_str(), "None" | "Some" | "Ok" | "Err")
+            {
+                let owner = if matches!(parts[0].as_str(), "None" | "Some") {
+                    "Option"
+                } else {
+                    "Result"
+                };
+                let resolved_owner = if core_only {
+                    self.modules.get(&"$std::prelude".to_string()).and_then(|owner_scope|
+                        self.path_read(*owner_scope, owner, Namespace::Type, reads).map(|binding| Resolved::item(binding)))
+                } else {
+                    self.path_traced(scope, owner, Namespace::Type, span, true, reads)?
+                };
+                if let Some(mut owner) = resolved_owner {
+                    owner.name = format!("{}::{}", owner.name, parts[0].as_str());
+                    if let Some(binding) = &mut owner.binding {
+                        binding.target = owner.name.clone();
+                    }
+                    return Ok(Some(owner));
+                }
+            }
+            if !core_only || core_prelude_name(parts[at].as_str()) {
+                if let Some(scope) = self.modules.get(&"$std::prelude".to_string()) {
+                    binding = self.path_read(*scope, parts[at].as_str(), first_namespace, reads);
+                }
+            }
+            if binding.is_none() && !core_only && parts[0].as_str() == "String" {
+                if let Some(std_scope) = self.modules.get(&"$std::string".to_string()) {
+                    binding = self.path_read(*std_scope, "String", Namespace::Type, reads);
+                }
+            }
+            if binding.is_none()
+                && (builtin(parts[0].as_str()) && (!core_only || !matches!(parts[0].as_str(), "Vec" | "Box"))
+                    || matches!(
+                        path,
+                        "drop"
+                    ) || !core_only && matches!(
+                        path,
+                        "std::mem::replace"
+                            | "mem::replace"
+                            | "std::mem::drop"
+                            | "scope"
+                            | "std::thread::scope"
+                            | "std::str::from_utf8"
+                            | "std::char::from_u32"
+                    ))
+            {
+                return Ok(Some(Resolved::intrinsic(path.to_string())));
+            }
+        }
+        let mut binding = match binding {
+            Some(b) => b,
+            None => return Ok(None),
+        };
+        self.access(&binding, scope, span)?;
+        at += 1;
+        while at < parts.len() {
+            let declaration = &self.declarations[binding.declaration];
+            if let Some(module) = self.binding_module(&binding) {
+                if binding.target == "$std::core::borrow" && !core_borrow_name(&parts[at]) {
+                    return Ok(None);
+                }
+                current = module;
+                let owner = &self.program.scopes[current].path;
+                if matches!(owner.as_str(), "$std" | "$std::core" | "$std::alloc"
+                    | "$std::alloc::vec" | "$std::alloc::boxed") {
+                    if let Some(intrinsic) = library_intrinsic(owner, &join_parts(&parts[at..])) {
+                        return Ok(Some(intrinsic));
+                    }
+                }
+                let ns = if parts.len() - at > 1 { Namespace::Type } else { namespace };
+                binding = match self.library_path_read(current, parts[at].as_str(), ns, core_only, reads) {
+                    Some(b) => b,
+                    None => {
+                        let qualified = format!("{owner}::{}", join_parts(&parts[at..]));
+                        if let Some(error) = crate::syntax::capability_error(&qualified, span) { return Err(error); }
+                        return Ok(None);
+                    },
+                };
+                self.access(&binding, scope, span)?;
+                at += 1;
+                continue;
+            }
+            match declaration.item {
+                Item::Use(_) if matches!(binding.target.as_str(), "Vec" | "Box") =>
+                    return Ok(Some(Resolved::intrinsic(format!("{}::{}", binding.target, join_parts(&parts[at..]))))),
+                Item::Struct(_) | Item::Enum(_) | Item::Alias(_) | Item::Trait(_) => {
+                    if namespace == Namespace::Value && parts.len() - at == 1usize {
+                        if let Some(member) = self.associated_constant(binding.declaration, &parts[at], scope, span)? {
+                            return Ok(Some(member));
+                        }
+                    }
+                    binding.target = format!("{}::{}", binding.target, join_parts(&parts[at..]));
+                    if binding.target == "$std::io_values::Error::last_os_error" {
+                        if let Some(error) = crate::syntax::capability_error(&binding.target, span) { return Err(error); }
+                    }
+                    // The suffix has its own spelling; an alias of its owner
+                    // does not make a variant or associated member an alias.
+                    binding.semantic_alias = false;
+                    return Ok(Some(Resolved::item(binding)));
+                }
+                _ => return Ok(None),
+            }
+        }
+        if matches!(self.declarations[binding.declaration].item, Item::Use(_))
+            && matches!(binding.target.as_str(), "Vec" | "Box") {
+            return Ok(Some(Resolved { name: binding.target.clone(), binding: None,
+                importable_intrinsic: true, intrinsic_source: Some(binding) }));
+        }
+        Ok(Some(Resolved::item(binding)))
+    }
+    /// A synthetic scope probe records only this owner. It does not perform
+    /// access checks or walk into enclosing scopes and cannot invent a use-site diagnostic.
+    pub(crate) fn diagnostic_scope_read(&self, scope: ModuleId, name: &str, namespace: Namespace) -> LookupRead {
+        let mut reads = Some(Vec::new());
+        self.path_read(scope, name, namespace, &mut reads);
+        let mut reads = reads.unwrap();
+        let read = reads.pop().unwrap();
+        assert!(reads.is_empty());
+        read
+    }
+    /// Diagnostic lookup retains ordinary namespace and visibility rules.
+    /// Refused declarations and imports remain separate poisoned inputs.
+    pub(crate) fn diagnostic_binding(&self, scope: ModuleId, name: &str,
+        namespace: Namespace, span: Span) -> Result<Option<(String, Option<Item>)>> {
+        Ok(self.path(scope, name, namespace, span, true)?.map(|resolved|
+            (resolved.name, resolved.binding.map(|binding| self.declarations[binding.declaration].item))))
+    }
+    pub(crate) fn diagnostic_trace(&self, scope: ModuleId, name: &str, namespace: Namespace,
+        span: Span, prelude: bool) -> Result<LookupTrace> {
+        let mut reads = Some(Vec::new());
+        let result = self.path_traced(scope, name, namespace, span, prelude, &mut reads)?.map(|resolved|
+            (resolved.name, resolved.binding.map(|binding| self.declarations[binding.declaration].item)));
+        Ok(LookupTrace { result, reads: reads.unwrap() })
+    }
+    pub(crate) fn diagnostic_glob_scope(&self, scope: ModuleId, name: &str, span: Span) -> Result<Option<ModuleId>> {
+        if let Some(module) = self.module_anchor(scope, name, span)? { return Ok(Some(module)); }
+        let Some(binding) = self.path(scope, name, Namespace::Type, span, false)?
+            .and_then(|resolved| resolved.binding) else { return Ok(None); };
+        Ok(self.binding_module(&binding))
+    }
+    fn exact_trait(&self, declaration: DeclarationId, target: &str, span: Span) -> Result<Option<usize>> {
+        let entry = &self.declarations[declaration];
+        let Item::Trait(index) = entry.item else { return Ok(None); };
+        // A member path carries its owner ID, but only an exact path (including
+        // an import alias) has the canonical name of the trait itself.
+        if target != entry.name {
+            return Err(Diagnostic::new(span, "E_TRAIT", "trait path has an unexpected member suffix"));
+        }
+        Ok(Some(index))
+    }
+    fn resolve_path(
+        &self,
+        scope: ModuleId,
+        path: &mut Path,
+        namespace: Namespace,
+        span: Span,
+    ) -> Result<()> {
+        // Receiver and trait have their own arena nodes and lexical scopes.
+        // The member is selected only after the receiver's trait proof exists.
+        if path.qualification.is_some() {
+            if namespace == Namespace::Value { self.resolve_trait_constant(path, span)?; }
+            return Ok(());
+        }
+        if let Some(resolved) = self.path(scope, &path.name, namespace, span, true)? {
+            if namespace == Namespace::Type {
+                if let Some(binding) = &resolved.binding {
+                    self.exact_trait(binding.declaration, &resolved.name, span)?;
+                }
+            }
+            path.name = resolved.name;
+            path.declaration = resolved.binding.map(|binding| binding.declaration);
+            Ok(())
+        } else {
+            Err(Diagnostic::new(
+                span,
+                "E_NAME",
+                &format!("unresolved name {}", path.name),
+            ))
+        }
+    }
+    fn wider_binding(&self, incoming: &Binding, previous: &Binding) -> bool {
+        match (
+            region(self.program, incoming.scope, incoming.public),
+            region(self.program, previous.scope, previous.public),
+        ) {
+            (None, Some(_)) => true,
+            (Some(next), Some(old)) => next != old && within(self.program, old, next),
+            _ => false,
+        }
+    }
+    fn import_binding(
+        &mut self,
+        index: usize,
+        use_item: &Use,
+        scope: ModuleId,
+        name: &str,
+        ns: Namespace,
+        source: &Binding,
+    ) -> Result<bool> {
+        let owner = self.import_scopes.import_owner(use_item, scope);
+        let key = (owner, name.to_string(), ns);
+        if use_item.glob && self.names.get(&key).is_some_and(|binding| !binding.glob) {
+            return Ok(false);
+        }
+        let target_region = region(self.program, source.scope, source.public);
+        let use_region = region(self.program, scope, use_item.public);
+        let export_allowed = match (target_region, use_region) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(target), Some(user)) => within(self.program, user, target),
+        };
+        if !export_allowed && !use_item.glob {
+            return Err(Diagnostic::new(
+                use_item.span,
+                "E_PRIVACY",
+                "re-export is wider than the imported binding's visibility",
+            ));
+        }
+        let declaration = source.declaration;
+        let target = &self.declarations[declaration];
+        if name == "_" {
+            return Ok(ns == Namespace::Type
+                && matches!(target.item, Item::Trait(_))
+                && self.anonymous_traits.insert((owner, declaration)));
+        }
+        if ns == Namespace::Type && matches!(target.item, Item::Trait(_)) {
+            let key = (owner, declaration);
+            if !self.trait_names.contains_key(&key) {
+                self.trait_names.insert(key, BTreeSet::new());
+            }
+            self.trait_names
+                .get_mut(&key)
+                .unwrap()
+                .insert(name.to_string());
+        }
+        let mut incoming = Binding {
+            declaration,
+            target: source.target.clone(),
+            scope: if export_allowed { scope } else { source.scope },
+            public: if export_allowed {
+                use_item.public
+            } else {
+                source.public
+            },
+            glob: use_item.glob,
+            ambiguous: false,
+            import: Some(index),
+            semantic_alias: source.semantic_alias || use_item.explicit_alias,
+        };
+        let previous: Option<Binding> = match self.names.get(&key) {
+            Some(binding) => Some((*binding).clone()),
+            None => None,
+        };
+        if let Some(previous) = previous {
+            let same = previous.declaration == declaration && previous.target == source.target;
+            if same { incoming.semantic_alias |= previous.semantic_alias; }
+            if !previous.glob {
+                if same {
+                    if incoming.semantic_alias != previous.semantic_alias {
+                        self.names.get_mut(&key).unwrap().semantic_alias = incoming.semantic_alias;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                return Err(Diagnostic::new(
+                    use_item.span,
+                    "E_NAME",
+                    &format!("ambiguous import {name}"),
+                ));
+            }
+            if !use_item.glob {
+                self.names.insert(key.clone(), incoming);
+                self.alternatives.remove(&key);
+                return Ok(true);
+            }
+            if same {
+                if self.wider_binding(&incoming, &previous) || incoming.semantic_alias != previous.semantic_alias {
+                    self.names.insert(
+                        key,
+                        Binding {
+                            ambiguous: previous.ambiguous,
+                            ..incoming
+                        },
+                    );
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            let position: Option<usize> = self.alternatives.get(&key).and_then(|bindings| {
+                bindings.iter().position(|binding| {
+                    binding.declaration == declaration && binding.target == source.target
+                })
+            });
+            if let Some(position) = position {
+                let wider = {
+                    let previous = &self.alternatives.get(&key).unwrap()[position];
+                    let changed = incoming.semantic_alias && !previous.semantic_alias;
+                    incoming.semantic_alias |= previous.semantic_alias;
+                    self.wider_binding(&incoming, previous) || changed
+                };
+                if wider {
+                    self.alternatives.get_mut(&key).unwrap()[position] = incoming;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if !self.alternatives.contains_key(&key) {
+                self.alternatives.insert(key.clone(), Vec::new());
+            }
+            self.alternatives.get_mut(&key).unwrap().push(incoming);
+            self.names.get_mut(&key).unwrap().ambiguous = true;
+            return Ok(true);
+        }
+        self.names.insert(key, incoming);
+        Ok(true)
+    }
+    fn module_members(
+        &self,
+        target: ModuleId,
+        scope: ModuleId,
+    ) -> Vec<(String, Namespace, Binding)> {
+        let mut entries = Vec::new();
+        for (key, binding) in &self.names {
+            if key.0 < target {
+                continue;
+            }
+            if key.0 > target {
+                break;
+            }
+            if visible(self.program, binding.scope, binding.public, scope) {
+                entries.push((key.1.clone(), key.2, binding.clone()));
+            }
+            if let Some(alternatives) = self.alternatives.get(key) {
+                for binding in alternatives {
+                    if visible(self.program, binding.scope, binding.public, scope) {
+                        entries.push((key.1.clone(), key.2, binding.clone()));
+                    }
+                }
+            }
+        }
+        entries
+    }
+    fn module_anchor(&self, scope: ModuleId, path: &str, span: Span) -> Result<Option<ModuleId>> {
+        let parts = path_parts(path);
+        if let Some((root, consumed)) = self.provider_ordinary_path(scope, path, &parts,
+            Namespace::Type, span, &mut None)? {
+            if consumed == parts.len() { return Ok(Some(root)); }
+        }
+        let module = module_scope(self.program, scope);
+        if path == "crate" {
+            return Ok(Some(self.program.scopes[module].crate_root));
+        }
+        if path == "self" {
+            return Ok(Some(module));
+        }
+        if path.starts_with("$macro_provider") {
+            // Only a transcribed $crate token can spell a mounted root.
+            return Ok(self.modules.get(&path.to_string()).copied().filter(|id|
+                self.program.macro_providers.iter().any(|provider| provider.root == Some(*id))));
+        }
+        let external = if parts.len() == 2usize && parts[0].is_empty() { Some(parts[1].as_str()) }
+            else if parts.len() == 1usize && self.lookup_lexical(scope, path, Namespace::Type, span).is_none() { Some(path) }
+            else { None };
+        if let Some(name) = external {
+            if let Some(binding) = self.declared_library(scope, name, &mut None) {
+                if !path.starts_with("::") {
+                    self.defer_library_fallback(scope, name, span)?;
+                }
+                self.access(&binding, scope, span)?;
+                return Ok(self.binding_module(&binding));
+            }
+            if let Some(krate) = self.implicit_library(scope, name) {
+                if self.core_prelude(scope) && !path.starts_with("::") {
+                    self.defer_library_fallback(scope, name, span)?;
+                }
+                return Ok(self.modules.get(&krate.module().to_string()).copied());
+            }
+        }
+        if !path.is_empty() && path.split("::").all(|part| part == "super") {
+            let mut current = module;
+            for _ in path.split("::") {
+                current = self.program.scopes[current]
+                    .parent
+                    .ok_or_else(|| Diagnostic::new(span, "E_NAME", "super has no parent module"))?;
+            }
+            return Ok(Some(current));
+        }
+        Ok(None)
+    }
+    fn import_one(&mut self, index: usize) -> Result<(bool, bool)> {
+        let import = self.program.uses[index].clone();
+        if import.library_crate.is_some() { return Ok((false, true)); }
+        let module = *self.modules.get(&import.module).unwrap();
+        let scope = self.import_scopes.import_owner(&import, module);
+        let mut changed = false;
+        let macro_found = crate::syntax::macros::imports::imported(self.program, index)?;
+        if import.glob {
+            let mut target = self.module_anchor(scope, &import.path, import.span)?;
+            let mut enum_target: Option<(usize, Binding)> = None;
+            let mut core_borrow = false;
+            if target.is_none() {
+                let resolved =
+                    self.path(scope, &import.path, Namespace::Type, import.span, false)?;
+                let binding = match resolved.and_then(|resolved| resolved.binding) {
+                    Some(binding) => binding,
+                    None => return Ok((false, false)),
+                };
+                let declaration = &self.declarations[binding.declaration];
+                if let Some(module) = self.binding_module(&binding) {
+                    target = Some(module);
+                    core_borrow = binding.target == "$std::core::borrow";
+                } else {
+                    match declaration.item {
+                        Item::Enum(index) if binding.target == declaration.name => {
+                            enum_target = Some((index, binding));
+                        }
+                        _ => {
+                            return Err(Diagnostic::new(
+                                import.span,
+                                "E_IMPORT",
+                                "glob import requires a module or enum",
+                            ));
+                        }
+                    }
+                }
+            }
+            if target == Some(self.import_scopes.import_owner(&import, scope)) {
+                return Err(Diagnostic::new(
+                    import.span,
+                    "E_IMPORT",
+                    "a module cannot glob-import itself",
+                ));
+            }
+            let entries: Vec<(String, Namespace, Binding)> = if let Some(target) = target {
+                self.module_members(target, scope)
+            } else if let Some((index, binding)) = enum_target {
+                let mut entries = Vec::new();
+                for variant in &self.program.enums[index].variants {
+                    let mut binding = binding.clone();
+                    binding.target = qualified(&binding.target, &variant.name);
+                    for index in 0..2 {
+                        let namespace = if index == 0 {
+                            Namespace::Type
+                        } else {
+                            Namespace::Value
+                        };
+                        entries.push((variant.name.clone(), namespace, binding.clone()));
+                    }
+                }
+                entries
+            } else {
+                return Ok((false, false));
+            };
+            for (name, namespace, binding) in entries {
+                if core_borrow && !core_borrow_name(&name) { continue; }
+                changed |= self.import_binding(index, &import, module, &name, namespace, &binding)?;
+            }
+            if let Some(target) = target {
+                let container = match self.program.scopes[target].path.as_str() {
+                    "$std::alloc::vec" => Some("Vec"),
+                    "$std::alloc::boxed" => Some("Box"),
+                    _ => None,
+                };
+                if let Some(name) = container {
+                    let binding = self.library_import_binding(index, module, name);
+                    changed |= self.import_binding(index, &import, module, name, Namespace::Type, &binding)?;
+                }
+            }
+            Ok((changed, true))
+        } else {
+            let mut found = macro_found;
+            for slot in 0usize..2usize {
+                let ns = if slot == 0usize { Namespace::Type } else { Namespace::Value };
+                let resolved = match self.path(scope, &import.path, ns, import.span, false) {
+                    // An accessible macro does not import an inaccessible ordinary twin.
+                    Err(problem) if macro_found && problem.code == "E_PRIVACY" => None,
+                    result => result?,
+                };
+                if let Some(binding) = resolved.and_then(|resolved| {
+                    if resolved.intrinsic_source.is_some() { return resolved.intrinsic_source; }
+                    if resolved.importable_intrinsic && ns == Namespace::Type
+                        && matches!(resolved.name.as_str(), "Vec" | "Box") {
+                        return Some(self.library_import_binding(index, module, &resolved.name));
+                    }
+                    resolved.binding
+                }) {
+                    if macro_found && import.alias != "_" {
+                        if let Some(previous) = self.lookup(scope, &import.alias, ns) {
+                            if !previous.glob && previous.import != Some(index) {
+                                return Err(Diagnostic::new(import.span, "E_NAME",
+                                    "macro import also duplicates an ordinary binding"));
+                            }
+                        }
+                    }
+                    found = true;
+                    changed |= self.import_binding(index, &import, module, &import.alias, ns, &binding)?;
+                }
+            }
+            if !found
+                && self
+                    .path(scope, &import.path, Namespace::Type, import.span, true)?
+                    .is_some_and(|resolved| resolved.binding.is_none())
+            {
+                return Err(Diagnostic::new(
+                    import.span,
+                    "E_UNSUPPORTED",
+                    "import aliases for intrinsic types or functions are not implemented",
+                ));
+            }
+            Ok((changed, found))
+        }
+    }
+    fn imports(&mut self) -> Vec<(usize, Diagnostic)> {
+        loop {
+            let mut problems = BTreeMap::new();
+            let mut unresolved = Vec::new();
+            let mut changed = false;
+            for index in 0..self.program.uses.len() {
+                match self.import_one(index) {
+                    Ok((updated, found)) => {
+                        changed |= updated;
+                        if !found {
+                            unresolved.push(index);
+                        }
+                    }
+                    Err(problem) => {
+                        problems.insert(index, problem);
+                    }
+                }
+            }
+            if !changed {
+                for index in unresolved {
+                    let import = &self.program.uses[index];
+                    problems.insert(
+                        index,
+                        Diagnostic::new(
+                            import.span,
+                            "E_IMPORT",
+                            &format!("unresolved or cyclic import {}", import.path),
+                        ),
+                    );
+                }
+                let mut failures = Vec::new();
+                for entry in problems {
+                    failures.push(entry);
+                }
+                return failures;
+            }
+        }
+    }
+}
+
+/// Give unresolved diagnostic projections the same explicit lexical owners as
+/// resolution. The source report itself remains in its parsed coordinate space.
+pub(crate) fn bind_lexical_scopes(result: &mut Program) {
+    let modules = result.scopes.len();
+    for id in 0usize..result.types.len() {
+        if let Some(block) = result.types[id].block { result.types[id].scope = modules + block; }
+    }
+    for id in 0usize..result.exprs.len() {
+        if let Some(block) = result.exprs[id].block { result.exprs[id].scope = modules + block; }
+    }
+    for id in 0usize..result.patterns.len() {
+        if let Some(block) = result.patterns[id].block { result.patterns[id].scope = modules + block; }
+    }
+}
+
+/// Macro replay follows lexical parents before ordinary name resolution.
+pub(crate) fn validate_import_scopes(program: &Program) -> Result<()> {
+    ImportScopes::new(program, &BTreeMap::new())?;
+    Ok(())
+}
+
+pub fn resolve(source: &Program) -> Result<Program> {
+    if source.resolved {
+        return Ok(source.clone());
+    }
+    let resolver = Resolver::new(source)?;
+    let mut result = source.clone();
+    bind_lexical_scopes(&mut result);
+    resolve_nodes(&mut result, &resolver)?;
+    resolver.bind_block_item_names(&mut result);
+    result.declarations = resolver.declarations;
+    result.function_owners = resolver
+        .function_owners
+        .expect("unresolved source has indexed owners");
+    result.resolved = true;
+    trait_regions::annotate(&mut result)?;
+    Ok(result)
+}
+
+impl Resolver<'_> {
+    fn check_inherent_owners(&self) -> Result<()> {
+        let program = self.program;
+        for implementation in &program.impls {
+            if implementation.trait_ty.is_some() { continue; }
+            let scope = module_scope(program, self.scope(&implementation.module));
+            let owner = program.scopes[scope].crate_root;
+            let mut span = implementation.span;
+            if let Some(syntax) = &implementation.authored { span.end = syntax.header.end; }
+            self.check_inherent_target(implementation.target, owner, span)?;
+        }
+        Ok(())
+    }
+
+    fn check_inherent_target(&self, mut target: TypeId, owner: ModuleId, span: Span) -> Result<()> {
+        // Follow only the receiver head. Arguments cannot give a foreign nominal
+        // a new owner, but an alias can forward an argument as its entire type.
+        let program = self.program;
+        let mut frames: Vec<(TypeId, Option<usize>, BTreeMap<String, (TypeId, Option<usize>)>)> = Vec::new();
+        let mut frame: Option<usize> = None;
+        let mut seen = BTreeSet::new();
+        let foreign = "inherent implementations require the type's defining crate";
+        let primitive = "inherent implementations on primitive types belong to their intrinsic owner";
+        let nonnominal = "inherent implementation target must be a nominal type";
+        loop {
+            if !seen.insert((target, frame)) {
+                return Err(Diagnostic::new(span, "E_TYPE", "recursive type alias"));
+            }
+            let node = &program.types[target];
+            let Type::Path(written) = &node.kind else {
+                let message = if matches!(node.kind, Type::Infer) { nonnominal } else { primitive };
+                return Err(Diagnostic::new(span, "E_TRAIT", message));
+            };
+            if written.qualification.is_some() || !written.bindings.is_empty() {
+                return Err(Diagnostic::new(span, "E_TRAIT", nonnominal));
+            }
+            let mut path = written.clone();
+            let scope = node.block.map(|block| program.scopes.len() + block).unwrap_or(node.scope);
+            self.resolve_path(scope, &mut path, Namespace::Type, node.span)?;
+            if let Some(id) = path.declaration {
+                let declaration = &self.declarations[id];
+                if path.name == declaration.name {
+                    match declaration.item {
+                        Item::Struct(_) | Item::Enum(_) => {
+                            let scope = module_scope(program, declaration.scope);
+                            if program.scopes[scope].crate_root == owner { return Ok(()); }
+                            return Err(Diagnostic::new(span, "E_TRAIT", foreign));
+                        }
+                        Item::Alias(index) => {
+                            // A default can reach another application of this
+                            // alias with explicit arguments. Only a repeated
+                            // application site on the active chain is a cycle.
+                            let mut ancestor = frame;
+                            while let Some(previous) = ancestor {
+                                let (application, parent, _) = &frames[previous];
+                                if *application == target {
+                                    return Err(Diagnostic::new(program.aliases[index].span, "E_TYPE", "recursive type alias"));
+                                }
+                                ancestor = *parent;
+                            }
+                            let alias = &program.aliases[index];
+                            let arguments = path.non_lifetime_arguments(program);
+                            let next = frames.len();
+                            let mut bindings = BTreeMap::new();
+                            for (position, parameter) in alias.generics.iter().filter(|p| !p.lifetime).enumerate() {
+                                let binding = if let Some(argument) = arguments.get(position) {
+                                    (*argument, frame)
+                                } else if let Some(default) = parameter.default {
+                                    (default, Some(next))
+                                } else {
+                                    return Err(Diagnostic::new(alias.span, "E_TYPE", "type alias argument count differs"));
+                                };
+                                bindings.insert(parameter.name.clone(), binding);
+                            }
+                            if arguments.len() > bindings.len() {
+                                return Err(Diagnostic::new(alias.span, "E_TYPE", "type alias argument count differs"));
+                            }
+                            frames.push((target, frame, bindings));
+                            frame = Some(next);
+                            target = alias.ty;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(declaration.item, Item::Use(_)) && matches!(path.name.as_str(), "Vec" | "Box") {
+                    return Err(Diagnostic::new(span, "E_TRAIT", foreign));
+                }
+            } else {
+                if path.args.is_empty() {
+                    if let Some(index) = frame {
+                        let (_, _, bindings) = &frames[index];
+                        if let Some((argument, context)) = bindings.get(&path.name) {
+                            target = *argument;
+                            frame = *context;
+                            continue;
+                        }
+                    }
+                }
+                let message = if matches!(path.name.as_str(), "Vec" | "Box") { foreign }
+                    else if intrinsic_type_name(&path.name) { primitive } else { nonnominal };
+                return Err(Diagnostic::new(span, "E_TRAIT", message));
+            }
+            return Err(Diagnostic::new(span, "E_TRAIT", nonnominal));
+        }
+    }
+}
+
+fn resolve_nodes(result: &mut Program, resolver: &Resolver<'_>) -> Result<()> {
+    // Validate the written owner before paths are flattened or any constructor
+    // bypasses ordinary call selection. Modules never own generic arguments.
+    for (argument, (owner, terminal)) in &result.value_argument_lists {
+        let node = &result.types[*argument];
+        let namespace = if *terminal { Namespace::Value } else { Namespace::Type };
+        let mut resolved = resolver.path(node.scope, owner, namespace, node.span, true)?;
+        if resolved.is_none() && *terminal {
+            resolved = resolver.path(node.scope, owner, Namespace::Type, node.span, true)?;
+        }
+        let Some(resolved) = resolved else {
+            return Err(Diagnostic::new(node.span, "E_NAME",
+                &format!("unresolved generic argument owner {owner}")));
+        };
+        if let Some(binding) = resolved.binding {
+            if resolver.binding_module(&binding).is_some() {
+                return Err(Diagnostic::new(node.span, "E_TYPE",
+                    "generic arguments cannot be applied to a module"));
+            }
+        }
+    }
+    for (ty, form) in &result.impl_traits {
+        if !form.argument && form.result.is_none() {
+            return Err(Diagnostic::new(result.types[*ty].span, "E_UNSUPPORTED",
+                "impl Trait requires a function parameter or a direct function result; nested bounds and nested results are not implemented yet"));
+        }
+        if let Some(index) = form.result {
+            if matches!(resolver.function_owner(FunctionId { index }), FunctionOwner::Trait(_)) {
+                return Err(Diagnostic::new(result.types[*ty].span, "E_UNSUPPORTED",
+                    "impl Trait in trait method results requires an associated opaque contract and is not implemented yet"));
+            }
+            let mut lifetimes = std::collections::BTreeSet::<String>::new();
+            for bound in &form.bounds {
+                if let Type::Path(path) = &result.types[*bound].kind {
+                    if path.name.starts_with('\'') { lifetimes.insert(path.name.clone()); }
+                }
+            }
+            if lifetimes.len() > 1usize && !lifetimes.contains(&"'static".to_string()) {
+                return Err(Diagnostic::new(result.types[*ty].span, "E_UNSUPPORTED",
+                    "impl Trait results with multiple independent lifetime bounds are not implemented yet"));
+            }
+        }
+        if form.bounds.iter().all(|bound|
+            matches!(&result.types[*bound].kind, Type::Path(path) if path.name.starts_with('\'')))
+        {
+            return Err(Diagnostic::new(result.types[*ty].span, "E_TRAIT",
+                "impl Trait requires at least one trait bound"));
+        }
+    }
+    if !resolver.item_boundaries.is_empty() {
+        for function in &result.functions {
+            for predicate in &function.outlives {
+                resolver.check_block_lifetime(&predicate.target.name, predicate.target.span)?;
+                for bound in &predicate.bounds { resolver.check_block_lifetime(&bound.name, bound.span)?; }
+            }
+        }
+    }
+    for id in 0..result.types.len() {
+        if result.constant_arguments.contains_key(&id) { continue; }
+        if result.impl_traits.get(&id).is_some_and(|form| form.result.is_some()) {
+            continue;
+        }
+        if resolver.lower_higher_ranked_callable(result, id)? { continue; }
+        let node = &mut result.types[id];
+        let scope = node.scope;
+        let span = node.span;
+        match &mut node.kind {
+            Type::Path(path) => {
+                if path.name.starts_with('\'') { resolver.check_block_lifetime(&path.name, span)?; }
+                resolver.resolve_path(scope, path, Namespace::Type, span)?;
+            }
+            Type::Ref { lifetime, .. } if !lifetime.is_empty() => resolver.check_block_lifetime(lifetime, span)?,
+            _ => {}
+        }
+    }
+    // Argument-position impl Trait contributes an ordinary function parameter
+    // here. Opaque results and implementation-wide bounds keep their own rules.
+    for function in &result.functions {
+        for parameter in &function.generics {
+            for bound in &parameter.bounds {
+                if result.types[*bound].lending_input.is_none() {
+                    let input = higher_ranked::elided_lending_input(result, *bound);
+                    result.types[*bound].lending_input = input;
+                }
+            }
+        }
+    }
+    for (id, span) in &result.array_length_spans {
+        let (scope, written) = {
+            let node = &result.types[*id];
+            let Type::Array { len, .. } = &node.kind else { continue; };
+            let name = crate::ast::macros::source_name(len);
+            if name.contains('*') || name.contains('(')
+                || name.as_bytes().first().is_some_and(|byte| byte.is_ascii_digit())
+                || (resolver.generic_value(node.span, name)
+                    && !resolver.block_value_imported(node.scope, name, node.span)) { continue; }
+            (node.scope, len.clone())
+        };
+        let name = crate::ast::macros::source_name(&written);
+        let Some((declaration, count)) = resolver.module_array_length(result, scope, name, *span)? else { continue; };
+        let Type::Array { len, .. } = &mut result.types[*id].kind else { unreachable!() };
+        *len = format!("{count}");
+        result.array_length_constants.insert(*id, (declaration, written));
+    }
+    for id in 0..result.patterns.len() {
+        if let Some((context, mutable, by_ref)) = result.macro_pattern_bindings.get(&id).copied() {
+            let name: Option<String> = match &result.patterns[id].kind {
+                Pattern::Path(path) if path.qualification.is_none() && path.args.is_empty() && !path.name.contains("::") => Some(path.name.clone()),
+                Pattern::Bind { name, .. } => Some(crate::ast::macros::source_name(name).to_string()),
+                _ => None,
+            };
+            if let Some(name) = name {
+                let scope = result.patterns[id].scope;
+                let span = result.patterns[id].span;
+                if let Some(path) = resolver.value_pattern(scope, &name, span)? {
+                    if mutable || by_ref { return Err(Diagnostic::new(span, "E_TYPE", "binding mode cannot shadow a value constructor or constant")); }
+                    result.patterns[id].kind = Pattern::Path(path);
+                    // value_pattern already resolved the constructor at its destination.
+                    // Internal library paths are canonical results, not new source spellings.
+                    continue;
+                } else {
+                    result.patterns[id].kind = Pattern::Bind { name: crate::ast::macros::local_name(&name, context),
+                        mutable: mutable && !by_ref, by_ref, ref_mut: mutable && by_ref };
+                }
+            }
+        }
+        let node = &mut result.patterns[id];
+        let scope = node.scope;
+        let span = node.span;
+        let operand = match &mut node.kind {
+            Pattern::Path(path) | Pattern::Variant { path, .. } => Some((path, Namespace::Value)),
+            Pattern::Struct { path, .. } => Some((path, Namespace::Type)),
+            _ => None,
+        };
+        if let Some((path, namespace)) = operand {
+            resolver.resolve_path(scope, path, namespace, span)?;
+        }
+    }
+    // Expression paths select locals and block imports together during elaboration.
+    for id in 0..result.exprs.len() {
+        if let Some(bytes) = resolver.scalar_size_call(result, id)? {
+            result.exprs[id].kind = Expr::Int(format!("{bytes}usize"));
+        }
+        let node = &mut result.exprs[id];
+        let scope = node.scope;
+        let span = node.span;
+        if let Expr::Struct { path, .. } = &mut node.kind {
+            // A source-only library body still exposes the authored spelling.
+            // Demand checks the constructor in the nested item's own context.
+            if path.qualification.is_none() && first_name(&path.name) == "Self"
+                && resolver.check_block_self(span).is_err() { continue; }
+            resolver.resolve_path(scope, path, Namespace::Type, span)?;
+        }
+    }
+    if result.resolved {
+        return Ok(());
+    }
+    iteration::expand(result, resolver)
+}
+
+impl Resolver<'_> {
+    fn scalar_size_call(&self, program: &Program, id: ExprId) -> Result<Option<usize>> {
+        let node = &program.exprs[id];
+        let Expr::Call { callee, args } = &node.kind else { return Ok(None); };
+        let target = &program.exprs[*callee];
+        let Expr::Path(path) = &target.kind else { return Ok(None); };
+        if path.qualification.is_some()
+            || (!scalar_size_path(&path.name)
+                && !(self.core_prelude(target.scope) && path.name.ends_with("::size_of"))) {
+            return Ok(None);
+        }
+        if !self.path(target.scope, &path.name, Namespace::Value, target.span, true)?
+            .is_some_and(|found| found.binding.is_none() && found.name == SCALAR_SIZE_OF) {
+            return Ok(None);
+        }
+        if !args.is_empty() || path.args.len() != 1usize || !path.bindings.is_empty() {
+            return Err(Diagnostic::new(node.span, "E_TYPE",
+                "size_of requires one explicit type argument and no value arguments"));
+        }
+        let argument = &program.types[path.args[0]];
+        // Source scalar sizes are fixed by the x86-64 target. Aggregate and
+        // reference representations need their own source layout contract.
+        let bytes = match &argument.kind {
+            Type::Tuple(parts) if parts.is_empty() => Some(0usize),
+            Type::Path(ty) if ty.declaration.is_none() && ty.qualification.is_none()
+                && ty.args.is_empty() && ty.bindings.is_empty()
+                && !self.generic(argument.span, &ty.name) => match ty.name.as_str() {
+                    "bool" | "i8" | "u8" => Some(1usize),
+                    "i16" | "u16" => Some(2usize),
+                    "char" | "i32" | "u32" | "f32" => Some(4usize),
+                    "f64" | "i64" | "u64" | "isize" | "usize" => Some(8usize),
+                    "i128" | "u128" => Some(16usize),
+                    _ => None,
+                },
+            _ => None,
+        };
+        if bytes.is_none() {
+            return Err(Diagnostic::new(argument.span, "E_UNSUPPORTED",
+                "size_of requires a builtin scalar or unit type"));
+        }
+        Ok(bytes)
+    }
+
+    fn module_array_length(&self, resolved: &Program, scope: ModuleId, name: &str, span: Span)
+        -> Result<Option<(DeclarationId, usize)>> {
+        if let Some(separator) = name.rfind("::") {
+            let owner = &name[..separator];
+            if self.module_anchor(scope, owner, span)?.is_none() {
+                let module = self.path(scope, owner, Namespace::Type, span, false)?
+                    .and_then(|path| path.binding)
+                    .is_some_and(|binding| self.binding_module(&binding).is_some());
+                if !module { return Ok(None); }
+            }
+        }
+        let Some(path) = self.path(scope, name, Namespace::Value, span, false)? else { return Ok(None); };
+        let Some(binding) = path.binding else { return Ok(None); };
+        let Item::Constant(index) = self.declarations[binding.declaration].item else { return Ok(None); };
+        let constant = &resolved.constants[index];
+        if constant.owner.is_some() { return Ok(None); }
+        if !matches!(&resolved.types[constant.ty].kind, Type::Path(ty)
+            if ty.name == "usize" && ty.declaration.is_none() && ty.qualification.is_none()
+                && ty.args.is_empty() && ty.bindings.is_empty()) {
+            return Err(Diagnostic::new(span, "E_TYPE", "array length constant requires the builtin usize type"));
+        }
+        let Expr::Int(text) = &resolved.exprs[constant.value].kind else {
+            return Err(Diagnostic::new(span, "E_UNSUPPORTED", "array length constant requires a usize literal initializer"));
+        };
+        let digits = text.replace('_', "");
+        let digits = if digits.ends_with("usize") { &digits[..digits.len() - 5usize] } else { digits.as_str() };
+        let count = crate::syntax::integer_literals::magnitude(digits).ok_or_else(||
+            Diagnostic::new(span, "E_TYPE", "array length constant initializer is not a representable usize literal"))?;
+        Ok(Some((binding.declaration, count as usize)))
+    }
+
+    /// A parameter path keeps its lexical binding even when another module has
+    /// a declaration with the same spelling. Resolved items are never parameters.
+    pub(crate) fn generic_path(&self, path: &Path, span: Span) -> bool {
+        let root = first_name(&path.name);
+        path.qualification.is_none() && path.declaration.is_none() && !root.starts_with('\'') && self.generic(span, root)
+    }
+
+    pub(crate) fn is_type_parameter(&self, path: &Path, span: Span) -> bool {
+        !path.name.contains("::") && self.generic_path(path, span)
+    }
+
+    pub fn value_path(&self, scope: ModuleId, path: &Path, span: Span) -> Result<Path> {
+        // Resolved expression paths include compiler-generated source sugar.
+        // Their declaration identity must not be looked up again by spelling.
+        if let Some(declaration) = path.declaration {
+            if self.declarations.get(declaration).is_none() {
+                return Err(Diagnostic::new(
+                    span,
+                    "E_NAME",
+                    "resolved value declaration is missing",
+                ));
+            }
+            return Ok(path.clone());
+        }
+        let mut path = path.clone();
+        if path.qualification.is_none() && !path.name.contains("::") {
+            self.check_block_capture(scope, &path.name, span)?;
+        }
+        if path.name.starts_with("__macro$") { let marked = path.name.clone(); path.name = crate::ast::macros::source_name(&marked).to_string(); }
+        self.resolve_path(scope, &mut path, Namespace::Value, span)?;
+        if !path.args.is_empty() && path.declaration.is_some_and(|declaration|
+            matches!(self.declarations[declaration].item, Item::Constant(index)
+                if self.program.constants[index].owner.is_some())) {
+            return Err(Diagnostic::new(span, "E_TYPE", "associated constants take no generic arguments"));
+        }
+        Ok(path)
+    }
+    pub fn scope(&self, path: &str) -> ModuleId {
+        let key = path.to_string();
+        if let Some(scope) = self.modules.get(&key) { *scope }
+        else { *self.block_modules.get(&key).unwrap() }
+    }
+    pub(crate) fn block_path(&self, block: BlockId) -> Option<&String> {
+        self.block_paths.get(&block)
+    }
+    pub fn type_name(&self, scope: ModuleId, name: &str, span: Span) -> Result<String> {
+        self.path(scope, name, Namespace::Type, span, true)?
+            .map(|resolved| resolved.name)
+            .ok_or_else(|| Diagnostic::new(span, "E_NAME", &format!("unresolved type {name}")))
+    }
+    pub fn prelude_type(&self, name: &str, span: Span) -> Result<String> {
+        let scope = self
+            .modules
+            .get(&"$std::prelude".to_string())
+            .copied()
+            .unwrap_or(0);
+        self.type_name(scope, name, span)
+    }
+    pub fn library_type(&self, module: &str, name: &str, span: Span) -> Result<Path> {
+        let module = qualified("$std", module);
+        let scope = match self.modules.get(&module) {
+            Some(scope) => *scope,
+            None => {
+                return Err(Diagnostic::new(
+                    span,
+                    "E_NAME",
+                    &format!("source library module {module} is missing"),
+                ));
+            }
+        };
+        let mut path = Path {
+            qualification: None, bindings: Vec::new(),
+            declaration: None,
+            name: name.to_string(),
+            args: Vec::new(),
+        };
+        self.resolve_path(scope, &mut path, Namespace::Type, span)?;
+        Ok(path)
+    }
+    pub fn library_function(&self, module: &str, name: &str, span: Span) -> Result<usize> {
+        let module = format!("$std::{module}");
+        let scope = match self.modules.get(&module) {
+            Some(scope) => *scope,
+            None => {
+                return Err(Diagnostic::new(
+                    span,
+                    "E_UNSUPPORTED",
+                    &format!("source library module {module} is not loaded"),
+                ));
+            }
+        };
+        let path = self.value_path(
+            scope,
+            &Path {
+                qualification: None, bindings: Vec::new(),
+                declaration: None,
+                name: name.to_string(),
+                args: Vec::new(),
+            },
+            span,
+        )?;
+        let declaration = path.declaration.ok_or_else(|| {
+            Diagnostic::new(span, "E_NAME", "source library helper is not a declaration")
+        })?;
+        match self.declarations[declaration].item {
+            Item::Function(index) => Ok(index),
+            _ => Err(Diagnostic::new(
+                span,
+                "E_TYPE",
+                "source library helper is not a function",
+            )),
+        }
+    }
+    pub fn sequence_function(&self, name: &str, span: Span) -> Result<usize> {
+        self.library_function("sequence", name, span)
+    }
+    // Partial source replay uses the same trait-availability rule as ordinary
+    // method selection, with an authored item identity instead of an arena ID.
+    pub(crate) fn diagnostic_trait_in_scope(&self, scope: ModuleId, owner: usize, span: Span) -> Option<bool> {
+        let mut found = None;
+        for (index, declaration) in self.declarations.iter().enumerate() {
+            if declaration.item == Item::Trait(owner) {
+                if found.is_some() { return None; }
+                found = Some(index);
+            }
+        }
+        Some(self.trait_in_scope(scope, found?, span))
+    }
+    pub fn trait_in_scope(&self, scope: ModuleId, declaration: DeclarationId, span: Span) -> bool {
+        let mut owner = scope;
+        loop {
+            if self.anonymous_traits.contains(&(owner, declaration)) {
+                return true;
+            }
+            if let Some(names) = self.trait_names.get(&(owner, declaration)) {
+                for name in names {
+                    if self.lookup_owner(scope, name, Namespace::Type, span) != Some(owner) {
+                        continue;
+                    }
+                    let key = (owner, name.clone(), Namespace::Type);
+                    if self.names.get(&key).is_some_and(|binding| {
+                        binding.declaration == declaration
+                            && visible(self.program, binding.scope, binding.public, scope)
+                    }) || self.alternatives.get(&key).is_some_and(|bindings| {
+                        bindings.iter().any(|binding| {
+                            binding.declaration == declaration
+                                && visible(self.program, binding.scope, binding.public, scope)
+                        })
+                    }) {
+                        return true;
+                    }
+                }
+            }
+            let Some(parent) = self.import_scopes.parent(owner) else {
+                break;
+            };
+            owner = parent;
+        }
+        let Some(prelude) = self.modules.get(&"$std::prelude".to_string()) else {
+            return false;
+        };
+        if let Some(names) = self.trait_names.get(&(*prelude, declaration)) {
+            for name in names {
+                if let Ok(Some(resolved)) = self.path(scope, name, Namespace::Type, span, true) {
+                    if let Some(binding) = resolved.binding {
+                        if binding.declaration == declaration {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    /// Declarations reachable by ordinary paths from this unit's siblings.
+    /// Walk resolved bindings so aliases and public globs can expose an item
+    /// even when its defining module is private.
+    pub(crate) fn unit_exports(&self, start: ModuleId) -> BTreeSet<Item> {
+        let from = self.program.scopes[start].crate_root;
+        let mut members: Vec<Vec<DeclarationId>> = vec![Vec::new(); self.program.scopes.len()];
+        for (key, binding) in &self.names {
+            if key.0 < members.len() && !binding.ambiguous
+                && visible(self.program, binding.scope, binding.public, from) {
+                members[key.0].push(binding.declaration);
+            }
+        }
+        let mut items: BTreeSet<Item> = BTreeSet::new();
+        let mut modules: BTreeSet<ModuleId> = BTreeSet::new();
+        let mut pending = vec![start];
+        while let Some(scope) = pending.pop() {
+            if !modules.insert(scope) { continue; }
+            for id in &members[scope] {
+                let declaration = &self.declarations[*id];
+                items.insert(declaration.item);
+                if matches!(declaration.item, Item::Module(_)) {
+                    if let Some(nested) = self.modules.get(&declaration.name) { pending.push(*nested); }
+                }
+            }
+        }
+        // A public type alias provides a name for its target, including for
+        // an associated function reached through an alias chain.
+        let mut aliases = Vec::new();
+        for item in &items { if let Item::Alias(index) = item { aliases.push(*index); } }
+        while let Some(index) = aliases.pop() {
+            let ty = self.program.aliases[index].ty;
+            if let Type::Path(path) = &self.program.types[ty].kind {
+                if let Some(id) = path.declaration {
+                    let item = self.program.declarations[id].item;
+                    if items.insert(item) { if let Item::Alias(nested) = item { aliases.push(nested); } }
+                }
+            }
+        }
+        items
+    }
+    pub fn declaration_visible(&self, scope: ModuleId, declaration: DeclarationId) -> bool {
+        let item = &self.declarations[declaration];
+        visible(self.program, item.scope, item.public, scope)
+    }
+}
+
+/// Resolve one written type/module prefix with its declaration identity.
+pub fn semantic_type_path(resolver: &Resolver<'_>, scope: ModuleId, name: &str, span: Span) -> Result<Path> {
+    let mut path = Path { qualification: None, bindings: Vec::new(), declaration: None, name: name.to_string(), args: Vec::new() };
+    resolver.resolve_path(scope, &mut path, Namespace::Type, span)?;
+    Ok(path)
+}
+
+/// Alias provenance of the final written path component, after lexical resolution.
+pub fn semantic_path_alias(resolver: &Resolver<'_>, scope: ModuleId, name: &str, value_namespace: bool,
+    span: Span) -> Result<bool> {
+    let namespace = if value_namespace { Namespace::Value } else { Namespace::Type };
+    let resolved = resolver.path(scope, name, namespace, span, true)?
+        .ok_or_else(|| Diagnostic::new(span, "E_NAME", &format!("unresolved semantic path {name}")))?;
+    Ok(resolved.binding.is_some_and(|binding| binding.semantic_alias))
+}
+
+pub(crate) fn intrinsic_name(name: &str) -> bool { builtin(name) }

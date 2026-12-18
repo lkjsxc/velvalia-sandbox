@@ -1,0 +1,210 @@
+//! Hash derives are ordinary qualified trait calls with explicit state reborrows.
+//! Generated methods use the requesting attribute anchor, preserving sibling IDs.
+use super::*;
+
+fn hash_path(name: &str, args: Vec<TypeId>) -> Path {
+    Path { qualification: None, declaration: None, name: name.to_string(), args, bindings: Vec::new() }
+}
+impl Parser {
+    fn hash_name(&mut self, name: &str, span: Span) -> ExprId {
+        self.add_expr(Expr::Path(hash_path(name, Vec::new())), span)
+    }
+    fn hash_offset(&mut self, representation: &str, offset: usize, span: Span) -> ExprId {
+        let mask = match representation {
+            "i8" | "u8" => 255u64, "i16" | "u16" => 65535u64,
+            "i32" | "u32" => 4294967295u64, _ => 18446744073709551615u64,
+        };
+        let value = (offset as u64) & mask;
+        let negative = representation.starts_with('i') && value > (mask >> 1usize);
+        let magnitude = if negative { mask - value + 1u64 } else { value };
+        let literal = self.add_expr(Expr::Int(format!("{magnitude}{representation}")), span);
+        if negative { self.add_expr(Expr::Unary { op: "-".to_string(), value: literal }, span) }
+        else { literal }
+    }
+    fn hash_call(&mut self, receiver: TypeId, bound: TypeId, value: ExprId, span: Span) -> Stmt {
+        let callee = self.add_expr(Expr::Path(Path {
+            qualification: Some(QualifiedPath { receiver, trait_ty: Some(bound), member_span: span }),
+            declaration: None, name: "hash".to_string(), args: Vec::new(), bindings: Vec::new(),
+        }), span);
+        let state = self.hash_name("$hash_state", span);
+        let state = self.add_expr(Expr::Unary { op: "*".to_string(), value: state }, span);
+        let state = self.add_expr(Expr::Borrow { mutable: true, value: state }, span);
+        let value = self.add_expr(Expr::Call { callee, args: vec![value, state] }, span);
+        Stmt::Expr { value, semicolon: true }
+    }
+    fn hash_body(&mut self, fields: &[Field], matched: bool, bound: TypeId,
+        discriminant: Option<(String, ExprId)>, hasher_type: TypeId, hasher_bound: TypeId, span: Span) -> ExprId {
+        let mut statements = Vec::new();
+        if let Some((representation, value)) = discriminant {
+            // Calling the declared Hasher method gives the discriminant its
+            // primitive type without looking up a shadowable primitive name.
+            let callee = self.add_expr(Expr::Path(Path {
+                qualification: Some(QualifiedPath { receiver: hasher_type, trait_ty: Some(hasher_bound), member_span: span }),
+                declaration: None, name: format!("write_{representation}"), args: Vec::new(), bindings: Vec::new(),
+            }), span);
+            let state = self.hash_name("$hash_state", span);
+            let state = self.add_expr(Expr::Unary { op: "*".to_string(), value: state }, span);
+            let state = self.add_expr(Expr::Borrow { mutable: true, value: state }, span);
+            let value = self.add_expr(Expr::Call { callee, args: vec![state, value] }, span);
+            statements.push(Stmt::Expr { value, semicolon: true });
+        }
+        for (index, field) in fields.iter().enumerate() {
+            let value = if matched {
+                self.hash_name(&format!("$hash_field{index}"), field.span)
+            } else {
+                let receiver = self.hash_name("self", field.span);
+                let value = self.add_expr(Expr::Field { value: receiver, name: field.name.clone() }, field.span);
+                self.add_expr(Expr::Borrow { mutable: false, value }, field.span)
+            };
+            statements.push(self.hash_call(field.ty, bound, value, field.span));
+        }
+        let block = self.program.blocks.len();
+        self.program.blocks.push(Block { scope: self.scope, parent: self.block,
+            statements, tail: None, span });
+        self.add_expr(Expr::Block(block), span)
+    }
+    pub(super) fn derive_hash(&mut self, item: Item) -> Result<(), Diagnostic> {
+        let (name, module, mut generics, predicates, attrs, span) = match item {
+            Item::Struct(index) => {
+                let definition = &self.program.structs[index];
+                (definition.name.clone(), definition.module.clone(), definition.generics.clone(),
+                    definition.predicates.clone(), definition.attrs.clone(), definition.span)
+            }
+            Item::Enum(index) => {
+                let definition = &self.program.enums[index];
+                (definition.name.clone(), definition.module.clone(), definition.generics.clone(),
+                    definition.predicates.clone(), definition.attrs.clone(), definition.span)
+            }
+            _ => return Ok(()),
+        };
+        let mut requested: Option<Span> = None;
+        for attr in &attrs {
+            if attr.name == "derive" {
+                for name in &attr.args {
+                    if name == "Hash" {
+                        if requested.is_some() {
+                            return Err(Diagnostic::new(span, "E_TRAIT", "duplicate derive Hash"));
+                        }
+                        requested = Some(attr.span);
+                    }
+                }
+            }
+        }
+        let Some(request_span) = requested else { return Ok(()); };
+        let method_span = request_span;
+        let root = self.program.generated_library_root(self.scope);
+        let bound = self.add_type(Type::Path(hash_path(&format!("{root}::hash::Hash"), Vec::new())), span);
+        let mut arguments = Vec::new();
+        let mut parameter_index = 0usize;
+        while parameter_index < generics.len() {
+            generics[parameter_index].default = None;
+            if !generics[parameter_index].lifetime && !generics[parameter_index].constant {
+                generics[parameter_index].bounds.push(bound);
+            }
+            let parameter = &generics[parameter_index];
+            arguments.push(self.add_type(Type::Path(hash_path(&parameter.name, Vec::new())), parameter.span));
+            parameter_index += 1usize;
+        }
+        let target = self.add_type(Type::Path(hash_path(&name, arguments)), span);
+        let self_type = self.add_type(Type::Ref { mutable: false, lifetime: String::new(), inner: target }, span);
+        let hasher_bound = self.add_type(Type::Path(hash_path(&format!("{root}::hash::Hasher"), Vec::new())), span);
+        let hasher_type = self.add_type(Type::Path(hash_path("$hash_hasher", Vec::new())), request_span);
+        let state_type = self.add_type(Type::Ref { mutable: true, lifetime: String::new(), inner: hasher_type }, span);
+        let result = self.add_type(Type::Tuple(Vec::new()), span);
+        let value = match item {
+            Item::Struct(index) => {
+                let definition = self.program.structs[index].clone();
+                self.hash_body(&definition.fields, false, bound, None, hasher_type, hasher_bound, span)
+            }
+            Item::Enum(index) => {
+                let definition = self.program.enums[index].clone();
+                // A singleton hashes only its fields. Multiple variants hash
+                // their declared discriminant, using the explicit integer repr
+                // when present and isize otherwise, just like ordinary Hash.
+                let mut representation = "isize".to_string();
+                for attr in &attrs {
+                    if attr.name == "repr" {
+                        for argument in &attr.args {
+                            if matches!(argument.as_str(), "u8" | "u16" | "u32" | "u64" | "usize"
+                                | "i8" | "i16" | "i32" | "i64" | "isize") {
+                                representation = argument.clone();
+                            }
+                            if matches!(argument.as_str(), "u128" | "i128") {
+                                return Err(Diagnostic::new(attr.span, "E_UNSUPPORTED",
+                                    "derive Hash requires a supported integer discriminant representation"));
+                            }
+                        }
+                    }
+                }
+                let mut explicit: Option<ExprId> = None;
+                let mut offset = 0usize;
+                let mut arms = Vec::new();
+                for (ordinal, variant) in definition.variants.iter().enumerate() {
+                    if let Some(value) = variant.discriminant { explicit = Some(value); offset = 0usize; }
+                    let mut patterns = Vec::new();
+                    for (index, field) in variant.fields.iter().enumerate() {
+                        patterns.push(self.add_pattern(Pattern::Bind { name: format!("$hash_field{index}"),
+                            mutable: false, by_ref: false, ref_mut: false }, field.span));
+                    }
+                    let path = hash_path(&format!("{name}::{}", variant.name), Vec::new());
+                    let pattern = match variant.style {
+                        VariantStyle::Unit => self.add_pattern(Pattern::Path(path), variant.span),
+                        VariantStyle::Tuple => self.add_pattern(Pattern::Variant { path, fields: patterns }, variant.span),
+                        VariantStyle::Named => {
+                            let mut fields = Vec::new();
+                            for (index, field) in variant.fields.iter().enumerate() {
+                                fields.push((field.name.clone(), patterns[index]));
+                            }
+                            self.add_pattern(Pattern::Struct { path, fields, rest: false }, variant.span)
+                        }
+                    };
+                    let discriminant = if definition.variants.len() > 1usize {
+                        let value = if let Some(value) = explicit {
+                            if offset == 0usize { value } else {
+                                // Normalize the offset modulo the representation width;
+                                // a valid signed run can cross half the entire range.
+                                // The typed zero fixes primitive lookup before inference.
+                                let zero = self.add_expr(Expr::Int(format!("0{representation}")), variant.span);
+                                let base = self.add_expr(Expr::Method { receiver: zero,
+                                    name: "wrapping_add".to_string(), types: Vec::new(), args: vec![value] }, variant.span);
+                                let increment = self.hash_offset(&representation, offset, variant.span);
+                                self.add_expr(Expr::Method { receiver: base, name: "wrapping_add".to_string(),
+                                    types: Vec::new(), args: vec![increment] }, variant.span)
+                            }
+                        } else { self.add_expr(Expr::Int(format!("{ordinal}{representation}")), variant.span) };
+                        Some((representation.clone(), value))
+                    } else { None };
+                    let value = self.hash_body(&variant.fields, true, bound, discriminant, hasher_type, hasher_bound, variant.span);
+                    arms.push(Arm { pattern, guard: None, value, span: variant.span });
+                    offset += 1usize;
+                }
+                if definition.variants.is_empty() {
+                    // No safe value can call this method; an empty unit body
+                    // retains the ordinary coverage rules for borrowed matches.
+                    let fields: Vec<Field> = Vec::new();
+                    self.hash_body(&fields, true, bound, None, hasher_type, hasher_bound, span)
+                } else {
+                    let value = self.hash_name("self", span);
+                    self.add_expr(Expr::Match { value, arms }, span)
+                }
+            }
+            _ => return Ok(()),
+        };
+        let body = self.program.blocks.len();
+        self.program.blocks.push(Block { scope: self.scope, parent: self.block,
+            statements: Vec::new(), tail: Some(value), span });
+        let method = self.program.functions.len();
+        self.program.functions.push(Function {
+            const_qualified: false, name: "hash".to_string(), module: module.clone(),
+            generics: vec![GenericParam { name: "$hash_hasher".to_string(), bounds: vec![hasher_bound],
+                default: None, lifetime: false, constant: false, implicit: false, span: request_span }],
+            predicates: Vec::new(), outlives: Vec::new(),
+            params: vec![Param { name: "self".to_string(), ty: self_type, mutable: false, span },
+                Param { name: "$hash_state".to_string(), ty: state_type, mutable: false, span }],
+            result, body: Some(body), attrs: Vec::new(), public: Visibility::Public, span: method_span,
+        });
+        self.program.impls.push(Impl { module, generics, predicates, target, trait_ty: Some(bound),
+            methods: vec![method], associated: Vec::new(), constants: Vec::new(), span, authored: None });
+        Ok(())
+    }
+}

@@ -1,0 +1,274 @@
+//! Independent admission of the total, effect-free scalar and length specification graph.
+use crate::facts::scalar::Value;
+use crate::diagnostic::{Diagnostic, Span};
+use crate::ir::{BinaryOp, Function, Op, Program, SpecClause, SpecOp, TypeKind};
+use super::{BoundDirection, CallRequiresProof, RequiresEvidence, ResultBoundProof};
+
+fn error(clause: &SpecClause, message: &str) -> Diagnostic {
+    Diagnostic::new(Span { file: clause.file, line: clause.line, column: clause.column,
+        start: 0, end: 0 }, "E_CONTRACT", message)
+}
+
+// Zero unsupported, one bool, two signed i64, three unsigned word, four exact widened delta.
+fn scalar(program: &Program, ty: usize) -> u8 {
+    match program.types.get(ty).map(|value| &value.kind) {
+        Some(TypeKind::Bool) => 1,
+        Some(TypeKind::Int { bits: 64, signed: true }) => 2,
+        Some(TypeKind::Int { bits: 64, signed: false }) => 3,
+        _ => 0,
+    }
+}
+
+fn length(program: &Program, ty: usize) -> bool {
+    match program.types.get(ty).map(|value| &value.kind) {
+        Some(TypeKind::Ref { inner, mutable: false }) => matches!(
+            program.types.get(*inner).map(|value| &value.kind),
+            Some(TypeKind::Slice { mutable: false, .. }) | Some(TypeKind::Str)),
+        _ => false,
+    }
+}
+
+fn owned_length(types: &[crate::ir::Type], ty: usize, parameter: bool) -> bool {
+    let actual = match types.get(ty).map(|value: &crate::ir::Type| &value.kind) {
+        Some(TypeKind::Ref { inner, mutable: true }) if parameter => *inner,
+        Some(TypeKind::Ref { .. }) => return false,
+        _ => ty,
+    };
+    let Some(value) = types.get(actual) else { return false; };
+    match &value.kind {
+        TypeKind::Vec { .. } => true,
+        TypeKind::Struct { fields, copy: false, .. }
+            if value.name == "$std::string::String" && fields.len() == 1usize
+                && fields[0].name == "bytes" => {
+            matches!(types.get(fields[0].ty).map(|value: &crate::ir::Type| &value.kind),
+                Some(TypeKind::Vec { inner }) if matches!(
+                    types.get(*inner).map(|value: &crate::ir::Type| &value.kind),
+                    Some(TypeKind::Int { bits: 8, signed: false })))
+        }
+        _ => false,
+    }
+}
+
+fn clause(program: &Program, function: &Function, value: &SpecClause, post: bool) -> Result<(), Diagnostic> {
+    if (!program.sources.is_empty() && value.file >= program.sources.len())
+        || (program.sources.is_empty() && value.file != 0)
+        || value.line == 0 || value.column == 0 {
+        return Err(error(value, "invalid specification source location"));
+    }
+    if value.nodes.is_empty() { return Err(error(value, "specification clause is empty")); }
+    let mut types: Vec<u8> = Vec::new();
+    for (at, node) in value.nodes.iter().enumerate() {
+        let ty = match node {
+            SpecOp::Bool(_) => 1,
+            SpecOp::Int(_) => 2,
+            SpecOp::Usize(_) => 3,
+            SpecOp::Param(index) => {
+                if *index >= function.params {
+                    return Err(error(value, "specification parameter is outside the function signature"));
+                }
+                let ty = scalar(program, function.locals[*index].ty);
+                if ty == 0 { return Err(error(value, "specification parameters must be bool, i64 or usize")); }
+                ty
+            }
+            SpecOp::ParamLen(index) => {
+                if *index >= function.params {
+                    return Err(error(value, "specification length parameter is outside the function signature"));
+                }
+                if !length(program, function.locals[*index].ty) {
+                    return Err(error(value, "specification length requires an immutable slice or str reference"));
+                }
+                3
+            }
+            SpecOp::ParamOwnedLen(index) => {
+                if *index >= function.params {
+                    return Err(error(value, "specification owned length parameter is outside the signature"));
+                }
+                if !owned_length(&program.types, function.locals[*index].ty, true) {
+                    return Err(error(value, "specification owned length requires an owned Vec/String or exclusive loan"));
+                }
+                3
+            }
+            SpecOp::ResultOwnedLen => {
+                if !post { return Err(error(value, "owned result length is postcondition-only")); }
+                if !owned_length(&program.types, function.result, false) {
+                    return Err(error(value, "specification owned result length requires an owned Vec/String"));
+                }
+                3
+            }
+            SpecOp::ResultLen => {
+                if !post { return Err(error(value, "result length is only available in a postcondition")); }
+                if !length(program, function.result) {
+                    return Err(error(value, "specification result length requires an immutable slice or str reference"));
+                }
+                3
+            }
+            SpecOp::Result => {
+                if !post { return Err(error(value, "result is only available in a postcondition")); }
+                let ty = scalar(program, function.result);
+                if ty == 0 { return Err(error(value, "specification result must be bool, i64 or usize")); }
+                ty
+            }
+            SpecOp::Not(input) => {
+                if *input >= at { return Err(error(value, "specification operands must precede their use")); }
+                if types[*input] != 1 { return Err(error(value, "specification ! requires bool")); }
+                1
+            }
+            SpecOp::Binary { op, left, right } => {
+                if *left >= at || *right >= at {
+                    return Err(error(value, "specification operands must precede their use"));
+                }
+                let numeric = |ty: u8| ty == 3 || ty == 4;
+                match op {
+                    BinaryOp::Add | BinaryOp::Sub => {
+                        if types[*left] != 3 || types[*right] != 3 {
+                            return Err(error(value, "specification arithmetic requires two usize operands"));
+                        }
+                        types.push(4);
+                        continue;
+                    }
+                    BinaryOp::And | BinaryOp::Or => {
+                        if types[*left] != 1 || types[*right] != 1 {
+                            return Err(error(value, "specification boolean operators require bool"));
+                        }
+                    }
+                    BinaryOp::Eq | BinaryOp::Ne => {
+                        if types[*left] != types[*right] && !(numeric(types[*left]) && numeric(types[*right])) {
+                            return Err(error(value, "specification equality requires matching scalar types"));
+                        }
+                    }
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                        if !((types[*left] == 2 && types[*right] == 2)
+                            || (numeric(types[*left]) && numeric(types[*right]))) {
+                            return Err(error(value, "specification ordering requires matching i64 or widened usize operands"));
+                        }
+                    }
+                    _ => return Err(error(value, "operator is outside the specification fragment")),
+                }
+                1
+            }
+        };
+        types.push(ty);
+    }
+    if types[types.len() - 1usize] != 1 {
+        return Err(error(value, "specification clause must produce bool"));
+    }
+    Ok(())
+}
+
+pub(super) fn check(program: &Program, function: &Function) -> Result<(), Diagnostic> {
+    for value in &function.requires { clause(program, function, value, false)?; }
+    for value in &function.ensures { clause(program, function, value, true)?; }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Bound { direction: BoundDirection, value: u64 }
+
+impl Bound {
+    fn holds(self, value: u64) -> bool {
+        match self.direction {
+            BoundDirection::Lower => value >= self.value,
+            BoundDirection::Upper => value <= self.value,
+        }
+    }
+}
+
+// The exact three-node graph specifies the question, never the evidence.
+fn bound_clause(clause: &SpecClause) -> Option<(&SpecOp, Bound)> {
+    if clause.nodes.len() != 3usize { return None; }
+    let SpecOp::Binary { op, left, right } = &clause.nodes[2] else { return None; };
+    let direction = match op {
+        BinaryOp::Ge => BoundDirection::Lower,
+        BinaryOp::Le => BoundDirection::Upper,
+        _ => return None,
+    };
+    let SpecOp::Usize(value) = &clause.nodes[*right] else { return None; };
+    Some((&clause.nodes[*left], Bound { direction, value: *value }))
+}
+
+fn result_bound(clause: &SpecClause) -> Option<Bound> {
+    let (SpecOp::Result, bound) = bound_clause(clause)? else { return None; };
+    Some(bound)
+}
+
+/// Only the checked-program boundary can supply the body. No asserted proof,
+/// caller, trait slot, source mapping, or precondition is evidence.
+pub(super) fn proved_result_bounds(checked: &crate::check::CheckedProgram, index: usize) -> Vec<ResultBoundProof> {
+    let function = &checked.program().functions[index];
+    let mut proved = Vec::new();
+    if !function.ensures.iter().any(|clause| result_bound(clause).is_some()) { return proved; }
+    let Some((minimum, maximum)) = super::spec_flow::unsigned_return_extrema(function) else { return proved; };
+    for (clause, predicate) in function.ensures.iter().enumerate() {
+        let Some(bound) = result_bound(predicate) else { continue; };
+        let established = match bound.direction {
+            BoundDirection::Lower => minimum,
+            BoundDirection::Upper => maximum,
+        };
+        if bound.holds(established) {
+            proved.push(ResultBoundProof { clause, direction: bound.direction, bound: bound.value, established });
+        }
+    }
+    proved
+}
+
+pub(super) fn parameter_bound(clause: &SpecClause) -> Option<(usize, Bound)> {
+    let (SpecOp::Param(parameter), bound) = bound_clause(clause)? else { return None; };
+    Some((*parameter, bound))
+}
+
+fn producer_proof(checked: &crate::check::CheckedProgram, producer: &Value, site: usize, bound: Bound)
+    -> Option<(u64, RequiresEvidence)> {
+    let (producer_site, established, evidence) = match producer {
+        Value::Literal { number, site } => (*site, *number as u64, RequiresEvidence::Literal { producer_site: *site }),
+        Value::Call { callee, site } => {
+            // Re-derive a sufficient ensures bound. Never trust a query or
+            // assume a successful runtime guard is an independent proof.
+            let mut best: Option<ResultBoundProof> = None;
+            for proof in proved_result_bounds(checked, *callee) {
+                let ensured = Bound { direction: proof.direction, value: proof.bound };
+                if proof.direction == bound.direction && bound.holds(proof.bound)
+                    && !best.as_ref().is_some_and(|previous: &ResultBoundProof| ensured.holds(previous.bound)) {
+                    best = Some(proof);
+                }
+            }
+            let proof = best?;
+            (*site, proof.bound, RequiresEvidence::ProvedResult { producer_site: *site, producer_clause: proof.clause })
+        }
+        _ => return None,
+    };
+    if producer_site < site && bound.holds(established) { Some((established, evidence)) } else { None }
+}
+
+pub(super) fn proved_call_requires(checked: &crate::check::CheckedProgram, index: usize) -> Vec<CallRequiresProof> {
+    let program = checked.program();
+    let caller = &program.functions[index];
+    let mut proved = Vec::new();
+    if !caller.body.iter().any(|instruction| {
+        if let Op::Call { function, .. } = &instruction.op {
+            program.functions[*function].requires.iter().any(|clause| parameter_bound(clause).is_some())
+        } else { false }
+    }) { return proved; }
+    for reachable in super::spec_flow::calls(program, caller) {
+        let site = reachable.site;
+        let Op::Call { function, args, .. } = &caller.body[site].op else { unreachable!() };
+        let callee = &program.functions[*function];
+        for (clause, predicate) in callee.requires.iter().enumerate() {
+            let Some((parameter, bound)) = parameter_bound(predicate) else { continue; };
+            if callee.locals[parameter].ty != crate::ir::U64 { continue; }
+            let arg = args[parameter];
+            let direct = match &reachable.arguments[parameter] {
+                Some(producer) => producer_proof(checked, producer, site, bound),
+                None => None,
+            };
+            let (established, evidence) = if let Some(proof) = direct { proof } else {
+                if bound.direction != BoundDirection::Lower { continue; }
+                let Some(minimum) = reachable.minima.get(&arg) else { continue; };
+                if !bound.holds(*minimum) { continue; }
+                (*minimum, RequiresEvidence::GuardRefinement)
+            };
+            proved.push(CallRequiresProof { site, callee: *function, clause,
+                parameter, direction: bound.direction, bound: bound.value, established, evidence });
+        }
+    }
+    proved
+}

@@ -1,0 +1,89 @@
+//! A review over two admitted whole programs. The graph includes types so
+//! nested representation and implicit cleanup edges share the same worklist.
+use super::verified::Fact;
+use crate::ir;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) struct Partition {
+    pub affected: Vec<String>,
+    pub unknown: Vec<String>,
+    pub unaffected: Vec<String>,
+}
+
+fn propagate(users: &[Vec<usize>], mut pending: Vec<usize>) -> Vec<bool> {
+    let mut marked = vec![false; users.len()];
+    while let Some(node) = pending.pop() {
+        if marked[node] { continue; }
+        marked[node] = true;
+        for caller in &users[node] { pending.push(*caller); }
+    }
+    marked
+}
+
+fn reach(program: &ir::Program, ids: &[String], types: &[String], changed: &BTreeSet<String>)
+    -> (Vec<bool>, Vec<bool>) {
+    let base = ids.len();
+    let mut users: Vec<Vec<usize>> = vec![Vec::new(); base + types.len()];
+    let mut roots = Vec::new();
+    let mut unresolved = Vec::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        if changed.contains(&ids[index]) { roots.push(index); }
+        users[base + function.result].push(index);
+        for local in &function.locals { users[base + local.ty].push(index); }
+        for instruction in &function.body {
+            match instruction.op {
+                ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } => users[function].push(index),
+                // An Invoke can consume a descriptor supplied by the caller.
+                // A Bind in this body does not identify that descriptor.
+                ir::Op::Invoke { .. } => unresolved.push(index),
+                _ => {}
+            }
+        }
+    }
+    for (index, ty) in program.types.iter().enumerate() {
+        if changed.contains(&format!("ir:type:{}", types[index])) { roots.push(base + index); }
+        for child in super::children(&ty.kind) { users[base + child].push(base + index); }
+        if matches!(ty.kind, ir::TypeKind::Dyn { .. })
+            && !program.dyn_witnesses.iter().any(|witness| witness.interface == index) {
+            unresolved.push(base + index);
+        }
+    }
+    for (ty, drop) in &program.destructors { users[*drop].push(base + *ty); }
+    // Charge every interface use for every checked witness, even a borrow
+    // that never invokes a slot. The payload edge includes structural drop.
+    for witness in &program.dyn_witnesses {
+        let owner = base + witness.interface;
+        users[base + witness.payload].push(owner);
+        for method in &witness.methods { users[*method].push(owner); }
+    }
+    (propagate(&users, roots), propagate(&users, unresolved))
+}
+
+pub(super) fn partition(old: &ir::Program, old_ids: &[String], old_types: &[String],
+    new: &ir::Program, new_ids: &[String], new_types: &[String], facts: &[Fact]) -> Partition {
+    let mut changed = BTreeSet::new();
+    for fact in facts { changed.insert(fact.identity.clone()); }
+    let mut prior = BTreeMap::new();
+    for (index, id) in old_ids.iter().enumerate() { prior.insert(id.clone(), index); }
+    // The local body digest can equate two same-shaped locals whose nominal
+    // types have different cleanup. A change of use is itself a dependency edit.
+    for (index, id) in new_ids.iter().enumerate() {
+        let Some(before) = prior.get(id) else { continue; };
+        let left = &old.functions[*before];
+        let right = &new.functions[index];
+        if old_types[left.result] != new_types[right.result] || left.locals.len() != right.locals.len()
+            || left.locals.iter().enumerate().any(|(at, local)| old_types[local.ty] != new_types[right.locals[at].ty]) {
+            changed.insert(id.clone());
+        }
+    }
+    let (removed, old_unknown) = reach(old, old_ids, old_types, &changed);
+    let (affected, unknown) = reach(new, new_ids, new_types, &changed);
+    let mut out = Partition { affected: Vec::new(), unknown: Vec::new(), unaffected: Vec::new() };
+    for (index, id) in new_ids.iter().enumerate() {
+        let Some(before) = prior.get(id) else { out.affected.push(id.clone()); continue; };
+        if affected[index] || removed[*before] { out.affected.push(id.clone()); }
+        else if unknown[index] || old_unknown[*before] { out.unknown.push(id.clone()); }
+        else { out.unaffected.push(id.clone()); }
+    }
+    out
+}

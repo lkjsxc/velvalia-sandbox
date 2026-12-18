@@ -1,0 +1,227 @@
+//! Whole-program helper selection and ordered demand during native emission.
+use crate::ir::{self, IntrinsicOp, Op, Program, TypeKind};
+use std::collections::BinaryHeap;
+
+// These bit numbers are serialized in unit objects.
+pub(super) const LISTENER: u64 = 1u64 << 0u32;
+pub(super) const CONNECTOR: u64 = 1u64 << 1u32;
+pub(super) const READINESS: u64 = 1u64 << 2u32;
+pub(super) const STOP: u64 = 1u64 << 3u32;
+pub(super) const ENTROPY: u64 = 1u64 << 4u32;
+pub(super) const WALL: u64 = 1u64 << 5u32;
+pub(super) const NANO: u64 = 1u64 << 6u32;
+pub(super) const LOCK: u64 = 1u64 << 7u32;
+pub(super) const ENVIRONMENT: u64 = 1u64 << 8u32;
+pub(super) const FOREIGN: u64 = 1u64 << 9u32;
+pub(super) const PRIVATE: u64 = 1u64 << 10u32;
+pub(super) const CHILD_STOP: u64 = 1u64 << 11u32;
+pub(super) const NONBLOCKING: u64 = 1u64 << 12u32;
+pub(super) const STORAGE: u64 = 1u64 << 13u32;
+pub(super) const NODELAY: u64 = 1u64 << 14u32;
+pub(super) const WORKERS: u64 = 1u64 << 15u32;
+pub(super) const REGION: u64 = 1u64 << 16u32;
+pub(super) const CONNECT_DEADLINE: u64 = 1u64 << 17u32;
+pub(super) const UNIX: u64 = 1u64 << 18u32;
+pub(super) const IMAGE_DATA: u64 = 1u64 << 19u32;
+pub(super) const PIPE: u64 = 1u64 << 20u32;
+pub(super) const UNIX_LISTEN: u64 = 1u64 << 21u32;
+
+pub(super) struct Features {
+    pub flags: u64,
+    pub image_ref_body: Vec<bool>,
+}
+
+// Include unused types and unreachable functions. Neither helper selection
+// nor fragment eligibility depends on the order of body discovery.
+pub(super) fn census(program: &Program) -> Features {
+    let mut flags = 0u64;
+    for ty in &program.types {
+        flags |= match ty.kind {
+            TypeKind::Connector => CONNECTOR,
+            TypeKind::Readiness => READINESS,
+            TypeKind::Stop => STOP,
+            TypeKind::Environment => ENVIRONMENT,
+            TypeKind::ForeignSession => FOREIGN,
+            TypeKind::Image => WORKERS | REGION,
+            TypeKind::Channel | TypeKind::Worker => WORKERS,
+            TypeKind::ReadRegion => REGION,
+            _ => 0u64,
+        };
+    }
+    let mut image_ref_body = vec![false; program.functions.len()];
+    for (index, function) in program.functions.iter().enumerate() {
+        for instruction in &function.body {
+            if matches!(instruction.op, Op::ImageRef { .. }) {
+                flags |= IMAGE_DATA;
+                image_ref_body[index] = true;
+            }
+            if let Op::Intrinsic { name, .. } = instruction.op {
+                flags |= match name {
+                    IntrinsicOp::WorldListen => LISTENER,
+                    IntrinsicOp::WorldPipe => PIPE,
+                    IntrinsicOp::WorldUnixListen => UNIX_LISTEN,
+                    IntrinsicOp::WorldUnixConnect | IntrinsicOp::DirectoryUnixConnect | IntrinsicOp::FileSendMessage | IntrinsicOp::FileReceiveMessage => UNIX,
+                    IntrinsicOp::EntropyFill => ENTROPY,
+                    IntrinsicOp::ClockUnixSeconds => WALL,
+                    IntrinsicOp::ClockUnixNanoseconds => NANO,
+                    IntrinsicOp::FileLockWait => LOCK | STORAGE,
+                    IntrinsicOp::ForeignRun | IntrinsicOp::ForeignImage | IntrinsicOp::ForeignStart
+                        | IntrinsicOp::ForeignExchange | IntrinsicOp::ForeignFinish => FOREIGN,
+                    IntrinsicOp::FileSetPrivate => PRIVATE,
+                    IntrinsicOp::ChildRequestStop => CHILD_STOP,
+                    IntrinsicOp::FileSetNonblocking | IntrinsicOp::ListenerSetNonblocking => NONBLOCKING,
+                    IntrinsicOp::DirectoryCreateNew | IntrinsicOp::DirectoryCreatePrivate | IntrinsicOp::DirectoryOpenAppend
+                        | IntrinsicOp::DirectorySync | IntrinsicOp::FileSync | IntrinsicOp::FileTruncate
+                        | IntrinsicOp::FileLockExclusive | IntrinsicOp::ReadDirectoryOpen | IntrinsicOp::DirectoryOpenRegular
+                        | IntrinsicOp::FileSeek | IntrinsicOp::FileModifiedNanoseconds => STORAGE,
+                    IntrinsicOp::ListenerAcceptNoDelay => NODELAY,
+                    IntrinsicOp::ConnectorConnectDeadline => CONNECT_DEADLINE,
+                    _ => 0u64,
+                };
+            }
+        }
+    }
+    Features { flags, image_ref_body }
+}
+
+pub(super) fn grant_flags(grant: &ir::EntryGrant) -> u64 {
+    match grant {
+        ir::EntryGrant::Listener(_) => LISTENER,
+        ir::EntryGrant::DirectoryEnvironment(_) | ir::EntryGrant::ReadDirectoryEnvironment(_) => ENVIRONMENT,
+        ir::EntryGrant::UnixStreamEnvironment(_) => ENVIRONMENT | UNIX,
+        ir::EntryGrant::UnixStream(_) | ir::EntryGrant::UnixStreamEnvironmentValue(_, _) => UNIX,
+        ir::EntryGrant::ForeignCommand(_) | ir::EntryGrant::NullDevice => FOREIGN,
+        _ => 0u64,
+    }
+}
+
+// Both routes emit storage helpers for Unix. Only explicit storage use adds
+// storage profile symbols in a direct image, so normalize only unit flags.
+pub(super) fn unit_flags(flags: u64) -> u64 {
+    if flags & UNIX != 0u64 { flags | STORAGE } else { flags }
+}
+
+const REQUIRED: u8 = 1;
+const EMITTED: u8 = 2;
+
+pub(super) enum Work {
+    Function(usize),
+    Drop(usize),
+}
+
+pub(super) enum Fixed {
+    Unit,
+    RuntimeSupport,
+    RuntimeTail,
+    Firmware,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Program,
+    FixedThenDrops,
+    FixedOnly,
+    Drops,
+    Finished,
+}
+
+pub(super) struct Demand {
+    functions: Vec<u8>,
+    drops: Vec<u8>,
+    stage: Stage,
+    pending: BinaryHeap<(usize, usize)>,
+    wave: usize,
+    cursor: usize,
+}
+
+impl Demand {
+    fn new(program: &Program, stage: Stage, initial: u8) -> Self {
+        Self {
+            functions: vec![initial; program.functions.len()],
+            drops: vec![0u8; program.types.len()],
+            stage,
+            pending: BinaryHeap::new(),
+            wave: 0,
+            cursor: 0,
+        }
+    }
+
+    pub(super) fn direct(program: &Program, entry: usize, runtime_model: bool) -> Self {
+        let mut demand = Self::new(program, Stage::Program, 0);
+        if runtime_model {
+            for index in 0..program.functions.len() { demand.require_function(index); }
+        } else {
+            demand.require_function(entry);
+        }
+        demand
+    }
+
+    // Unit imports are never emitted here. Only the two unit routes follow
+    // the fixed list with a drop drain. Runtime functions start required.
+    pub(super) fn fixed(program: &Program, route: Fixed) -> Self {
+        match route {
+            Fixed::Unit => Self::new(program, Stage::FixedThenDrops, 0),
+            Fixed::RuntimeSupport => Self::new(program, Stage::FixedThenDrops, REQUIRED),
+            Fixed::RuntimeTail => Self::new(program, Stage::FixedOnly, REQUIRED),
+            Fixed::Firmware => Self::new(program, Stage::FixedOnly, 0),
+        }
+    }
+
+    pub(super) fn begin_fixed_function(&mut self, index: usize) {
+        assert!(matches!(self.stage, Stage::FixedThenDrops | Stage::FixedOnly));
+        self.functions[index] |= EMITTED;
+    }
+
+    pub(super) fn finish_fixed_functions(&mut self) {
+        self.stage = match self.stage {
+            Stage::FixedThenDrops => Stage::Drops,
+            Stage::FixedOnly => Stage::Finished,
+            _ => unreachable!(),
+        };
+    }
+
+    // One sweep visits all function slots followed by all drop slots.
+    // An edge back across the cursor first becomes eligible next wave.
+    // Later discoveries cannot move a queued slot earlier. Complement both
+    // fields so the library max-heap returns the first future visit.
+    fn schedule(&mut self, slot: usize) {
+        let wave = if slot < self.cursor { self.wave.checked_add(1).unwrap() } else { self.wave };
+        self.pending.push((!wave, !slot));
+    }
+
+    pub(super) fn require_function(&mut self, index: usize) {
+        let state = self.functions[index];
+        self.functions[index] = state | REQUIRED;
+        if state == 0 && matches!(self.stage, Stage::Program) {
+            self.schedule(index);
+        }
+    }
+
+    pub(super) fn require_drop(&mut self, ty: usize) {
+        let state = self.drops[ty];
+        self.drops[ty] = state | REQUIRED;
+        if state == 0 && !matches!(self.stage, Stage::FixedOnly) {
+            let slot = self.functions.len().checked_add(ty).unwrap();
+            self.schedule(slot);
+        }
+    }
+
+    pub(super) fn next(&mut self) -> Option<Work> {
+        assert!(matches!(self.stage, Stage::Program | Stage::Drops));
+        let Some((wave, slot)) = self.pending.pop() else {
+            self.stage = Stage::Finished;
+            return None;
+        };
+        self.wave = !wave;
+        let slot = !slot;
+        self.cursor = slot.checked_add(1).unwrap();
+        if slot < self.functions.len() {
+            self.functions[slot] |= EMITTED;
+            Some(Work::Function(slot))
+        } else {
+            let ty = slot - self.functions.len();
+            self.drops[ty] |= EMITTED;
+            Some(Work::Drop(ty))
+        }
+    }
+}

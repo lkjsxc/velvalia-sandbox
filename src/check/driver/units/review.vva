@@ -1,0 +1,216 @@
+//! Review-only evidence. The producer authenticates this separate payload after
+//! unit admission; exact interface encoding, store keys and linker stay intact.
+use super::*;
+use crate::ir_binary;
+use crate::meaning::certificate_names::Names;
+use crate::check::units::ReviewIdentity;
+
+pub(super) const NAMESPACE: &str = "unit-review-roles-1";
+
+pub(super) struct Evidence {
+    // Empty role means an opaque implementation-only binding, not retained
+    // through a template. Such a binding does not belong to the review header.
+    pub roles: BTreeMap<String, String>,
+    pub graph: String,
+}
+fn assign(index: usize, private: &[bool], roles: &mut [String], order: &mut Vec<usize>) {
+    if private[index] && roles[index].is_empty() {
+        roles[index] = format!("$review-private:{}", order.len());
+        order.push(index);
+    }
+}
+impl Evidence {
+    pub fn derive(unit: &CheckedUnit, source: crate::units::ReviewSource) -> Result<Self, String> {
+        let program = unit.program();
+        let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
+        let mut private: Vec<bool> = Vec::new();
+        for (index, function) in program.functions.iter().enumerate() {
+            by_name.insert(function.name.clone(), index);
+            private.push(source.private.contains(&function.name) && !unit.imported(index));
+        }
+        let mut roles = vec![String::new(); program.functions.len()];
+        let mut order: Vec<usize> = Vec::new();
+        let mut graph = b"velvalia-unit-private-role-1\0"[..].to_vec();
+        store::push_word(&mut graph, source.references.len());
+        for (owner, name) in &source.references {
+            let index = *by_name.get(name).ok_or_else(|| problem("retained template helper is absent from admitted unit"))?;
+            if !private[index] || !unit.exported(index) {
+                return Err(problem("retained template helper has no defining checked binding"));
+            }
+            assign(index, &private, &mut roles, &mut order);
+            store::push_bytes(&mut graph, owner.as_bytes());
+            store::push_bytes(&mut graph, roles[index].as_bytes());
+        }
+        // A root's body references checked IDs, not source spelling. Preserve
+        // aliasing, order and cycles of private Call/Bind edges by first visit.
+        let mut at = 0usize;
+        while at < order.len() {
+            let function = &program.functions[order[at]];
+            for instruction in &function.body {
+                if let ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } = instruction.op {
+                    assign(function, &private, &mut roles, &mut order);
+                }
+            }
+            for witness in crate::meaning::dynamic_witnesses(program, function) {
+                let witness = &program.dyn_witnesses[witness];
+                for method in &witness.methods { assign(*method, &private, &mut roles, &mut order); }
+                if let Some(drop) = witness.drop { assign(drop, &private, &mut roles, &mut order); }
+            }
+            at += 1usize;
+        }
+        if !order.is_empty() {
+            let bodies = crate::meaning::verified::unit_review_bodies(unit, &roles, &order);
+            for body in bodies { store::push_bytes(&mut graph, body.as_bytes()); }
+        }
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        for (index, function) in program.functions.iter().enumerate() {
+            if private[index] && unit.exported(index) {
+                names.insert(function.name.clone(), roles[index].clone());
+            }
+        }
+        Ok(Self { roles: names, graph: sha256::hex_digest(&graph) })
+    }
+    pub fn encode(&self, interface: &Interface) -> Vec<u8> {
+        let mut out = Vec::new();
+        store::push_bytes(&mut out, interface.identity().as_bytes());
+        store::push_bytes(&mut out, self.graph.as_bytes());
+        store::push_word(&mut out, self.roles.len());
+        for (name, role) in &self.roles {
+            store::push_bytes(&mut out, name.as_bytes());
+            store::push_bytes(&mut out, role.as_bytes());
+        }
+        out
+    }
+    pub fn decode(interface: &Interface, bytes: &[u8]) -> Option<Self> {
+        let mut reader = store::Reader::new(bytes);
+        if reader.text()?.as_str() != interface.identity() { return None; }
+        let graph = reader.text()?;
+        if graph.len() != 64usize { return None; }
+        let count = reader.word()?;
+        if count > interface.program().functions.len() { return None; }
+        let mut roles: BTreeMap<String, String> = BTreeMap::new();
+        let mut unique: BTreeSet<String> = BTreeSet::new();
+        for _ in 0usize..count {
+            let name = reader.text()?;
+            let role = reader.text()?;
+            let mut selected = None;
+            for (index, function) in interface.program().functions.iter().enumerate() {
+                if function.name.as_str() == name.as_str() { selected = Some(index); break; }
+            }
+            let index = selected?;
+            if !interface.defined(index) || (!role.is_empty() && !unique.insert(role.clone()))
+                || roles.insert(name, role).is_some() { return None; }
+        }
+        if !reader.done() { return None; }
+        Some(Self { roles, graph })
+    }
+    pub fn identity(&self, interface: &Interface, dependencies: &BTreeMap<String, (String, ReviewIdentity)>)
+        -> Result<ReviewIdentity, String> {
+        interface.review_identity(dependencies, &self.roles, &self.graph).map_err(|error| problem(&error.message))
+    }
+}
+
+// Independently checked local bodies and the actual conservative authority
+// rows. The receipt is separate from the interface and never grants admission
+// or native emission. The store authenticates producer, unit key and payload.
+pub(super) const BODY_NAMESPACE: &str = "unit-review-bodies-3";
+
+pub(super) struct Body {
+    pub program: ir::Program,
+    pub local: Vec<bool>,
+    pub operations: Vec<Vec<String>>,
+    pub origins: Names,
+}
+pub(super) struct Claim {
+    pub key: String,
+    pub exact: String,
+    pub interface: String,
+    pub body: String,
+    pub local_meaning: String,
+    pub projection: String,
+    pub dependencies: Vec<String>,
+    pub count: usize,
+}
+fn claim(record: &Record, interface: &Interface, count: usize, exact: String, local_meaning: String) -> Claim {
+    let mut dependencies = Vec::new();
+    for dependency in &record.dependencies { dependencies.push(dependency.name.clone()); }
+    Claim { key: Interface::store_key(&record.name, &record.input, &record.dependencies),
+        exact, interface: interface.identity().to_string(), body: interface.body_identity().to_string(),
+        local_meaning, projection: record.projection.clone(), dependencies, count }
+}
+pub(super) fn publish_body(store: &mut store::Store, record: &Record, unit: &CheckedUnit, origins: Option<Names>) -> Claim {
+    let mut count = 0usize;
+    for index in 0usize..unit.program().functions.len() { if !unit.imported(index) { count += 1usize; } }
+    let interface = unit.interface();
+    let mut bytes = Vec::new();
+    store::push_bytes(&mut bytes, interface.identity().as_bytes());
+    store::push_bytes(&mut bytes, interface.body_identity().as_bytes());
+    store::push_word(&mut bytes, count);
+    let mut meaning = crate::meaning::unit_review_projection(unit.program());
+    store::push_word(&mut meaning, unit.program().functions.len());
+    for index in 0usize..unit.program().functions.len() {
+        store::push_word(&mut meaning, (!unit.imported(index)) as usize);
+        strings(&mut meaning, &unit.operations()[index]);
+    }
+    if let Some(names) = &origins {
+        strings(&mut meaning, &names.functions);
+        strings(&mut meaning, &names.types);
+    }
+    let local_meaning = sha256::hex_digest(&meaning);
+    store::push_bytes(&mut bytes, local_meaning.as_bytes());
+    store::push_word(&mut bytes, origins.is_some() as usize);
+    store::push_word(&mut bytes, unit.program().functions.len());
+    for index in 0usize..unit.program().functions.len() {
+        store::push_word(&mut bytes, (!unit.imported(index)) as usize);
+        strings(&mut bytes, &unit.operations()[index]);
+    }
+    if let Some(names) = origins {
+        strings(&mut bytes, &names.functions);
+        strings(&mut bytes, &names.types);
+        strings(&mut bytes, &names.display);
+    }
+    store::push_bytes(&mut bytes, &ir_binary::write(unit.program()));
+    let result = claim(record, interface, count, sha256::hex_digest(&bytes), local_meaning);
+    store.put(BODY_NAMESPACE, &result.key, &bytes);
+    result
+}
+pub(super) fn selected_body(store: &mut store::Store, record: &Record, interface: &Interface) -> Option<Claim> {
+    let key = Interface::store_key(&record.name, &record.input, &record.dependencies);
+    let bytes = store.get(BODY_NAMESPACE, &key)?;
+    let mut reader = store::Reader::new(&bytes);
+    if reader.text()?.as_str() != interface.identity() || reader.text()?.as_str() != interface.body_identity() { return None; }
+    let count = reader.word()?;
+    let local_meaning = reader.text()?;
+    if local_meaning.len() != 64usize || reader.word()? != 1usize || count > reader.word()? { return None; }
+    Some(claim(record, interface, count, sha256::hex_digest(&bytes), local_meaning))
+}
+impl Body {
+    pub fn open(store: &mut store::Store, claim: &Claim) -> Option<Self> {
+        let bytes = store.get(BODY_NAMESPACE, &claim.key)?;
+        if sha256::hex_digest(&bytes) != claim.exact { return None; }
+        let mut reader = store::Reader::new(&bytes);
+        if reader.text()? != claim.interface || reader.text()? != claim.body { return None; }
+        if reader.word()? != claim.count || reader.text()? != claim.local_meaning || reader.word()? != 1usize { return None; }
+        let count = reader.word()?;
+        if count > bytes.len() / 16usize { return None; }
+        let mut local = Vec::new();
+        let mut operations = Vec::new();
+        let mut defined = 0usize;
+        for _ in 0usize..count {
+            let flag = reader.word()?;
+            if flag > 1usize { return None; }
+            defined += flag;
+            local.push(flag == 1usize);
+            operations.push(read_strings(&mut reader, bytes.len())?);
+        }
+        if defined != claim.count { return None; }
+        let functions = read_strings(&mut reader, bytes.len())?;
+        let types = read_strings(&mut reader, bytes.len())?;
+        let display = read_strings(&mut reader, bytes.len())?;
+        let encoded = reader.bytes()?;
+        if !reader.done() || sha256::hex_digest(&encoded) != claim.body { return None; }
+        let program = ir_binary::read(&encoded)?;
+        if program.functions.len() != count || functions.len() != count || display.len() != count || types.len() != program.types.len() { return None; }
+        Some(Self { program, local, operations, origins: Names { functions, types, display } })
+    }
+}

@@ -1,0 +1,338 @@
+//! Conservative authority summaries. All local operations are included, even
+//! in unreachable text; importing a summary cannot hide an effect.
+use crate::ir::{Program, TypeKind, Op};
+use std::collections::BTreeSet;
+
+pub(crate) fn cleanup(
+    program: &Program, _owned: &[bool], first: usize, calls: &mut BTreeSet<usize>,
+    operations: &mut BTreeSet<String>,
+) {
+    let mut pending = vec![first];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        for (owner, function) in &program.destructors {
+            if *owner == ty { calls.insert(*function); }
+        }
+        let name = match &program.types[ty].kind {
+            TypeKind::File | TypeKind::ReadFile => "file_close",
+            TypeKind::Directory | TypeKind::ReadDirectory => "directory_close",
+            TypeKind::Image => "image_close",
+            TypeKind::Channel => "channel_close",
+            TypeKind::Worker => "worker_kill_reap_close",
+            TypeKind::ReadRegion => "read_region_unmap_close",
+            TypeKind::ForeignCommand => "foreign_command_close",
+            TypeKind::ForeignSession => "foreign_session_kill_reap_close",
+            TypeKind::NullDevice => "null_device_close",
+            TypeKind::Listener => "listener_close",
+            TypeKind::Readiness => "readiness_close",
+            TypeKind::Stop => "stop_close",
+            TypeKind::Child => {
+                operations.insert("child_terminate".to_string());
+                "child_wait"
+            }
+            _ => "",
+        };
+        if !name.is_empty() { operations.insert(name.to_string()); }
+        match &program.types[ty].kind {
+            TypeKind::Struct { fields, .. } => {
+                for field in fields { pending.push(field.ty); }
+            }
+            TypeKind::Enum { variants, .. } => {
+                for variant in variants { for field in &variant.fields { pending.push(field.ty); } }
+            }
+            TypeKind::Array { inner, len } => { if *len != 0 { pending.push(*inner); } }
+            TypeKind::Vec { inner } | TypeKind::Box { inner }
+            | TypeKind::Cell { inner } | TypeKind::RefCell { inner } => { pending.push(*inner); }
+            TypeKind::Dyn { drop_authority, .. } => {
+                // An owning erased value is checked against this interface,
+                // including in a consumer unit with no concrete witness.
+                for operation in drop_authority { operations.insert(operation.clone()); }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collect local operations and edges once, for derivation and refusal paths.
+fn local(program: &Program, owned: &[bool], index: usize) -> (BTreeSet<String>, BTreeSet<usize>) {
+    let function = &program.functions[index];
+    let mut operations = BTreeSet::new();
+    let mut calls = BTreeSet::new();
+    for instruction in &function.body {
+        match &instruction.op {
+            Op::Call { function, .. } => { calls.insert(*function); }
+            // Construction proves containment without executing the target.
+            Op::Invoke { callee, .. } => {
+                if let TypeKind::Ref { inner, .. } = program.types[function.locals[*callee].ty].kind {
+                    if let TypeKind::Function { authority, .. } = &program.types[inner].kind {
+                        for operation in authority { operations.insert(operation.clone()); }
+                    }
+                }
+            }
+            Op::DynCall { callee, slot, .. } => {
+                if let TypeKind::Ref { inner, .. } = program.types[function.locals[*callee].ty].kind {
+                    if let TypeKind::Dyn { slots, .. } = &program.types[inner].kind {
+                        for operation in &slots[*slot].authority { operations.insert(operation.clone()); }
+                    }
+                }
+            }
+            Op::Intrinsic { name, .. } => { operations.insert(name.as_str().to_string()); }
+            Op::Drop { place } | Op::DropIf { place } => {
+                let ty = super::super::place_type(&program.types, function, place)
+                    .expect("checked drop has a type");
+                cleanup(program, owned, ty, &mut calls, &mut operations);
+            }
+            _ => {}
+        }
+    }
+    (operations, calls)
+}
+pub(crate) fn derive(
+    program: &Program, imported: &[bool], known: Vec<Vec<String>>,
+) -> Vec<Vec<String>> {
+    let owned = program.owned_dyn_witnesses();
+    let mut operations = Vec::new();
+    let mut callers: Vec<Vec<usize>> = Vec::new();
+    let mut pending = BTreeSet::new();
+    for values in known {
+        let mut set = BTreeSet::new();
+        for value in values { set.insert(value); }
+        operations.push(set);
+        callers.push(Vec::new());
+    }
+    for index in 0usize..program.functions.len() {
+        if !imported[index] {
+            let (direct, calls) = local(program, &owned, index);
+            for operation in direct { operations[index].insert(operation); }
+            for called in calls { callers[called].push(index); }
+        }
+        pending.insert(index);
+    }
+    while let Some(called) = pending.pop_first() {
+        let inherited = match &program.functions[called].authority {
+            Some(bound) => {
+                // Charge the declared host contract even when today's body
+                // uses less; retain non-host intrinsics for existing consumers.
+                let mut values: BTreeSet<String> = BTreeSet::new();
+                for operation in &operations[called] {
+                    if !crate::ir::authority_operation(operation) { values.insert(operation.clone()); }
+                }
+                for operation in &bound.operations { values.insert(operation.clone()); }
+                values
+            }
+            None => operations[called].clone(),
+        };
+        for caller in &callers[called] {
+            let mut changed = false;
+            for operation in &inherited { changed |= operations[*caller].insert(operation.clone()); }
+            if changed { pending.insert(*caller); }
+        }
+    }
+    let mut result = Vec::new();
+    for set in operations {
+        let mut row = Vec::new();
+        for value in set { row.push(value); }
+        result.push(row);
+    }
+    result
+}
+/// Export host promises only after the actual rows pass containment checking.
+/// Non-host intrinsics remain exact conservative facts for computation policy;
+/// hiding them from interface identity would allow stale dependent policy proofs.
+pub(super) fn contracts(program: &Program, operations: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let mut result = Vec::new();
+    for (index, row) in operations.into_iter().enumerate() {
+        if let Some(bound) = &program.functions[index].authority {
+            let mut contract = BTreeSet::new();
+            for operation in row {
+                if !crate::ir::authority_operation(&operation) { contract.insert(operation); }
+            }
+            for operation in &bound.operations { contract.insert(operation.clone()); }
+            let mut row = Vec::new();
+            for operation in contract { row.push(operation); }
+            result.push(row);
+        } else { result.push(row); }
+    }
+    result
+}
+/// A construction proves the same effective contract that a direct call uses.
+pub(crate) fn call_exceeds(
+    function: &crate::ir::Function, operations: &[String], allowed: &[String],
+) -> Option<String> {
+    let actual: &[String] = match &function.authority { Some(bound) => &bound.operations, None => operations };
+    for operation in actual {
+        if crate::ir::authority_operation(operation) && !allowed.contains(operation) {
+            return Some(operation.clone());
+        }
+    }
+    None
+}
+fn set_problem(operations: &[String]) -> Option<String> {
+    for index in 0usize..operations.len() {
+        let operation = &operations[index];
+        if !crate::ir::authority_operation(operation) {
+            return Some(format!("unknown authority operation {operation}"));
+        }
+        if index != 0usize && operation.as_str() <= operations[index - 1usize].as_str() {
+            return Some("authority operations must be sorted and distinct".to_string());
+        }
+    }
+    None
+}
+pub(crate) fn validate_set(operations: &[String]) -> Result<(), crate::diagnostic::Diagnostic> {
+    if let Some(message) = set_problem(operations) {
+        return Err(super::super::error(1, "E_AUTHORITY", &message));
+    }
+    Ok(())
+}
+fn problem(bound: &crate::ir::AuthorityCeiling, message: &str) -> crate::diagnostic::Diagnostic {
+    crate::diagnostic::Diagnostic::new(crate::diagnostic::Span { file: bound.file,
+        start: 0, end: 0, line: bound.line, column: bound.column }, "E_AUTHORITY", message)
+}
+pub(crate) fn validate(program: &Program) -> Result<(), crate::diagnostic::Diagnostic> {
+    for ty in &program.types {
+        match &ty.kind {
+            TypeKind::Function { authority, .. } => validate_set(authority)?,
+            TypeKind::Dyn { slots, drop_authority } => {
+                validate_set(drop_authority)?;
+                for slot in slots { validate_set(&slot.authority)?; }
+            }
+            _ => {}
+        }
+    }
+    for function in &program.functions {
+        if let Some(bound) = &function.authority {
+            if bound.line == 0 || bound.column == 0
+                || !program.sources.is_empty() && bound.file >= program.sources.len() {
+                return Err(problem(bound, "invalid authority diagnostic location"));
+            }
+            if let Some(message) = set_problem(&bound.operations) { return Err(problem(bound, &message)); }
+        }
+    }
+    Ok(())
+}
+fn interface_terminal(program: &Program, index: usize, operation: &str) -> Option<String> {
+    let function = &program.functions[index];
+    for instruction in &function.body {
+        let label = match &instruction.op {
+            Op::Invoke { callee, .. } => {
+                let TypeKind::Ref { inner, .. } = program.types[function.locals[*callee].ty].kind else { unreachable!() };
+                let TypeKind::Function { authority, .. } = &program.types[inner].kind else { unreachable!() };
+                if authority.iter().any(|name| name == operation) { "borrowed callable contract".to_string() }
+                else { String::new() }
+            }
+            Op::DynCall { callee, slot, .. } => {
+                let TypeKind::Ref { inner, .. } = program.types[function.locals[*callee].ty].kind else { unreachable!() };
+                let TypeKind::Dyn { slots, .. } = &program.types[inner].kind else { unreachable!() };
+                if slots[*slot].authority.iter().any(|name| name == operation) {
+                    format!("dynamic slot {} contract", slots[*slot].name)
+                } else { String::new() }
+            }
+            Op::Drop { place } | Op::DropIf { place } => {
+                let first = super::super::place_type(&program.types, function, place).expect("checked cleanup place");
+                let mut pending = vec![first];
+                let mut seen = BTreeSet::new();
+                let mut found = String::new();
+                while let Some(ty) = pending.pop() {
+                    if !seen.insert(ty) { continue; }
+                    match &program.types[ty].kind {
+                        TypeKind::Dyn { drop_authority, .. } => {
+                            if drop_authority.iter().any(|name| name == operation) {
+                                found = "dynamic payload drop contract".to_string(); break;
+                            }
+                        }
+                        TypeKind::Struct { fields, .. } => { for field in fields { pending.push(field.ty); } }
+                        TypeKind::Enum { variants, .. } => { for variant in variants { for field in &variant.fields { pending.push(field.ty); } } }
+                        TypeKind::Array { inner, len } => { if *len != 0usize { pending.push(*inner); } }
+                        TypeKind::Vec { inner } | TypeKind::Box { inner }
+                        | TypeKind::Cell { inner } | TypeKind::RefCell { inner } => pending.push(*inner),
+                        _ => {}
+                    }
+                }
+                found
+            }
+            _ => String::new(),
+        };
+        if !label.is_empty() { return Some(format!("{label} at {}:{}", instruction.line, instruction.column)); }
+    }
+    None
+}
+fn path(program: &Program, imported: &[bool], summaries: &[Vec<String>], root: usize, operation: &str) -> String {
+    let owned = program.owned_dyn_witnesses();
+    let mut queue = vec![root];
+    let mut parents = vec![None; program.functions.len()];
+    let mut seen = vec![false; program.functions.len()];
+    seen[root] = true;
+    let mut at = 0usize;
+    while at < queue.len() {
+        let index = queue[at]; at += 1usize;
+        let (direct, calls) = local(program, &owned, index);
+        let declared = index != root && program.functions[index].authority.as_ref()
+            .is_some_and(|bound| bound.operations.iter().any(|name| name == operation));
+        if declared || imported[index] || direct.contains(&operation.to_string()) {
+            let mut reverse = vec![index];
+            let mut cursor = index;
+            while let Some(parent) = parents[cursor] { reverse.push(parent); cursor = parent; }
+            let mut result = String::new();
+            while let Some(function) = reverse.pop() {
+                if !result.is_empty() { result.push_str(" -> "); }
+                result.push_str(&program.functions[function].name);
+            }
+            if imported[index] && declared { result.push_str(" (authenticated import; declared ceiling)"); }
+            else if imported[index] { result.push_str(" (authenticated import)"); }
+            else if declared { result.push_str(" (declared ceiling)"); }
+            else if let Some(terminal) = interface_terminal(program, index, operation) {
+                result.push_str(" ("); result.push_str(&terminal); result.push_str(")");
+            }
+            result.push_str(" -> "); result.push_str(operation);
+            return result;
+        }
+        for called in calls {
+            let reaches = match &program.functions[called].authority {
+                Some(bound) => bound.operations.iter().any(|name| name == operation),
+                None => summaries[called].iter().any(|name| name == operation),
+            };
+            if !seen[called] && reaches {
+                seen[called] = true; parents[called] = Some(index); queue.push(called);
+            }
+        }
+    }
+    unreachable!()
+}
+pub(crate) fn check(program: &Program, imported: &[bool], summaries: &[Vec<String>]) -> Result<(), crate::diagnostic::Diagnostic> {
+    for index in 0usize..program.functions.len() {
+        let function = &program.functions[index];
+        if let Some(bound) = &function.authority {
+            for operation in &summaries[index] {
+                if crate::ir::authority_operation(operation) && !bound.operations.contains(operation) {
+                    return Err(problem(bound, &format!("function {} exceeds declared authority: {}; call path: {}",
+                        function.name, operation, path(program, imported, summaries, index, operation))));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+/// Fact contents shared by whole-program queries and independently checked interfaces.
+pub(crate) fn describe(function: &crate::ir::Function, operations: &[String]) -> String {
+    let mut effects = String::new();
+    for operation in operations {
+        if crate::ir::authority_operation(operation) {
+            if !effects.is_empty() { effects.push(','); }
+            effects.push_str(operation);
+        }
+    }
+    let declared = match &function.authority {
+        None => "unbounded".to_string(),
+        Some(bound) => {
+            let mut names = String::new();
+            for operation in &bound.operations {
+                if !names.is_empty() { names.push(','); }
+                names.push_str(operation);
+            }
+            format!("\"{names}\"")
+        }
+    };
+    format!("reachable-effects=\"{effects}\" declared-bound={declared} ownership-cleanup=included")
+}

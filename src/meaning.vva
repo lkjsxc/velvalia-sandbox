@@ -1,0 +1,1398 @@
+//! Review identities over admitted IR. Admission/reuse still binds exact bytes.
+//! This projection drops diagnostic labels/positions, never operations, literal
+//! trap text, authority kinds, ownership contracts, type graphs or call edges.
+use crate::{ir, ir_binary, semantic, sha256};
+use std::collections::BTreeSet;
+pub(crate) mod certificate_names;
+mod impact;
+
+fn erase_spec_locations(function: &mut ir::Function) {
+    for index in 0usize..function.requires.len() { function.requires[index].erase_location(); }
+    for index in 0usize..function.ensures.len() { function.ensures[index].erase_location(); }
+}
+fn spec_sources(
+    clauses: &mut [ir::SpecClause], program: &ir::Program,
+    source_ids: &mut std::collections::BTreeMap<usize, usize>, sources: &mut Vec<String>,
+) {
+    for index in 0usize..clauses.len() {
+        let clause = &mut clauses[index];
+        if !source_ids.contains_key(&clause.file) {
+            source_ids.insert(clause.file, sources.len());
+            sources.push(program.sources[clause.file].clone());
+        }
+        clause.file = *source_ids.get(&clause.file).unwrap();
+    }
+}
+
+pub fn projection(program: &ir::Program) -> ir::Program {
+    let mut value = program.clone();
+    let mut sources: Vec<String> = Vec::new();
+    sources.push(String::new());
+    value.sources = sources;
+    for index in 0usize..value.types.len() {
+        let ty = &mut value.types[index];
+        let canonical_string = ty.name == "$std::string::String";
+        ty.name = if canonical_string { "$std::string::String".to_string() } else { String::new() };
+        match &mut ty.kind {
+            ir::TypeKind::Dyn { slots, .. } => {
+                for index in 0usize..slots.len() { slots[index].name = String::new(); }
+            }
+            ir::TypeKind::Struct { fields, .. } => {
+                for index in 0usize..fields.len() {
+                    if !canonical_string { fields[index].name = String::new(); }
+                }
+            }
+            ir::TypeKind::Enum { variants, .. } => {
+                for index in 0usize..variants.len() {
+                    let variant = &mut variants[index];
+                    variant.name = String::new();
+                    for field in 0usize..variant.fields.len() { variant.fields[field].name = String::new(); }
+                }
+            }
+            _ => {}
+        }
+    }
+    for index in 0usize..value.functions.len() {
+        let function = &mut value.functions[index];
+        function.file = 0usize;
+        if let Some(bound) = &mut function.authority { bound.erase_location(); }
+        erase_spec_locations(function);
+        function.name = String::new();
+        for local in 0usize..function.locals.len() { function.locals[local].name = String::new(); }
+        for at in 0usize..function.body.len() {
+            let instruction = &mut function.body[at];
+            instruction.file = None;
+            instruction.line = 0usize;
+            instruction.column = 0usize;
+        }
+    }
+    value
+}
+pub fn identity(checked: &crate::check::CheckedProgram) -> String {
+    let projected = projection(checked.program());
+    let mut bytes = b"velvalia-checked-meaning-1\0"[..].to_vec();
+    bytes.extend_from_slice(&ir_binary::write(&projected));
+    sha256::hex_digest(&bytes)
+}
+pub fn exact_identity(checked: &crate::check::CheckedProgram) -> String {
+    let mut bytes = b"velvalia-checked-exact-1\0"[..].to_vec();
+    bytes.extend_from_slice(&ir_binary::write(checked.program()));
+    sha256::hex_digest(&bytes)
+}
+// Exact checked unit review projection: erase only function diagnostic provenance,
+// preserving all normalized labels, layouts' source type graph, calls,
+// grants and literals. Equality of these bytes plus the admitted operation
+// rows and local/import mask is sufficient for every local review fact.
+pub(crate) fn unit_review_projection(program: &ir::Program) -> Vec<u8> {
+    let mut value = program.clone();
+    value.sources = vec![String::new()];
+    for index in 0usize..value.functions.len() {
+        let function = &mut value.functions[index];
+        function.file = 0usize;
+        if let Some(bound) = &mut function.authority { bound.erase_location(); }
+        erase_spec_locations(function);
+        for at in 0usize..function.body.len() {
+            let instruction = &mut function.body[at];
+            instruction.file = None; instruction.line = 0usize; instruction.column = 0usize;
+        }
+    }
+    ir_binary::write(&value)
+}
+fn field(out: &mut String, name: &str) {
+    if !out.is_empty() { out.push(','); }
+    out.push_str(name);
+}
+pub fn item_delta(before: &semantic::Item, after: &semantic::Item) -> String {
+    let mut out = String::new();
+    if before.signature_digest != after.signature_digest { field(&mut out, "signature"); }
+    if before.body_digest != after.body_digest { field(&mut out, "body"); }
+    if before.text_digest != after.text_digest && out.is_empty() { field(&mut out, "text-only"); }
+    out
+}
+
+pub(crate) mod verified {
+    use crate::{authority, entry_grants, ir, ir_binary, native, semantic, sha256};
+    use std::collections::{BTreeMap, BTreeSet};
+    pub struct Fact {
+        pub identity: String,
+        pub kind: String,
+        pub before: String,
+        pub after: String,
+    }
+    fn word(out: &mut Vec<u8>, value: u64) {
+        for shift in 0usize..8usize { out.push((value >> (shift * 8usize)) as u8); }
+    }
+    fn text(out: &mut Vec<u8>, value: &str) {
+        word(out, value.len() as u64); out.extend_from_slice(value.as_bytes());
+    }
+    fn layout(out: &mut Vec<u8>, value: &native::semantic::Layout) {
+        word(out, value.bytes); word(out, value.alignment as u64);
+        word(out, if value.cleanup { 1u64 } else { 0u64 });
+        word(out, value.fields.len() as u64);
+        for offset in &value.fields { word(out, *offset); }
+        word(out, value.variants.len() as u64);
+        for fields in &value.variants {
+            word(out, fields.len() as u64);
+            for offset in fields { word(out, *offset); }
+        }
+    }
+    fn remap(ty: &mut ir::Type, mapping: &BTreeMap<usize, usize>, labels: bool) {
+        if !labels { ty.name = String::new(); }
+        match &mut ty.kind {
+            ir::TypeKind::Dyn { slots, .. } => {
+                for at in 0usize..slots.len() {
+                    let slot = &mut slots[at];
+                    if !labels { slot.name = String::new(); }
+                    for index in 0usize..slot.params.len() { slot.params[index] = *mapping.get(&slot.params[index]).unwrap(); }
+                    slot.result = *mapping.get(&slot.result).unwrap();
+                }
+            }
+            ir::TypeKind::Function { params, result, .. } => {
+                for index in 0usize..params.len() { params[index] = *mapping.get(&params[index]).unwrap(); }
+                *result = *mapping.get(result).unwrap();
+            }
+            ir::TypeKind::Struct { fields, .. } => {
+                for at in 0usize..fields.len() {
+                    if !labels { fields[at].name = String::new(); }
+                    fields[at].ty = *mapping.get(&fields[at].ty).unwrap();
+                }
+            }
+            ir::TypeKind::Enum { variants, .. } => {
+                for at in 0usize..variants.len() {
+                    let variant = &mut variants[at];
+                    if !labels { variant.name = String::new(); }
+                    for field in 0usize..variant.fields.len() {
+                        if !labels { variant.fields[field].name = String::new(); }
+                        variant.fields[field].ty = *mapping.get(&variant.fields[field].ty).unwrap();
+                    }
+                }
+            }
+            ir::TypeKind::Ref { inner, .. } | ir::TypeKind::Slice { inner, .. }
+            | ir::TypeKind::Array { inner, .. } | ir::TypeKind::Vec { inner }
+            | ir::TypeKind::Box { inner } | ir::TypeKind::Cell { inner }
+            | ir::TypeKind::RefCell { inner } => *inner = *mapping.get(inner).unwrap(),
+            ir::TypeKind::Guard { reference, .. } => *reference = *mapping.get(reference).unwrap(),
+            _ => {}
+        }
+    }
+    // Iterative Kosaraju walks each graph edge twice. Components are ordered
+    // from callers/owners to their dependencies, so reverse order hashes leaves
+    // first. Cycles are encoded once, never expanded once per reachable root.
+    fn components(edges: &[Vec<usize>]) -> (Vec<Vec<usize>>, Vec<usize>) {
+        let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); edges.len()];
+        for from in 0usize..edges.len() {
+            for to in &edges[from] { reverse[*to].push(from); }
+        }
+        let mut seen = vec![false; edges.len()];
+        let mut finished = Vec::new();
+        for root in 0usize..edges.len() {
+            if seen[root] { continue; }
+            let mut stack = vec![(root, 0usize)];
+            seen[root] = true;
+            while !stack.is_empty() {
+                let top = stack.len() - 1usize;
+                let (node, next) = stack[top];
+                if next == edges[node].len() {
+                    stack.pop(); finished.push(node);
+                } else {
+                    let child = edges[node][next];
+                    stack[top].1 += 1usize;
+                    if !seen[child] { seen[child] = true; stack.push((child, 0usize)); }
+                }
+            }
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut membership = vec![edges.len(); edges.len()];
+        while let Some(root) = finished.pop() {
+            if membership[root] != edges.len() { continue; }
+            let group = groups.len();
+            let mut members = Vec::new();
+            let mut pending = vec![root];
+            membership[root] = group;
+            while let Some(node) = pending.pop() {
+                members.push(node);
+                for predecessor in &reverse[node] {
+                    if membership[*predecessor] == edges.len() {
+                        membership[*predecessor] = group;
+                        pending.push(*predecessor);
+                    }
+                }
+            }
+            groups.push(members);
+        }
+        (groups, membership)
+    }
+    fn fingerprints(program: &ir::Program, names: &[String], layouts: &[native::semantic::Layout],
+        labels: bool) -> Vec<String> {
+        let mut edges = Vec::new();
+        for ty in &program.types { edges.push(super::children(&ty.kind)); }
+        let (groups, membership) = components(&edges);
+        let mut hashes = vec![String::new(); program.types.len()];
+        let mut remaining = groups.len();
+        while remaining != 0usize {
+            remaining -= 1usize;
+            let mut ordered: Vec<(String, usize)> = Vec::new();
+            for index in &groups[remaining] { ordered.push((names[*index].clone(), *index)); }
+            ordered.sort();
+            let mut mapping: BTreeMap<usize, usize> = BTreeMap::new();
+            for at in 0usize..ordered.len() { mapping.insert(ordered[at].1, at); }
+            let mut external: BTreeSet<String> = BTreeSet::new();
+            for (_, index) in &ordered {
+                for child in &edges[*index] {
+                    if membership[*child] != remaining { external.insert(hashes[*child].clone()); }
+                }
+            }
+            let mut external_ids = BTreeMap::new();
+            for digest in &external {
+                let at = ordered.len() + external_ids.len();
+                external_ids.insert(digest.clone(), at);
+            }
+            for (_, index) in &ordered {
+                for child in &edges[*index] {
+                    if membership[*child] != remaining {
+                        mapping.insert(*child, *external_ids.get(&hashes[*child]).unwrap());
+                    }
+                }
+            }
+            let mut projected = ir::Program { sources: Vec::new(), types: Vec::new(),
+                functions: Vec::new(), destructors: Vec::new(), dyn_witnesses: Vec::new() };
+            let mut bytes = if labels { b"velvalia-ir-type-identity-linux-x86_64-1\0"[..].to_vec() }
+                else { b"velvalia-ir-type-shape-linux-x86_64-1\0"[..].to_vec() };
+            word(&mut bytes, ordered.len() as u64);
+            for (_, original) in &ordered {
+                let mut ty = program.types[*original].clone();
+                ty.name = names[*original].clone();
+                remap(&mut ty, &mapping, labels);
+                projected.types.push(ty);
+                layout(&mut bytes, &layouts[*original]);
+            }
+            // These are encoded dependency digests, not checked placeholder types.
+            for digest in external { projected.types.push(ir::Type { seal_members: None, name: digest, kind: ir::TypeKind::Unit }); }
+            bytes.extend_from_slice(&ir_binary::write(&projected));
+            let component = sha256::hex_digest(&bytes);
+            for at in 0usize..ordered.len() {
+                let mut root = b"velvalia-ir-type-component-root-1\0"[..].to_vec();
+                text(&mut root, &component); word(&mut root, at as u64);
+                hashes[ordered[at].1] = sha256::hex_digest(&root);
+            }
+        }
+        hashes
+    }
+    pub fn type_identities(checked: &crate::check::CheckedProgram) -> Result<Vec<String>, String> {
+        let layouts = native::semantic::layouts(checked).map_err(|problem| -> String { problem.message })?;
+        let mut names = Vec::new();
+        for index in 0usize..checked.program().types.len() {
+            names.push(semantic::ir_identity_type_name(checked.program(), index));
+        }
+        Ok(fingerprints(checked.program(), &names, &layouts, true))
+    }
+    fn witness_identity(program: &ir::Program, ids: &[String], shapes: &[String], index: usize) -> String {
+        let witness = &program.dyn_witnesses[index];
+        let mut bytes = b"velvalia-ir-dynamic-witness-2\0"[..].to_vec();
+        word(&mut bytes, if witness.owned { 1u64 } else { 0u64 });
+        text(&mut bytes, &shapes[witness.interface]);
+        text(&mut bytes, &shapes[witness.payload]);
+        word(&mut bytes, witness.methods.len() as u64);
+        for method in &witness.methods { text(&mut bytes, &ids[*method]); }
+        match witness.drop {
+            Some(drop) => { word(&mut bytes, 1u64); text(&mut bytes, &ids[drop]); }
+            None => word(&mut bytes, 0u64),
+        }
+        sha256::hex_digest(&bytes)
+    }
+    fn instance(program: &ir::Program, ids: &[String], shapes: &[String], index: usize) -> String {
+        let original = &program.functions[index];
+        let mut type_names: BTreeSet<String> = BTreeSet::new();
+        type_names.insert(shapes[original.result].clone());
+        for local in &original.locals { type_names.insert(shapes[local.ty].clone()); }
+        let mut callees: BTreeSet<String> = BTreeSet::new();
+        for instruction in &original.body {
+            if let ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } = instruction.op {
+                callees.insert(ids[function].clone());
+            }
+        }
+        let witnesses = super::dynamic_witnesses(program, original);
+        let mut witness_names: BTreeSet<String> = BTreeSet::new();
+        let mut witness_keys: BTreeMap<usize, String> = BTreeMap::new();
+        for index in witnesses {
+            let witness = &program.dyn_witnesses[index];
+            type_names.insert(shapes[witness.interface].clone());
+            type_names.insert(shapes[witness.payload].clone());
+            for method in &witness.methods { callees.insert(ids[*method].clone()); }
+            if let Some(drop) = witness.drop { callees.insert(ids[drop].clone()); }
+            let key = witness_identity(program, ids, shapes, index);
+            witness_names.insert(key.clone()); witness_keys.insert(index, key);
+        }
+        let mut type_ids: BTreeMap<String, usize> = BTreeMap::new();
+        let mut call_ids: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bytes = b"velvalia-ir-instance-body-1\0"[..].to_vec();
+        word(&mut bytes, type_names.len() as u64);
+        for name in type_names { text(&mut bytes, &name); let at = type_ids.len(); type_ids.insert(name, at); }
+        word(&mut bytes, callees.len() as u64);
+        for name in callees { text(&mut bytes, &name); let at = call_ids.len(); call_ids.insert(name, at); }
+        let mut witness_ids: BTreeMap<String, usize> = BTreeMap::new();
+        word(&mut bytes, witness_names.len() as u64);
+        for name in witness_names { text(&mut bytes, &name); let at = witness_ids.len(); witness_ids.insert(name, at); }
+        let mut value = original.clone();
+        value.name = String::new(); value.file = 0usize;
+        if let Some(bound) = &mut value.authority { bound.erase_location(); }
+        super::erase_spec_locations(&mut value);
+        value.result = *type_ids.get(&shapes[value.result]).unwrap();
+        for at in 0usize..value.locals.len() {
+            value.locals[at].name = String::new();
+            value.locals[at].ty = *type_ids.get(&shapes[value.locals[at].ty]).unwrap();
+        }
+        for at in 0usize..value.body.len() {
+            let instruction = &mut value.body[at];
+            instruction.file = None; instruction.line = 0usize; instruction.column = 0usize;
+            if let ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } = &mut instruction.op {
+                *function = *call_ids.get(&ids[*function]).unwrap();
+            }
+            if let ir::Op::DynBind { witness, .. } = &mut instruction.op {
+                *witness = *witness_ids.get(witness_keys.get(witness).unwrap()).unwrap();
+            }
+        }
+        bytes.extend_from_slice(&ir_binary::write_function(&value));
+        sha256::hex_digest(&bytes)
+    }
+    pub(crate) fn unit_review_bodies(unit: &crate::check::units::CheckedUnit, roles: &[String],
+        order: &[usize]) -> Vec<String> {
+        let mut program = unit.program().clone();
+        for index in 0usize..program.types.len() {
+            if let ir::TypeKind::Dyn { slots, .. } = &mut program.types[index].kind {
+                for at in 0usize..slots.len() {
+                    let slot = &mut slots[at];
+                    for clause in 0usize..slot.requires.len() { slot.requires[clause].erase_location(); }
+                    for clause in 0usize..slot.ensures.len() { slot.ensures[clause].erase_location(); }
+                }
+            }
+        }
+        let mut names = Vec::new();
+        let mut layouts = Vec::new();
+        for (index, ty) in program.types.iter().enumerate() {
+            names.push(ty.name.clone());
+            let layout = &unit.layouts()[index];
+            layouts.push(native::semantic::Layout { bytes: layout.bytes, alignment: layout.alignment,
+                fields: layout.fields.clone(), variants: layout.variants.clone(), cleanup: layout.cleanup });
+        }
+        let shapes = fingerprints(&program, &names, &layouts, true);
+        let mut ids = Vec::new();
+        for (index, function) in program.functions.iter().enumerate() {
+            ids.push(if roles[index].is_empty() { function.name.clone() } else { roles[index].clone() });
+        }
+        let mut result = Vec::new();
+        for index in order { result.push(instance(&program, &ids, &shapes, *index)); }
+        result
+    }
+    fn join(values: &BTreeSet<String>) -> String {
+        let mut out = String::new();
+        for value in values { if !out.is_empty() { out.push(','); } out.push_str(value); }
+        out
+    }
+    pub fn authority_sets(checked: &crate::check::CheckedProgram, catalog: &semantic::Catalog) -> BTreeMap<String, BTreeSet<String>> {
+        let summaries = crate::check::authority_summaries(checked);
+        let mut result = BTreeMap::new();
+        for index in 0usize..checked.program().functions.len() {
+            let mut values: BTreeSet<String> = BTreeSet::new();
+            for operation in &summaries[index] {
+                if ir::authority_operation(operation) {
+                    values.insert(format!("effect:{}", operation));
+                }
+            }
+            if entry_grants::validate(checked.program(), index).is_ok() {
+                let manifest = match authority::manifest(checked, index) { Ok(value) => value, Err(_) => continue };
+                if manifest.full_world { values.insert("grant:World".to_string()); }
+                for grant in &manifest.requirements {
+                    values.insert(format!("grant:{}:{}", grant.parameter, grant.capability));
+                }
+            } else if let Ok(manifest) = crate::child_image::manifest_program(checked.program(), index) {
+                for (parameter, slot) in manifest.slots.iter().enumerate() {
+                    values.insert(format!("grant:{}:{}", parameter, slot.kind.name()));
+                }
+            } else { continue; }
+            result.insert(catalog.instance_ids[index].clone(), values);
+        }
+        result
+    }
+    pub fn authorities(checked: &crate::check::CheckedProgram, catalog: &semantic::Catalog) -> BTreeMap<String, String> {
+        let mut result = BTreeMap::new();
+        for (name, values) in authority_sets(checked, catalog) { result.insert(name, join(&values)); }
+        result
+    }
+    fn delta(out: &mut Vec<Fact>, kind: &str, old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for (name, _) in old { names.insert(name.clone()); }
+        for (name, _) in new { names.insert(name.clone()); }
+        for name in names {
+            if old.get(&name) == new.get(&name) { continue; }
+            let before = match old.get(&name) { Some(value) => value.clone(), None => "absent".to_string() };
+            let after = match new.get(&name) { Some(value) => value.clone(), None => "absent".to_string() };
+            out.push(Fact { identity: name, kind: kind.to_string(), before, after });
+        }
+    }
+    fn shapes(checked: &crate::check::CheckedProgram) -> Result<(Vec<String>, BTreeMap<String, String>, BTreeMap<String, String>), String> {
+        let program = checked.program();
+        let mut names = Vec::new();
+        for index in 0usize..program.types.len() { names.push(semantic::ir_identity_type_name(program, index)); }
+        shapes_named(checked, &names)
+    }
+    fn shapes_named(checked: &crate::check::CheckedProgram, names: &[String]) -> Result<(Vec<String>, BTreeMap<String, String>, BTreeMap<String, String>), String> {
+        let layouts = native::semantic::layouts(checked).map_err(|problem| -> String { problem.message })?;
+        Ok(shapes_for(checked.program(), names, &layouts))
+    }
+    fn shapes_for(program: &ir::Program, names: &[String], layouts: &[native::semantic::Layout]) -> (Vec<String>, BTreeMap<String, String>, BTreeMap<String, String>) {
+        let shapes = fingerprints(program, names, layouts, false);
+        let identities = fingerprints(program, names, layouts, true);
+        let mut physical = BTreeMap::new();
+        let mut nominal = BTreeMap::new();
+        for index in 0usize..program.types.len() {
+            let identity = format!("ir:type:{}", names[index]);
+            let mut bytes = Vec::new(); layout(&mut bytes, &layouts[index]);
+            physical.insert(identity.clone(), format!("bytes={} alignment={} layout={}",
+                layouts[index].bytes, layouts[index].alignment, sha256::hex_digest(&bytes)));
+            nominal.insert(identity, identities[index].clone());
+        }
+        (shapes, physical, nominal)
+    }
+    fn destructors(checked: &crate::check::CheckedProgram, ids: &[String]) -> BTreeMap<String, String> {
+        let mut values = BTreeMap::new();
+        for (ty, function) in &checked.program().destructors {
+            values.insert(format!("ir:type:{}", semantic::ir_identity_type_name(checked.program(), *ty)), ids[*function].clone());
+        }
+        values
+    }
+    fn host_set(operations: &[String]) -> String {
+        let mut values: BTreeSet<String> = BTreeSet::new();
+        for operation in operations {
+            if ir::authority_operation(operation) { values.insert(operation.clone()); }
+        }
+        join(&values)
+    }
+    fn ceiling(function: &ir::Function) -> String {
+        match &function.authority {
+            Some(bound) => format!("declared:{}", host_set(&bound.operations)),
+            None => "undeclared".to_string(),
+        }
+    }
+    // Use the admitted function encoding for positional signatures and graphs;
+    // no source spelling, diagnostic coordinate or body participates.
+    fn signature(function: &ir::Function, types: &[String]) -> String {
+        let mut value = function.clone();
+        value.name = String::new(); value.file = 0usize; value.test = false;
+        value.authority = None; value.requires.clear(); value.ensures.clear(); value.body.clear();
+        let mut bytes = b"velvalia-certificate-signature-1\0"[..].to_vec();
+        text(&mut bytes, &types[value.result]);
+        value.result = 0usize;
+        let mut params: Vec<ir::Local> = Vec::new();
+        for index in 0usize..value.params {
+            let mut local = value.locals[index].clone();
+            text(&mut bytes, &types[local.ty]);
+            local.ty = 0usize; local.name = String::new();
+            params.push(local);
+        }
+        value.locals = params;
+        bytes.extend_from_slice(&ir_binary::write_function(&value));
+        sha256::hex_digest(&bytes)
+    }
+    fn graph(clauses: &[ir::SpecClause]) -> String {
+        let mut value = ir::Function { requires: clauses.to_vec(), ensures: Vec::new(),
+            authority: None, file: 0usize, name: String::new(), params: 0usize, result: 0usize,
+            return_source: None, locals: Vec::new(), body: Vec::new(), test: false };
+        super::erase_spec_locations(&mut value);
+        let mut bytes = b"velvalia-certificate-graph-1\0"[..].to_vec();
+        bytes.extend_from_slice(&ir_binary::write_function(&value));
+        format!("clauses={} sha256={}", clauses.len(), sha256::hex_digest(&bytes))
+    }
+    struct CertificateFacts {
+        instances: BTreeMap<String, String>,
+        authority: BTreeMap<String, String>,
+        ceilings: BTreeMap<String, String>,
+        requires: BTreeMap<String, String>,
+        ensures: BTreeMap<String, String>,
+        guard_clauses: BTreeMap<(String, String), Vec<ir::SpecClause>>,
+        signatures: BTreeMap<String, String>,
+        layouts: BTreeMap<String, String>,
+        types: BTreeMap<String, String>,
+        destructors: BTreeMap<String, String>,
+    }
+    fn certificate_facts(checked: &crate::check::CheckedProgram, ids: &[String], names: &[String], policy: bool) -> Result<CertificateFacts, String> {
+        let layouts = native::semantic::layouts(checked).map_err(|problem| -> String { problem.message })?;
+        let summaries = crate::check::authority_summaries(checked);
+        Ok(certificate_facts_for(checked.program(), ids, names, &layouts, &summaries, &vec![true; ids.len()], policy))
+    }
+    fn certificate_facts_for(program: &ir::Program, ids: &[String], names: &[String],
+        physical: &[native::semantic::Layout], summaries: &[Vec<String>], local: &[bool], policy: bool) -> CertificateFacts {
+        let (shapes, layouts, types) = shapes_for(program, names, physical);
+        let mut nominal = Vec::new();
+        for name in names {
+            let key = format!("ir:type:{name}");
+            nominal.push(types.get(&key).unwrap().clone());
+        }
+        let mut cleanup = BTreeMap::new();
+        for (ty, function) in &program.destructors {
+            cleanup.insert(format!("ir:type:{}", names[*ty]), ids[*function].clone());
+        }
+        let mut out = CertificateFacts { instances: BTreeMap::new(), authority: BTreeMap::new(),
+            ceilings: BTreeMap::new(), requires: BTreeMap::new(), ensures: BTreeMap::new(),
+            guard_clauses: BTreeMap::new(), signatures: BTreeMap::new(), layouts, types, destructors: cleanup };
+        for index in 0usize..program.functions.len() {
+            if !local[index] { continue; }
+            let name = &ids[index];
+            let function = &program.functions[index];
+            out.instances.insert(name.clone(), instance(program, ids, &shapes, index));
+            let mut actual = host_set(&summaries[index]);
+            // Host and child entries have independent checked grant contracts.
+            if entry_grants::validate(program, index).is_ok() {
+                if let Ok(manifest) = authority::manifest_program(program, index) {
+                    actual.push_str(";grants=");
+                    if manifest.full_world { actual.push_str("World,"); }
+                    for grant in &manifest.requirements {
+                        actual.push_str(&format!("{}:{},", grant.parameter, grant.capability));
+                    }
+                }
+            } else if let Ok(manifest) = crate::child_image::manifest_program(program, index) {
+                actual.push_str(";child-grants=");
+                for (parameter, slot) in manifest.slots.iter().enumerate() {
+                    actual.push_str(&format!("{parameter}:{},", slot.kind.name()));
+                }
+            }
+            out.authority.insert(name.clone(), actual);
+            out.ceilings.insert(name.clone(), ceiling(function));
+            out.requires.insert(name.clone(), graph(&function.requires));
+            out.ensures.insert(name.clone(), graph(&function.ensures));
+            out.signatures.insert(name.clone(), signature(function, &nominal));
+            if policy {
+                out.guard_clauses.insert((name.clone(), "requires".to_string()), function.requires.clone());
+                out.guard_clauses.insert((name.clone(), "ensures".to_string()), function.ensures.clone());
+            }
+        }
+        for index in 0usize..program.types.len() {
+            let key = format!("ir:type:{}", names[index]);
+            match &program.types[index].kind {
+                ir::TypeKind::Function { authority, .. } => {
+                    out.ceilings.insert(key, format!("callable:{}", host_set(authority)));
+                }
+                ir::TypeKind::Dyn { slots, drop_authority } => {
+                    out.ceilings.insert(format!("{key}::drop"), format!("cleanup:{}", host_set(drop_authority)));
+                    for (index, slot) in slots.iter().enumerate() {
+                        let name = format!("{key}::slot:{index}");
+                        out.ceilings.insert(name.clone(), format!("declared:{}", host_set(&slot.authority)));
+                        out.requires.insert(name.clone(), graph(&slot.requires));
+                        out.ensures.insert(name.clone(), graph(&slot.ensures));
+                        if policy {
+                            out.guard_clauses.insert((name.clone(), "requires".to_string()), slot.requires.clone());
+                            out.guard_clauses.insert((name, "ensures".to_string()), slot.ensures.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    // Each original positional graph must survive, including repeated clauses.
+    // Exact graph preservation is deliberately not a logical implication solver.
+    fn preserved_clauses(old: &[ir::SpecClause], new: &[ir::SpecClause]) -> bool {
+        let mut used = vec![false; new.len()];
+        for clause in old {
+            let mut found = false;
+            for at in 0usize..new.len() {
+                if !used[at] && clause.nodes == new[at].nodes {
+                    used[at] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found { return false; }
+        }
+        true
+    }
+    fn gained_effects(fact: &Fact) -> String {
+        let before = fact.before.as_str().split(';').next().unwrap();
+        let after = fact.after.as_str().split(';').next().unwrap();
+        let mut gained: BTreeSet<String> = BTreeSet::new();
+        for effect in after.split(',') {
+            if ir::authority_operation(effect) && !before.split(',').any(|value| value == effect) {
+                gained.insert(effect.to_string());
+            }
+        }
+        join(&gained)
+    }
+    fn refusals(facts: &[Fact], before: &CertificateFacts, after: &CertificateFacts, refactor: bool, witnesses: &crate::check::refactor_equivalence::Witnesses) -> String {
+        let mut out = String::new();
+        for fact in facts {
+            let mut reason = String::new();
+            if fact.kind == "authority" {
+                let gained = gained_effects(fact);
+                if !gained.is_empty() { reason = format!("new reachable host effects={}", semantic::quote(&gained)); }
+            } else if fact.kind == "requires" || fact.kind == "ensures" {
+                let key = (fact.identity.clone(), fact.kind.clone());
+                if let Some(old) = before.guard_clauses.get(&key) {
+                    let preserved = match after.guard_clauses.get(&key) {
+                        Some(clauses) => preserved_clauses(old, clauses),
+                        None => old.is_empty(),
+                    };
+                    if !preserved { reason = "baseline clause removed or changed".to_string(); }
+                }
+            }
+            if reason.is_empty() && refactor {
+                let explained = (fact.kind == "instance" && witnesses.functions.contains_key(&fact.identity))
+                    || (fact.before == "absent" && witnesses.helpers.contains(&fact.identity)
+                        && matches!(fact.kind.as_str(), "instance" | "authority" | "ceiling" | "requires" | "ensures" | "signature"));
+                if !explained { reason = "checked meaning changed under --refactor".to_string(); }
+            }
+            if !reason.is_empty() {
+                if !out.is_empty() { out.push('\n'); }
+                out.push_str(&format!("E_CERTIFICATE_POLICY {} changed={} {reason}", semantic::quote(&fact.identity), fact.kind));
+            }
+        }
+        out
+    }
+    pub struct Certificate {
+        pub refused: String,
+        pub witnesses: crate::check::refactor_equivalence::Witnesses,
+        pub facts: Vec<Fact>,
+        pub parent: usize,
+        pub candidate: usize,
+        pub identical: usize,
+        pub modified: usize,
+        pub added: usize,
+        pub removed: usize,
+        pub correspondence: String,
+        pub display: BTreeMap<String, String>,
+    }
+    pub fn certificate(old: &crate::check::CheckedProgram, new: &crate::check::CheckedProgram,
+        old_units: &BTreeMap<String, crate::check::units::ReviewIdentity>, new_units: &BTreeMap<String, crate::check::units::ReviewIdentity>,
+        policy: bool, refactor: bool, note: bool) -> Result<(Certificate, Option<super::impact::Partition>), String> {
+        let (old_names, new_names) = super::certificate_names::pair(old.program(), new.program())?;
+        let old_ids = old_names.functions;
+        let mut new_ids = new_names.functions;
+        let mut correspondence = "checked-canonical-instance".to_string();
+        // Whole-program projection equality proves an ordinal correspondence,
+        // including direct and dynamic call targets, even if labels were renamed.
+        // No heuristic rename matching is performed on unequal projections.
+        let renamed = old_ids != new_ids && super::identity(old) == super::identity(new);
+        if renamed {
+            new_ids = old_ids.clone();
+            correspondence = "equal-whole-projection".to_string();
+        }
+        let before = certificate_facts(old, &old_ids, &old_names.types, policy)?;
+        let after = certificate_facts(new, &new_ids, &new_names.types, policy)?;
+        let mut display = BTreeMap::new();
+        for (index, name) in old_ids.iter().enumerate() { display.insert(name.clone(), old_names.display[index].clone()); }
+        for (index, name) in new_ids.iter().enumerate() { display.insert(name.clone(), new_names.display[index].clone()); }
+        let mut facts = Vec::new();
+        delta(&mut facts, "instance", &before.instances, &after.instances);
+        let mut modified = 0usize; let mut added = 0usize; let mut removed = 0usize;
+        for fact in &facts {
+            if fact.before == "absent" { added += 1usize; }
+            else if fact.after == "absent" { removed += 1usize; }
+            else { modified += 1usize; }
+        }
+        delta(&mut facts, "authority", &before.authority, &after.authority);
+        delta(&mut facts, "ceiling", &before.ceilings, &after.ceilings);
+        delta(&mut facts, "requires", &before.requires, &after.requires);
+        delta(&mut facts, "ensures", &before.ensures, &after.ensures);
+        delta(&mut facts, "signature", &before.signatures, &after.signatures);
+        delta(&mut facts, "layout", &before.layouts, &after.layouts);
+        delta(&mut facts, "type-identity", &before.types, &after.types);
+        delta(&mut facts, "destructor", &before.destructors, &after.destructors);
+        let mut old_interfaces = BTreeMap::new();
+        let mut new_interfaces = BTreeMap::new();
+        for (name, review) in old_units { old_interfaces.insert(name.clone(), review.digest.clone()); }
+        for (name, review) in new_units { new_interfaces.insert(name.clone(), review.digest.clone()); }
+        delta(&mut facts, "unit-interface", &old_interfaces, &new_interfaces);
+        let parent = before.instances.len();
+        let candidate = after.instances.len();
+        let mut changed = BTreeSet::new();
+        if refactor {
+            for fact in &facts {
+                if fact.kind == "instance" && fact.before != "absent" && fact.after != "absent" { changed.insert(fact.identity.clone()); }
+            }
+        }
+        let witnesses = crate::check::refactor_equivalence::prove(old, new, &old_ids, &new_ids, &changed);
+        let refused = if policy { refusals(&facts, &before, &after, refactor, &witnesses) } else { String::new() };
+        let impact = if note {
+            Some(super::impact::partition(old.program(), &old_ids, &old_names.types,
+                new.program(), &new_ids, &new_names.types, &facts))
+        } else { None };
+        Ok((Certificate { refused, witnesses, facts, parent, candidate, identical: parent - modified - removed,
+            modified, added, removed, correspondence, display }, impact))
+    }
+    // Unit evidence is review-only and must have been admitted/authenticated by
+    // the unit driver. Imported placeholder bodies are never compared as local
+    // instances. Their authenticated signatures and effects still enter the
+    // local type, call and authority facts.
+    pub(crate) fn unit_certificate(old: Option<(&ir::Program, &[bool], &[Vec<String>], &super::certificate_names::Names)>,
+        new: Option<(&ir::Program, &[bool], &[Vec<String>], &super::certificate_names::Names)>, policy: bool, refactor: bool) -> Result<Certificate, String> {
+        let mut display = BTreeMap::new();
+        let mut renamed = Vec::new();
+        if let (Some((a, a_local, _, a_names)), Some((b, b_local, _, _))) = (old, new) {
+            if a_local == b_local && ir_binary::write(&super::projection(a)) == ir_binary::write(&super::projection(b)) {
+                renamed = a_names.functions.clone();
+            }
+        }
+        let empty: Vec<String> = Vec::new();
+        let before = unit_facts(old, &empty, policy, &mut display)?;
+        let after = unit_facts(new, &renamed, policy, &mut display)?;
+        let mut facts = Vec::new();
+        delta(&mut facts, "instance", &before.instances, &after.instances);
+        let mut modified = 0usize; let mut added = 0usize; let mut removed = 0usize;
+        for fact in &facts {
+            if fact.before == "absent" { added += 1usize; }
+            else if fact.after == "absent" { removed += 1usize; }
+            else { modified += 1usize; }
+        }
+        delta(&mut facts, "authority", &before.authority, &after.authority);
+        delta(&mut facts, "ceiling", &before.ceilings, &after.ceilings);
+        delta(&mut facts, "requires", &before.requires, &after.requires);
+        delta(&mut facts, "ensures", &before.ensures, &after.ensures);
+        delta(&mut facts, "signature", &before.signatures, &after.signatures);
+        delta(&mut facts, "layout", &before.layouts, &after.layouts);
+        delta(&mut facts, "type-identity", &before.types, &after.types);
+        delta(&mut facts, "destructor", &before.destructors, &after.destructors);
+        let parent = before.instances.len();
+        let candidate = after.instances.len();
+        // Unit-local evidence contains imported placeholders, not complete
+        // checked roots. Until a unit-specific witness exists, fail closed.
+        let witnesses = crate::check::refactor_equivalence::Witnesses { functions: BTreeMap::new(), helpers: BTreeSet::new() };
+        let refused = if policy { refusals(&facts, &before, &after, refactor, &witnesses) } else { String::new() };
+        Ok(Certificate { refused, witnesses, facts, parent, candidate, identical: parent - modified - removed,
+            modified, added, removed, correspondence: "checked-canonical-instance".to_string(), display })
+    }
+    fn unit_facts(input: Option<(&ir::Program, &[bool], &[Vec<String>], &super::certificate_names::Names)>, renamed: &[String], policy: bool,
+        display: &mut BTreeMap<String, String>) -> Result<CertificateFacts, String> {
+        let Some((program, local, operations, origins)) = input else {
+            return Ok(CertificateFacts { instances: BTreeMap::new(), authority: BTreeMap::new(),
+                ceilings: BTreeMap::new(), requires: BTreeMap::new(), ensures: BTreeMap::new(),
+                guard_clauses: BTreeMap::new(), signatures: BTreeMap::new(), layouts: BTreeMap::new(),
+                types: BTreeMap::new(), destructors: BTreeMap::new() });
+        };
+        let mut ids = Vec::new();
+        let mut names = Vec::new();
+        let mut unique: BTreeSet<String> = BTreeSet::new();
+        for index in 0usize..program.functions.len() {
+            let id = if renamed.is_empty() { origins.functions[index].clone() } else { renamed[index].clone() };
+            if !unique.insert(id.clone()) { return Err("E_CERTIFICATE_IDENTITY duplicate normalized unit instance".to_string()); }
+            display.insert(id.clone(), origins.display[index].clone());
+            ids.push(id);
+        }
+        unique.clear();
+        for name in &origins.types {
+            if !unique.insert(name.clone()) { return Err("E_CERTIFICATE_IDENTITY duplicate canonical unit type".to_string()); }
+            names.push(name.clone());
+        }
+        let mut layouts = Vec::new();
+        for layout in crate::check::units::review_layouts(program).map_err(|problem| -> String { problem.message })? {
+            layouts.push(native::semantic::Layout { bytes: layout.bytes, alignment: layout.alignment,
+                fields: layout.fields, variants: layout.variants, cleanup: layout.cleanup });
+        }
+        Ok(certificate_facts_for(program, &ids, &names, &layouts, operations, local, policy))
+    }
+    pub fn changes(before: &semantic::Catalog, old: &crate::check::CheckedProgram,
+        after: &semantic::Catalog, new: &crate::check::CheckedProgram) -> Result<Vec<Fact>, String> {
+        let mut out = Vec::new();
+        delta(&mut out, "authority", &authorities(old, before), &authorities(new, after));
+        let (old_shapes, old_layouts, old_types) = shapes(old)?;
+        let (new_shapes, new_layouts, new_types) = shapes(new)?;
+        delta(&mut out, "layout", &old_layouts, &new_layouts);
+        delta(&mut out, "type-identity", &old_types, &new_types);
+        delta(&mut out, "destructor", &destructors(old, &before.instance_ids), &destructors(new, &after.instance_ids));
+        let mut old_instances = BTreeMap::new();
+        let mut new_instances = BTreeMap::new();
+        for index in 0usize..old.program().functions.len() {
+            old_instances.insert(before.instance_ids[index].clone(), instance(old.program(), &before.instance_ids, &old_shapes, index));
+        }
+        for index in 0usize..new.program().functions.len() {
+            new_instances.insert(after.instance_ids[index].clone(), instance(new.program(), &after.instance_ids, &new_shapes, index));
+        }
+        delta(&mut out, "instance", &old_instances, &new_instances);
+        Ok(out)
+    }
+}
+
+
+fn binding_changes(name: &str, old: &std::collections::BTreeMap<String, crate::check::units::ReviewIdentity>,
+    new: &std::collections::BTreeMap<String, crate::check::units::ReviewIdentity>) -> (Vec<String>, Vec<String>) {
+    let before = old.get(&name.to_string());
+    let after = new.get(&name.to_string());
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+    if let Some(value) = before {
+        for binding in &value.bindings {
+            if after.is_none_or(|other| !other.bindings.contains(binding)) { removed.push(binding.clone()); }
+        }
+    }
+    if let Some(value) = after {
+        for binding in &value.bindings {
+            if before.is_none_or(|other| !other.bindings.contains(binding)) { added.push(binding.clone()); }
+        }
+    }
+    (removed, added)
+}
+fn binding_list(values: &[String]) -> String {
+    let mut out = String::from("[");
+    for (index, value) in values.iter().enumerate() {
+        if index != 0usize { out.push(','); }
+        out.push_str(&semantic::quote(value));
+    }
+    out.push(']');
+    out
+}
+fn impact_list(out: &mut String, key: &str, ids: &[String], limit: usize) {
+    let shown = ids.len().min(limit);
+    out.push_str(&format!(",\"{key}\":{{\"count\":{},\"omitted\":{},\"instances\":{}}}",
+        ids.len(), ids.len() - shown, binding_list(&ids[..shown])));
+}
+pub fn certificate(old: &crate::check::CheckedProgram, new: &crate::check::CheckedProgram,
+    old_units: &std::collections::BTreeMap<String, crate::check::units::ReviewIdentity>, new_units: &std::collections::BTreeMap<String, crate::check::units::ReviewIdentity>,
+    units_selected: bool, limit: usize, format: &str, policy: bool, refactor: bool) -> Result<(String, String), String> {
+    let note = matches!(format, "note" | "note-json");
+    let (report, impact) = verified::certificate(old, new, old_units, new_units, policy, refactor, note)?;
+    let kinds: Vec<String> = vec!["instance".to_string(), "authority".to_string(), "ceiling".to_string(),
+        "requires".to_string(), "ensures".to_string(), "signature".to_string(), "unit-interface".to_string(),
+        "layout".to_string(), "type-identity".to_string(), "destructor".to_string()];
+    let mut counts = vec![0usize; kinds.len()];
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); kinds.len()];
+    let mut presence: BTreeSet<String> = BTreeSet::new();
+    if matches!(format, "human" | "note") {
+        for fact in &report.facts {
+            if fact.kind == "instance" && (fact.before == "absent" || fact.after == "absent") {
+                presence.insert(fact.identity.clone());
+            }
+        }
+    }
+    let mut rows = 0usize;
+    for (index, fact) in report.facts.iter().enumerate() {
+        // A presence row represents the whole function, not six repetitions
+        // of the same addition/removal. JSON and policy keep every fact.
+        let kind = kinds.iter().position(|kind| kind.as_str() == fact.kind.as_str()).unwrap();
+        counts[kind] += 1usize;
+        if fact.kind != "instance" && presence.contains(&fact.identity) {
+            if !note { continue; }
+            let value = if fact.before == "absent" { &fact.after } else { &fact.before };
+            if (fact.kind == "authority" && (value.is_empty() || value == ";grants="))
+                || (fact.kind == "ceiling" && value == "undeclared")
+                || (matches!(fact.kind.as_str(), "requires" | "ensures") && value.starts_with("clauses=0 ")) {
+                continue;
+            }
+        }
+        rows += 1usize;
+        groups[kind].push(index);
+    }
+    let units = if units_selected { "checked-or-authenticated-current-producer" } else { "not-selected" };
+    // Round-robin by category, so a large instance population cannot hide every
+    // changed authority/contract fact in the short default report.
+    let mut selected = Vec::new();
+    let mut at = 0usize;
+    let mut row_limit = limit;
+    if format == "note" {
+        let affected = impact.as_ref().unwrap().affected.len();
+        row_limit -= affected.min(limit / 2usize);
+    }
+    while selected.len() < row_limit && selected.len() < rows {
+        for group in &groups {
+            if selected.len() == row_limit { break; }
+            if at < group.len() { selected.push(group[at]); }
+        }
+        at += 1usize;
+    }
+    let omitted = rows - selected.len();
+    let mut out = String::new();
+    if matches!(format, "json" | "note-json") {
+        let old_digest = identity(old);
+        let new_digest = identity(new);
+        let old_exact = exact_identity(old);
+        let new_exact = exact_identity(new);
+        out.push_str(&format!("{{\"version\":1,\"level\":\"checked-ir\",\"scope\":\"local-instance-body; called bodies compared separately\",\"correspondence\":{},\"parent\":{},\"candidate\":{},\"exact_parent\":{},\"exact_candidate\":{},\"unit_interfaces\":{},\"counts\":{{\"parent_instances\":{},\"candidate_instances\":{},\"identical\":{},\"modified\":{},\"added\":{},\"removed\":{},\"omitted\":{omitted},\"by_kind\":{{",
+            semantic::quote(&report.correspondence), semantic::quote(&old_digest), semantic::quote(&new_digest),
+            semantic::quote(&old_exact), semantic::quote(&new_exact), semantic::quote(units),
+            report.parent, report.candidate, report.identical, report.modified, report.added, report.removed));
+        for index in 0usize..kinds.len() {
+            if index != 0usize { out.push(','); }
+            out.push_str(&format!("{}:{}", semantic::quote(&kinds[index]), counts[index]));
+        }
+        out.push_str("}},\"changes\":[");
+        for (at, index) in selected.iter().enumerate() {
+            if at != 0usize { out.push(','); }
+            let fact = &report.facts[*index];
+            let level = if fact.kind == "unit-interface" { "checked-unit-interface" } else { "checked-ir" };
+            out.push_str(&format!("{{\"identity\":{},\"kind\":{},\"level\":{},\"before\":{},\"after\":{}",
+                semantic::quote(&fact.identity), semantic::quote(&fact.kind), semantic::quote(level),
+                semantic::quote(&fact.before), semantic::quote(&fact.after)));
+            if fact.kind == "unit-interface" {
+                let (removed, added) = binding_changes(&fact.identity, old_units, new_units);
+                if !removed.is_empty() || !added.is_empty() {
+                    out.push_str(&format!(",\"bindings_removed\":{},\"bindings_added\":{}", binding_list(&removed), binding_list(&added)));
+                }
+            }
+            out.push('}');
+        }
+        out.push_str("],\"all_other_instances_identical\":true");
+        if let Some(partition) = &impact {
+            out.push_str(",\"impact\":{\"scope\":\"checked-ir reachability in either revision\"");
+            impact_list(&mut out, "affected", &partition.affected, limit);
+            impact_list(&mut out, "unknown", &partition.unknown, limit);
+            impact_list(&mut out, "unaffected", &partition.unaffected, limit);
+            out.push('}');
+        }
+        if !report.witnesses.functions.is_empty() {
+            out.push_str(",\"equivalence\":[");
+            let mut first = true;
+            for (identity, shape) in &report.witnesses.functions {
+                if !first { out.push(','); } first = false;
+                out.push_str(&format!("{{\"identity\":{},\"shape\":{}}}", semantic::quote(identity), semantic::quote(shape)));
+            }
+            out.push(']');
+        }
+        out.push_str("}\n");
+    } else {
+        if let Some(partition) = &impact {
+            let shown = partition.affected.len().min(limit - selected.len());
+            out.push_str(&format!("Operations  authority={} ceilings={}\nPromises  requires={} ensures={} signatures={}\nDefinitions  modified={} added={} removed={} layouts={} types={} destructors={}\n",
+                counts[1], counts[2], counts[3], counts[4], counts[5], report.modified, report.added,
+                report.removed, counts[7], counts[8], counts[9]));
+            out.push_str(&format!("Checked reachability  candidate={} affected={} unaffected={} unknown={} omitted-changes={omitted} omitted-affected={}\n",
+                report.candidate, partition.affected.len(), partition.unaffected.len(), partition.unknown.len(),
+                partition.affected.len() - shown));
+            for id in &partition.affected[..shown] {
+                out.push_str(&format!("affected {}\n", semantic::quote(report.display.get(id).unwrap())));
+            }
+        } else {
+            out.push_str(&review_summary(&counts, report.modified, report.added, report.removed, omitted));
+            out.push('\n');
+            out.push_str(&format!("All other {} checked instances are identical in checked local meaning (parent={} candidate={} modified={} added={} removed={}; called bodies compared separately).\n",
+                report.identical, report.parent, report.candidate, report.modified, report.added, report.removed));
+        }
+        for index in selected {
+            let fact = &report.facts[index];
+            let level = if fact.kind == "unit-interface" { "checked-unit-interface" } else { "checked-ir" };
+            let before = review_display(&fact.kind, &fact.before);
+            let after = review_display(&fact.kind, &fact.after);
+            let name = report.display.get(&fact.identity).map_or(fact.identity.as_str(), |value| value.as_str());
+            if fact.kind == "instance" && presence.contains(&fact.identity) {
+                let change = if fact.before == "absent" { "added" } else { "removed" };
+                out.push_str(&format!("{change} {} level={level}\n", semantic::quote(name)));
+                continue;
+            }
+            out.push_str(&format!("{} level={level} changed={}", semantic::quote(name), fact.kind));
+            if before != "present" || after != "present" {
+                out.push_str(&format!(" before={} after={}", semantic::quote(before), semantic::quote(after)));
+            }
+            if fact.kind == "unit-interface" {
+                let (removed, added) = binding_changes(&fact.identity, old_units, new_units);
+                if !removed.is_empty() || !added.is_empty() {
+                    out.push_str(&format!(" bindings-removed={} bindings-added={}", binding_list(&removed), binding_list(&added)));
+                }
+            }
+            out.push('\n');
+        }
+        for (identity, shape) in &report.witnesses.functions {
+            out.push_str(&format!("{} equivalence={shape}\n", semantic::quote(identity)));
+        }
+        out.push_str(&format!("certificate v1 level=checked-ir correspondence={} unit-interfaces={}\n",
+            report.correspondence, units));
+    }
+    Ok((out, report.refused))
+}
+
+pub(crate) fn review_summary(counts: &[usize], modified: usize, added: usize, removed: usize, omitted: usize) -> String {
+    let mut out = if modified == 0usize { "No changed functions".to_string() }
+        else { format!("{modified} changed functions") };
+    if added != 0usize { out.push_str(&format!("; {added} added functions")); }
+    if removed != 0usize { out.push_str(&format!("; {removed} removed functions")); }
+    for index in 1usize..counts.len() {
+        if counts[index] != 0usize {
+            let label = match index {
+                1usize => "authority", 2usize => "authority ceiling", 3usize => "requires",
+                4usize => "ensures", 5usize => "signature", 6usize => "unit interface",
+                7usize => "layout", 8usize => "type identity", _ => "destructor",
+            };
+            out.push_str(&format!("; {} {label} changes", counts[index]));
+        }
+    }
+    let mut absent: Vec<String> = Vec::new();
+    if counts[1] == 0usize && counts[2] == 0usize { absent.push("authority".to_string()); }
+    if counts[3] == 0usize && counts[4] == 0usize { absent.push("contract".to_string()); }
+    if counts[5] == 0usize { absent.push("signature".to_string()); }
+    if counts[7] == 0usize { absent.push("layout".to_string()); }
+    if counts[8] == 0usize { absent.push("type".to_string()); }
+    if !absent.is_empty() {
+        out.push_str("; no ");
+        for (index, label) in absent.iter().enumerate() {
+            if index != 0usize { out.push_str(if index + 1usize == absent.len() { " or " } else { ", " }); }
+            out.push_str(label);
+        }
+        out.push_str(" changes");
+    }
+    if omitted != 0usize { out.push_str(&format!("; {omitted} rows omitted")); }
+    out
+}
+
+// Human review preserves readable facts and presence, not opaque digests.
+pub(crate) fn review_display<'a>(kind: &str, value: &'a str) -> &'a str {
+    if value == "absent" { return value; }
+    match kind {
+        "instance" | "signature" | "type-identity" | "unit-interface" => "present",
+        "requires" | "ensures" => value.split(" sha256=").next().unwrap(),
+        "layout" => value.split(" layout=").next().unwrap(),
+        _ => value,
+    }
+}
+
+fn authority_fact(fact: &verified::Fact) -> String {
+    let mut before: BTreeSet<String> = BTreeSet::new();
+    let mut after: BTreeSet<String> = BTreeSet::new();
+    if fact.before != "absent" {
+        for value in fact.before.as_str().split(',') { if !value.is_empty() { before.insert(value.to_string()); } }
+    }
+    if fact.after != "absent" {
+        for value in fact.after.as_str().split(',') { if !value.is_empty() { after.insert(value.to_string()); } }
+    }
+    let mut gained = String::new();
+    let mut lost = String::new();
+    for value in &after {
+        if !before.contains(value) {
+            if !gained.is_empty() { gained.push(','); }
+            gained.push_str(value);
+        }
+    }
+    for value in &before {
+        if !after.contains(value) {
+            if !lost.is_empty() { lost.push(','); }
+            lost.push_str(value);
+        }
+    }
+    format!("{} level=checked-ir changed=authority authority-gained={} authority-lost={} entry-before={} entry-after={}\n",
+        semantic::quote(&fact.identity), semantic::quote(&gained), semantic::quote(&lost),
+        fact.before != "absent", fact.after != "absent")
+}
+pub fn compare(before: &semantic::Catalog, old: &crate::check::CheckedProgram,
+    after: &semantic::Catalog, new: &crate::check::CheckedProgram, text_identical: bool, limit: usize, detail: &str) -> Result<String, String> {
+    let mut selected = detail.to_string();
+    if !detail.is_empty() {
+        let mut found = Vec::new(); let mut choices = String::new();
+        for candidate in semantic::selector_candidates(detail, "COMPARE")? {
+            let kind = match before.selector_kinds.get(&candidate) {
+                Some(kind) => Some(kind), None => after.selector_kinds.get(&candidate),
+            };
+            if let Some(kind) = kind {
+                if !choices.is_empty() { choices.push_str(", "); }
+                choices.push_str(&format!("{} ({kind})", semantic::quote(&candidate)));
+                found.push(candidate);
+            }
+        }
+        if found.len() > 1usize {
+            return Err(format!("{} E_COMPARE_AMBIGUOUS select one canonical identity: {choices}", semantic::quote(detail)));
+        }
+        if let Some(identity) = found.pop() {
+            if identity.contains('@') && !before.by_identity.contains_key(&identity) && !after.by_identity.contains_key(&identity) {
+                return Err(format!("{} E_COMPARE_IDENTITY selected metadata has no comparable source item", semantic::quote(&identity)));
+            }
+            selected = identity;
+        }
+        else if detail.contains('@') {
+            return Err(format!("{} E_COMPARE_IDENTITY no matching canonical source identity", semantic::quote(detail)));
+        }
+    }
+    let detail = selected.as_str();
+    let old_meaning = identity(old);
+    let new_meaning = identity(new);
+    let old_exact = exact_identity(old);
+    let new_exact = exact_identity(new);
+    let mut out = format!("program level=checked-ir identity-domain=velvalia-checked-meaning-1 before={} after={} exact-before={} exact-after={}\n",
+        old_meaning, new_meaning, old_exact, new_exact);
+    let verdict = if old_meaning == new_meaning {
+        if text_identical { "text identical, checked IR identical" }
+        else { "text differs, checked IR identical" }
+    } else { "checked IR differs" };
+    out.push_str(&format!("program level=checked-ir verdict={} diagnostic-metadata={}\n",
+        semantic::quote(verdict), if old_exact == new_exact { "identical" } else { "differs" }));
+    let verified = verified::changes(before, old, after, new)?;
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for value in &before.items { names.insert(value.identity.clone()); }
+    for value in &after.items { names.insert(value.identity.clone()); }
+    let mut source: Vec<(String, String)> = Vec::new();
+    for name in names {
+        if !detail.is_empty() && detail != name { continue; }
+        let old_item = before.by_identity.get(&name).map(|index| &before.items[*index]);
+        let new_item = after.by_identity.get(&name).map(|index| &after.items[*index]);
+        let delta = match (old_item, new_item) {
+            (Some(left), Some(right)) => item_delta(left, right),
+            (Some(_), None) => "removed".to_string(),
+            (None, Some(_)) => "added".to_string(),
+            _ => String::new(),
+        };
+        if !delta.is_empty() { source.push((name, delta)); }
+    }
+    // Review samples every category before one large category can exhaust the
+    // bound. Generated IR names follow named facts; all remain addressable.
+    // This is presentation order only, never an identity or proof projection.
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for index in 0usize..source.len() { groups[1usize].push(index); }
+    let mut layout_changes = 0usize;
+    let mut type_changes = 0usize;
+    let mut destructor_changes = 0usize;
+    for generated in 0usize..2usize {
+        for index in 0usize..verified.len() {
+            let fact = &verified[index];
+            if !detail.is_empty() && detail != fact.identity { continue; }
+            if fact.identity.contains('$') != (generated == 1usize) { continue; }
+            let group = match fact.kind.as_str() {
+                "authority" => 0usize,
+                "instance" => 3usize,
+                "layout" => { layout_changes += 1usize; 2usize },
+                "type-identity" => { type_changes += 1usize; 2usize },
+                _ => { destructor_changes += 1usize; 2usize },
+            };
+            groups[group].push(index);
+        }
+    }
+    let verified_changes = groups[0usize].len() + groups[2usize].len() + groups[3usize].len();
+    let changed = verified_changes + source.len();
+    let mut positions: Vec<usize> = vec![0usize; 4usize];
+    let mut emitted = 0usize;
+    while emitted < limit && emitted < changed {
+        for group in 0usize..4usize {
+            if emitted == limit { break; }
+            let at = positions[group];
+            if at == groups[group].len() { continue; }
+            let index = groups[group][at];
+            positions[group] += 1usize;
+            if group == 1usize {
+                out.push_str(&format!("{} level=source-claim changed={}\n",
+                    semantic::quote(&source[index].0), source[index].1));
+            } else {
+                let fact = &verified[index];
+                if fact.kind == "authority" { out.push_str(&authority_fact(fact)); }
+                else {
+                    out.push_str(&format!("{} level=checked-ir changed={} before={} after={}\n",
+                        semantic::quote(&fact.identity), fact.kind, semantic::quote(&fact.before), semantic::quote(&fact.after)));
+                }
+            }
+            emitted += 1usize;
+        }
+    }
+    out.push_str(&format!("program changed-facts={} checked-facts={} source-facts={} shown={} omitted={} authority-facts={} layout-facts={} type-identity-facts={} destructor-facts={} instance-facts={} detail=--id identity\n",
+        changed, verified_changes, source.len(), emitted, changed - emitted,
+        groups[0usize].len(), layout_changes, type_changes, destructor_changes, groups[3usize].len()));
+    Ok(out)
+}
+
+
+// A dynamic call may receive any checked implementation of its exact interface.
+// Binding order is local to the body; unrelated witness arena entries are skipped.
+pub(crate) fn dynamic_witnesses(program: &ir::Program, function: &ir::Function) -> Vec<usize> {
+    let mut selected = Vec::new();
+    for instruction in &function.body {
+        match instruction.op {
+            ir::Op::DynBind { witness, .. } => {
+                if !selected.contains(&witness) { selected.push(witness); }
+            }
+            ir::Op::DynCall { callee, .. } => {
+                let ir::TypeKind::Ref { inner, .. } = program.types[function.locals[callee].ty].kind else { continue; };
+                for (index, witness) in program.dyn_witnesses.iter().enumerate() {
+                    if witness.interface == inner && !selected.contains(&index) { selected.push(index); }
+                }
+            }
+            _ => {}
+        }
+    }
+    selected
+}
+
+// Canonical numbering is discovered from one checked root in instruction/local
+// order. Unrelated functions/types cannot renumber this closure. Every owning
+// type's destructor is included conservatively, even if a path is unreachable.
+fn include(map: &mut Vec<Option<usize>>, order: &mut Vec<usize>, index: usize) {
+    if map[index].is_none() {
+        map[index] = Some(order.len());
+        order.push(index);
+    }
+}
+fn children(kind: &ir::TypeKind) -> Vec<usize> {
+    let mut out = Vec::new();
+    match kind {
+        ir::TypeKind::Function { params, result, .. } => { out.extend_from_slice(params); out.push(*result); }
+        ir::TypeKind::Dyn { slots, .. } => {
+            for slot in slots { out.extend_from_slice(&slot.params); out.push(slot.result); }
+        }
+        ir::TypeKind::Struct { fields, .. } => {
+            for field in fields { out.push(field.ty); }
+        }
+        ir::TypeKind::Enum { variants, .. } => {
+            for variant in variants { for field in &variant.fields { out.push(field.ty); } }
+        }
+        ir::TypeKind::Ref { inner, .. } | ir::TypeKind::Slice { inner, .. }
+        | ir::TypeKind::Array { inner, .. } | ir::TypeKind::Vec { inner }
+        | ir::TypeKind::Box { inner } | ir::TypeKind::Cell { inner }
+        | ir::TypeKind::RefCell { inner } => out.push(*inner),
+        ir::TypeKind::Guard { reference, .. } => out.push(*reference),
+        _ => {}
+    }
+    out
+}
+fn remap_type(value: &mut ir::Type, types: &[Option<usize>], diagnostic_metadata: bool) {
+    if !diagnostic_metadata { value.name = String::new(); }
+    match &mut value.kind {
+        ir::TypeKind::Dyn { slots, .. } => {
+            for at in 0usize..slots.len() {
+                let slot = &mut slots[at];
+                if !diagnostic_metadata { slot.name = String::new(); }
+                for index in 0usize..slot.params.len() { slot.params[index] = types[slot.params[index]].unwrap(); }
+                slot.result = types[slot.result].unwrap();
+            }
+        }
+        ir::TypeKind::Function { params, result, .. } => {
+            for index in 0usize..params.len() { params[index] = types[params[index]].unwrap(); }
+            *result = types[*result].unwrap();
+        }
+        ir::TypeKind::Struct { fields, .. } => {
+            for index in 0usize..fields.len() {
+                if !diagnostic_metadata { fields[index].name = String::new(); }
+                fields[index].ty = types[fields[index].ty].unwrap();
+            }
+        }
+        ir::TypeKind::Enum { variants, .. } => {
+            for index in 0usize..variants.len() {
+                let variant = &mut variants[index];
+                if !diagnostic_metadata { variant.name = String::new(); }
+                for field in 0usize..variant.fields.len() {
+                    if !diagnostic_metadata { variant.fields[field].name = String::new(); }
+                    variant.fields[field].ty = types[variant.fields[field].ty].unwrap();
+                }
+            }
+        }
+        ir::TypeKind::Ref { inner, .. } | ir::TypeKind::Slice { inner, .. }
+        | ir::TypeKind::Array { inner, .. } | ir::TypeKind::Vec { inner }
+        | ir::TypeKind::Box { inner } | ir::TypeKind::Cell { inner }
+        | ir::TypeKind::RefCell { inner } => *inner = types[*inner].unwrap(),
+        ir::TypeKind::Guard { reference, .. } => *reference = types[*reference].unwrap(),
+        _ => {}
+    }
+}
+pub struct ClosureIdentity {
+    pub digest: String,
+    pub functions: Vec<usize>,
+    pub types: Vec<usize>,
+}
+pub fn closure_identity(checked: &crate::check::CheckedProgram, entry: usize, diagnostic_metadata: bool) -> Result<ClosureIdentity, String> {
+    let program = checked.program();
+    if entry >= program.functions.len() { return Err("E_ENTRY unknown checked function".to_string()); }
+    let mut functions: Vec<Option<usize>> = vec![None; program.functions.len()];
+    let mut types: Vec<Option<usize>> = vec![None; program.types.len()];
+    let mut function_order: Vec<usize> = Vec::new();
+    let mut type_order: Vec<usize> = Vec::new();
+    let mut witnesses: Vec<Option<usize>> = vec![None; program.dyn_witnesses.len()];
+    let mut witness_order: Vec<usize> = Vec::new();
+    let mut destructors: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for (ty, function) in &program.destructors { destructors.insert(*ty, *function); }
+    include(&mut functions, &mut function_order, entry);
+    let mut function_at = 0usize;
+    let mut type_at = 0usize;
+    let mut witness_at = 0usize;
+    while function_at < function_order.len() || type_at < type_order.len() || witness_at < witness_order.len() {
+        while function_at < function_order.len() {
+            let function = &program.functions[function_order[function_at]];
+            include(&mut types, &mut type_order, function.result);
+            for local in &function.locals { include(&mut types, &mut type_order, local.ty); }
+            for instruction in &function.body {
+                if let ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } = instruction.op {
+                    include(&mut functions, &mut function_order, function);
+                }
+            }
+            for witness in dynamic_witnesses(program, function) {
+                include(&mut witnesses, &mut witness_order, witness);
+            }
+            function_at += 1usize;
+        }
+        while witness_at < witness_order.len() {
+            let witness = &program.dyn_witnesses[witness_order[witness_at]];
+            include(&mut types, &mut type_order, witness.interface);
+            include(&mut types, &mut type_order, witness.payload);
+            for method in &witness.methods { include(&mut functions, &mut function_order, *method); }
+            if let Some(drop) = witness.drop { include(&mut functions, &mut function_order, drop); }
+            witness_at += 1usize;
+        }
+        while type_at < type_order.len() {
+            let ty = type_order[type_at];
+            for child in children(&program.types[ty].kind) { include(&mut types, &mut type_order, child); }
+            if let Some(function) = destructors.get(&ty) { include(&mut functions, &mut function_order, *function); }
+            type_at += 1usize;
+        }
+    }
+    let mut projected = ir::Program { sources: Vec::new(), types: Vec::new(), functions: Vec::new(), destructors: Vec::new(), dyn_witnesses: Vec::new() };
+    let mut source_ids: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for original in &type_order {
+        let mut value = program.types[*original].clone();
+        remap_type(&mut value, &types, diagnostic_metadata);
+        projected.types.push(value);
+        if let Some(function) = destructors.get(original) {
+            projected.destructors.push((types[*original].unwrap(), functions[*function].unwrap()));
+        }
+    }
+    for original in &function_order {
+        let mut function = program.functions[*original].clone();
+        if diagnostic_metadata {
+            if !source_ids.contains_key(&function.file) {
+                source_ids.insert(function.file, projected.sources.len());
+                projected.sources.push(program.sources[function.file].clone());
+            }
+            function.file = *source_ids.get(&function.file).unwrap();
+            if let Some(bound) = &mut function.authority {
+                if !source_ids.contains_key(&bound.file) {
+                    source_ids.insert(bound.file, projected.sources.len());
+                    projected.sources.push(program.sources[bound.file].clone());
+                }
+                bound.file = *source_ids.get(&bound.file).unwrap();
+            }
+            spec_sources(&mut function.requires, program, &mut source_ids, &mut projected.sources);
+            spec_sources(&mut function.ensures, program, &mut source_ids, &mut projected.sources);
+        } else {
+            function.file = 0usize;
+            function.name = String::new();
+            if let Some(bound) = &mut function.authority { bound.erase_location(); }
+            erase_spec_locations(&mut function);
+        }
+        function.result = types[function.result].unwrap();
+        for index in 0usize..function.locals.len() {
+            function.locals[index].ty = types[function.locals[index].ty].unwrap();
+            if !diagnostic_metadata { function.locals[index].name = String::new(); }
+        }
+        for at in 0usize..function.body.len() {
+            let instruction = &mut function.body[at];
+            if let ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } = &mut instruction.op {
+                *function = functions[*function].unwrap();
+            }
+            if let ir::Op::DynBind { witness, .. } = &mut instruction.op {
+                *witness = witnesses[*witness].unwrap();
+            }
+            if diagnostic_metadata {
+                if let Some(file) = instruction.file {
+                    if !source_ids.contains_key(&file) {
+                        source_ids.insert(file, projected.sources.len());
+                        projected.sources.push(program.sources[file].clone());
+                    }
+                    instruction.file = Some(*source_ids.get(&file).unwrap());
+                }
+            } else {
+                instruction.file = None;
+                instruction.line = 0usize;
+                instruction.column = 0usize;
+            }
+        }
+        projected.functions.push(function);
+    }
+    for original in witness_order {
+        let mut witness = program.dyn_witnesses[original].clone();
+        witness.interface = types[witness.interface].unwrap();
+        witness.payload = types[witness.payload].unwrap();
+        for index in 0usize..witness.methods.len() { witness.methods[index] = functions[witness.methods[index]].unwrap(); }
+        witness.drop = witness.drop.map(|index| functions[index].unwrap());
+        projected.dyn_witnesses.push(witness);
+    }
+    let mut bytes = if diagnostic_metadata { b"velvalia-checked-closure-diagnostics-1\0"[..].to_vec() }
+        else { b"velvalia-checked-closure-1\0"[..].to_vec() };
+    bytes.extend_from_slice(&ir_binary::write(&projected));
+    Ok(ClosureIdentity { digest: sha256::hex_digest(&bytes), functions: function_order, types: type_order })
+}

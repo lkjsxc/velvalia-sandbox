@@ -1,0 +1,460 @@
+//! Narrow equivalence witnesses over independently admitted, closed checked roots.
+//! No source spans, declaration spelling, producer rewrites or execution samples
+//! establish equivalence here.
+use crate::check::CheckedProgram;
+use crate::ir::{Function, IntrinsicOp, Op, Place, Program, Projection, TypeKind};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn locals(values: &[usize], mapping: &[usize]) -> Vec<usize> {
+    let mut result = Vec::new();
+    for value in values { result.push(mapping[*value]); }
+    result
+}
+fn place(value: &Place, mapping: &[usize]) -> Place {
+    let mut projections = Vec::new();
+    for projection in &value.projections {
+        projections.push(match projection {
+            Projection::Deref => Projection::Deref,
+            Projection::Field(field) => Projection::Field(*field),
+            Projection::VariantField(variant, field) => Projection::VariantField(*variant, *field),
+            Projection::Index(local) => Projection::Index(mapping[*local]),
+        });
+    }
+    Place { local: mapping[value.local], projections }
+}
+fn remap(op: &Op, mapping: &[usize]) -> Op {
+    match op {
+        Op::Text { dst, bytes } => Op::Text { dst: mapping[*dst], bytes: bytes.clone() },
+        Op::ImageRef { dst, name, bytes } => Op::ImageRef { dst: mapping[*dst], name: name.clone(), bytes: bytes.clone() },
+        Op::Int { dst, value } => Op::Int { dst: mapping[*dst], value: *value },
+        Op::Float { dst, bits } => Op::Float { dst: mapping[*dst], bits: *bits },
+        Op::Unit { dst } => Op::Unit { dst: mapping[*dst] },
+        Op::Read { dst, place: source, moving } => Op::Read {
+            dst: mapping[*dst], place: place(source, mapping), moving: *moving,
+        },
+        Op::Borrow { dst, place: source, mutable } => Op::Borrow {
+            dst: mapping[*dst], place: place(source, mapping), mutable: *mutable,
+        },
+        Op::SliceBorrow { dst, place: source, mutable } => Op::SliceBorrow {
+            dst: mapping[*dst], place: place(source, mapping), mutable: *mutable,
+        },
+        Op::ViewRange { dst, place: source, start, end, inclusive, mutable } => Op::ViewRange {
+            dst: mapping[*dst], place: place(source, mapping), start: mapping[*start],
+            end: mapping[*end], inclusive: *inclusive, mutable: *mutable,
+        },
+        Op::Array { dst, elements } => Op::Array { dst: mapping[*dst], elements: locals(elements, mapping) },
+        Op::Assign { place: target, src } => Op::Assign { place: place(target, mapping), src: mapping[*src] },
+        Op::Drop { place: target } => Op::Drop { place: place(target, mapping) },
+        Op::DropIf { place: target } => Op::DropIf { place: place(target, mapping) },
+        Op::Unary { dst, op, src } => Op::Unary { dst: mapping[*dst], op: *op, src: mapping[*src] },
+        Op::Binary { dst, op, left, right } => Op::Binary {
+            dst: mapping[*dst], op: *op, left: mapping[*left], right: mapping[*right],
+        },
+        Op::Bind { dst, function, environment } => Op::Bind { dst: mapping[*dst], function: *function, environment: mapping[*environment] },
+        Op::DynBind { dst, witness, source } => Op::DynBind { dst: mapping[*dst], witness: *witness, source: mapping[*source] },
+        Op::DynCall { dst, callee, slot, args } => Op::DynCall { dst: mapping[*dst], callee: mapping[*callee], slot: *slot, args: locals(args, mapping) },
+        Op::Invoke { dst, callee, args } => Op::Invoke { dst: mapping[*dst], callee: mapping[*callee], args: locals(args, mapping) },
+        Op::Call { dst, function, args } => Op::Call {
+            dst: mapping[*dst], function: *function, args: locals(args, mapping),
+        },
+        Op::Struct { dst, fields } => Op::Struct { dst: mapping[*dst], fields: locals(fields, mapping) },
+        Op::Variant { dst, variant, fields } => Op::Variant {
+            dst: mapping[*dst], variant: *variant, fields: locals(fields, mapping),
+        },
+        Op::Discriminant { dst, src } => Op::Discriminant { dst: mapping[*dst], src: mapping[*src] },
+        Op::TagTest { dst, place: source, variant } => Op::TagTest {
+            dst: mapping[*dst], place: place(source, mapping), variant: *variant,
+        },
+        Op::Intrinsic { dst, name, args } => Op::Intrinsic {
+            dst: mapping[*dst], name: *name, args: locals(args, mapping),
+        },
+        Op::If { condition } => Op::If { condition: mapping[*condition] },
+        Op::Else => Op::Else,
+        Op::End => Op::End,
+        Op::Loop => Op::Loop,
+        Op::Break => Op::Break,
+        Op::Continue => Op::Continue,
+        Op::BreakTo { depth } => Op::BreakTo { depth: *depth },
+        Op::ContinueTo { depth } => Op::ContinueTo { depth: *depth },
+        Op::Return { src } => Op::Return { src: mapping[*src] },
+        Op::Trap { message } => Op::Trap { message: message.clone() },
+    }
+}
+
+fn scalar(program: &Program, ty: usize) -> bool {
+    matches!(program.types[ty].kind, TypeKind::Unit | TypeKind::Bool | TypeKind::Char | TypeKind::Int { .. } | TypeKind::F32 | TypeKind::F64)
+}
+
+fn local_operands(op: &Op, out: &mut Vec<usize>) {
+    match op {
+        Op::Bind { dst, environment, .. } | Op::DynBind { dst, source: environment, .. } => { out.push(*dst); out.push(*environment); }
+        Op::Invoke { dst, callee, args } | Op::DynCall { dst, callee, args, .. } => {
+            out.push(*dst); out.push(*callee); out.extend_from_slice(args);
+        }
+        Op::Text { dst, .. } | Op::ImageRef { dst, .. } | Op::Int { dst, .. } | Op::Float { dst, .. }
+        | Op::Unit { dst } => out.push(*dst),
+        Op::Read { dst, place, .. } | Op::Borrow { dst, place, .. } | Op::SliceBorrow { dst, place, .. }
+        | Op::TagTest { dst, place, .. } => { out.push(*dst); place_operands(place, out); }
+        Op::ViewRange { dst, place, start, end, .. } => {
+            out.push(*dst); place_operands(place, out); out.push(*start); out.push(*end);
+        }
+        Op::Array { dst, elements: values } | Op::Struct { dst, fields: values }
+        | Op::Variant { dst, fields: values, .. } | Op::Call { dst, args: values, .. }
+        | Op::Intrinsic { dst, args: values, .. } => { out.push(*dst); out.extend_from_slice(values); }
+        Op::Assign { place, src } => { place_operands(place, out); out.push(*src); }
+        Op::Drop { place } | Op::DropIf { place } => place_operands(place, out),
+        Op::Unary { dst, src, .. } | Op::Discriminant { dst, src } => { out.push(*dst); out.push(*src); }
+        Op::Binary { dst, left, right, .. } => { out.push(*dst); out.push(*left); out.push(*right); }
+        Op::If { condition } => out.push(*condition),
+        Op::Return { src } => out.push(*src),
+        Op::Else | Op::End | Op::Loop | Op::Break | Op::Continue | Op::BreakTo { .. }
+        | Op::ContinueTo { .. } | Op::Trap { .. } => {}
+    }
+}
+fn place_operands(place: &Place, out: &mut Vec<usize>) {
+    out.push(place.local);
+    for projection in &place.projections {
+        if let Projection::Index(index) = projection { out.push(*index); }
+    }
+}
+
+// Exact positional equality after an explicit bijection of live local slots.
+// Removed slots are only the proved administrative call temporaries below.
+fn normalized(function: &Function, calls: &[usize], erased: &BTreeSet<usize>) -> Option<Function> {
+    let mut value = function.clone();
+    value.name = String::new(); value.file = 0usize;
+    if let Some(bound) = &mut value.authority { bound.erase_location(); }
+    for index in 0usize..value.requires.len() { value.requires[index].erase_location(); }
+    for index in 0usize..value.ensures.len() { value.ensures[index].erase_location(); }
+    let mut mapping = vec![function.locals.len(); function.locals.len()];
+    value.locals.clear();
+    let mut operands = Vec::new();
+    for param in 0usize..function.params { operands.push(param); }
+    for instruction in &function.body { local_operands(&instruction.op, &mut operands); }
+    for local in operands {
+        if erased.contains(&local) { return None; }
+        if mapping[local] == function.locals.len() {
+            mapping[local] = value.locals.len();
+            let mut slot = function.locals[local].clone();
+            slot.name = String::new(); value.locals.push(slot);
+        }
+    }
+    // Preserve the remaining unused slot descriptors; only explicitly
+    // eliminated administrative call slots may disappear.
+    for local in 0usize..function.locals.len() {
+        if mapping[local] == function.locals.len() && !erased.contains(&local) {
+            mapping[local] = value.locals.len();
+            let mut slot = function.locals[local].clone();
+            slot.name = String::new(); value.locals.push(slot);
+        }
+    }
+    for index in 0usize..value.body.len() {
+        let instruction = &mut value.body[index];
+        instruction.file = None; instruction.line = 0usize; instruction.column = 0usize;
+        instruction.op = remap(&instruction.op, &mapping);
+        if let Op::Call { function, .. } | Op::Bind { function, .. } = &mut instruction.op {
+            if calls[*function] == usize::MAX { return None; }
+            *function = calls[*function];
+        }
+    }
+    Some(value)
+}
+
+struct Statement {
+    end: usize,
+    binding: usize,
+    footprint: BTreeSet<usize>,
+    traps: bool,
+}
+
+// Initializers in the fragment only read existing storage and construct fresh
+// slots. No indexed or variant projection, move from existing storage, borrow,
+// mutation through a reference, arbitrary intrinsic, call or control edge.
+fn statement(program: &Program, function: &Function, start: usize, prior: &BTreeSet<usize>) -> Option<Statement> {
+    let mut fresh: BTreeSet<usize> = BTreeSet::new();
+    let mut footprint: BTreeSet<usize> = BTreeSet::new();
+    let mut traps = false;
+    for at in start..function.body.len() {
+        let op = &function.body[at].op;
+        let destination = match op {
+            Op::Int { dst, .. } | Op::Float { dst, .. } | Op::Unit { dst } => *dst,
+            Op::Read { dst, place, moving } => {
+                if *moving || !scalar(program, function.locals[*dst].ty) { return None; }
+                let mut ty = function.locals[place.local].ty;
+                for projection in &place.projections {
+                    ty = match (projection, &program.types[ty].kind) {
+                        (Projection::Deref, TypeKind::Ref { inner, .. }) => *inner,
+                        (Projection::Field(field), TypeKind::Struct { fields, .. }) => fields[*field].ty,
+                        _ => return None,
+                    };
+                }
+                *dst
+            }
+            Op::Binary { dst, left, right, .. } => {
+                if !scalar(program, function.locals[*left].ty) || !scalar(program, function.locals[*right].ty) { return None; }
+                traps = true;
+                *dst
+            }
+            Op::Intrinsic { dst, name: IntrinsicOp::VecNew, args } if args.is_empty() => *dst,
+            Op::Assign { place, src } => {
+                if !place.projections.is_empty() || prior.contains(&place.local) || fresh.contains(&place.local) || !fresh.contains(src) { return None; }
+                footprint.insert(place.local); footprint.insert(*src);
+                return Some(Statement { end: at + 1usize, binding: place.local, footprint, traps });
+            }
+            _ => return None,
+        };
+        if prior.contains(&destination) || !fresh.insert(destination) { return None; }
+        let mut operands = Vec::new(); local_operands(op, &mut operands);
+        for local in operands { footprint.insert(local); }
+    }
+    None
+}
+fn independent(left: &Statement, right: &Statement) -> bool {
+    if left.traps && right.traps { return false; }
+    for local in &left.footprint { if right.footprint.contains(local) { return false; } }
+    true
+}
+
+fn scalar_drop(op: &Op, local: usize) -> bool {
+    matches!(op, Op::Drop { place } if place.local == local && place.projections.is_empty())
+}
+
+fn same_erasing(old: &Function, new: &Function, old_calls: &[usize], new_calls: &[usize], erased: &BTreeSet<usize>) -> bool {
+    let empty: BTreeSet<usize> = BTreeSet::new();
+    match (normalized(old, old_calls, &empty), normalized(new, new_calls, erased)) {
+        (Some(before), Some(after)) => before == after,
+        _ => false,
+    }
+}
+
+fn same(old: &Function, new: &Function, old_calls: &[usize], new_calls: &[usize]) -> bool {
+    let empty: BTreeSet<usize> = BTreeSet::new();
+    same_erasing(old, new, old_calls, new_calls, &empty)
+}
+
+fn reorder(program: &Program, old: &Function, new: &Function, old_calls: &[usize], new_calls: &[usize]) -> bool {
+    if old.locals.len() != new.locals.len() || old.body.len() != new.body.len() || same(old, new, old_calls, new_calls) { return false; }
+    let mut prior: BTreeSet<usize> = BTreeSet::new();
+    for param in 0usize..new.params { prior.insert(param); }
+    for start in 0usize..new.body.len() {
+        // Freshness is established in a straight-line prefix, not merely
+        // by a lexical first use inside a potentially repeating loop.
+        if matches!(new.body[start].op, Op::If { .. } | Op::Else | Op::End | Op::Loop | Op::Break | Op::Continue | Op::BreakTo { .. } | Op::ContinueTo { .. } | Op::Return { .. } | Op::Trap { .. }) { break; }
+        if let Some(left) = statement(program, new, start, &prior) {
+            let mut next = prior.clone();
+            for local in &left.footprint { next.insert(*local); }
+            if let Some(right) = statement(program, new, left.end, &next) {
+                if independent(&left, &right) {
+                    let mut candidate = new.clone();
+                    candidate.body.clear();
+                    candidate.body.extend_from_slice(&new.body[..start]);
+                    candidate.body.extend_from_slice(&new.body[left.end..right.end]);
+                    candidate.body.extend_from_slice(&new.body[start..left.end]);
+                    candidate.body.extend_from_slice(&new.body[right.end..]);
+                    if same(old, &candidate, old_calls, new_calls) { return true; }
+                    // The reverse lexical cleanup of two scalar bindings can
+                    // also exchange these two adjacent, effect-free drops.
+                    if scalar(program, new.locals[left.binding].ty) && scalar(program, new.locals[right.binding].ty) {
+                        for at in right.end..candidate.body.len() {
+                            if at + 1usize < candidate.body.len() && scalar_drop(&candidate.body[at].op, right.binding)
+                                && scalar_drop(&candidate.body[at + 1usize].op, left.binding) {
+                                let first = candidate.body[at].clone();
+                                let second = candidate.body[at + 1usize].clone();
+                                candidate.body[at] = second; candidate.body[at + 1usize] = first;
+                                if same(old, &candidate, old_calls, new_calls) { return true; }
+                                candidate.body[at] = new.body[at].clone(); candidate.body[at + 1usize] = new.body[at + 1usize].clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut operands = Vec::new(); local_operands(&new.body[start].op, &mut operands);
+        for local in operands { prior.insert(local); }
+    }
+    false
+}
+
+// Restrict closed-root privacy to an ungrantable, non-test direct callee with
+// no other caller, bound callable, dynamic witness or destructor. Checked IR
+// deliberately has no authored source visibility bit.
+fn private_helper(checked: &CheckedProgram, helper: usize, caller: usize) -> bool {
+    let program = checked.program();
+    let function = &program.functions[helper];
+    if function.test || function.name == "main" || function.name == "probe"
+        || function.authority.is_some() || !function.requires.is_empty() || !function.ensures.is_empty()
+        || crate::entry_grants::validate(program, helper).is_ok()
+        || crate::child_image::manifest_program(checked.program(), helper).is_ok() { return false; }
+    for operation in &super::authority_summaries(checked)[helper] {
+        if crate::ir::authority_operation(operation) { return false; }
+    }
+    for (_, target) in &program.destructors { if *target == helper { return false; } }
+    for witness in &program.dyn_witnesses {
+        if witness.methods.contains(&helper) || witness.drop == Some(helper) { return false; }
+    }
+    let mut count = 0usize;
+    for (index, owner) in program.functions.iter().enumerate() {
+        for instruction in &owner.body {
+            match &instruction.op {
+                Op::Bind { function, .. } if *function == helper => return false,
+                Op::Call { function, .. } if *function == helper => {
+                    if index != caller { return false; }
+                    count += 1usize;
+                }
+                _ => {}
+            }
+        }
+    }
+    count == 1usize
+}
+
+// Whole-body forwarding. Only primitive Copy inputs may be forwarded, in
+// positional order, with exactly their ordinary reads and scalar drops.
+fn tail(program: &Program, old: &Function, new: &Function, helper: &Function, target: usize,
+    old_calls: &[usize], new_calls: &[usize]) -> bool {
+    if new.params != helper.params || new.result != helper.result || helper.return_source.is_some()
+        || new.body.len() != new.params * 2usize + 2usize || new.locals.len() != new.params * 2usize + 1usize { return false; }
+    let mut args = Vec::new();
+    for param in 0usize..new.params {
+        if !scalar(program, new.locals[param].ty) || new.locals[param].ty != helper.locals[param].ty
+            || new.locals[param].mutable != helper.locals[param].mutable { return false; }
+        let dst = new.params + param;
+        if new.body[param].op != (Op::Read { dst, place: Place::local(param), moving: false }) { return false; }
+        args.push(dst);
+        if !scalar_drop(&new.body[new.params + 1usize + param].op, new.params - 1usize - param) { return false; }
+    }
+    let dst = new.params * 2usize;
+    if new.body[new.params].op != (Op::Call { dst, function: target, args }) || new.body.last().unwrap().op != (Op::Return { src: dst }) { return false; }
+    let mut expanded = new.clone();
+    expanded.locals = helper.locals.clone(); expanded.body = helper.body.clone();
+    same(old, &expanded, old_calls, new_calls)
+}
+
+// Statement extraction: a unit helper receives only fresh reborrows of
+// caller reference parameters or Copy reads of caller parameters. Each helper
+// parameter can only be read/reborrowed, never reassigned, moved or returned.
+fn statement_helper(program: &Program, old: &Function, new: &Function, helper: &Function, target: usize,
+    old_calls: &[usize], new_calls: &[usize]) -> bool {
+    if !matches!(program.types[helper.result].kind, TypeKind::Unit) || helper.return_source.is_some() { return false; }
+    let mut call = 0usize;
+    while call < new.body.len() {
+        if matches!(&new.body[call].op, Op::Call { function, .. } if *function == target) { break; }
+        call += 1usize;
+    }
+    if call < helper.params || call + 1usize >= new.body.len() { return false; }
+    let (dst, args) = match &new.body[call].op {
+        Op::Call { dst, args, .. } => (*dst, args),
+        _ => return false,
+    };
+    if !scalar_drop(&new.body[call + 1usize].op, dst) { return false; }
+    let start = call - helper.params;
+    let mut mapping = Vec::new();
+    let mut administrative: BTreeSet<usize> = BTreeSet::new();
+    administrative.insert(dst);
+    for param in 0usize..helper.params {
+        let arg = args[param];
+        let source = match &new.body[start + param].op {
+            Op::Read { dst, place, moving: false } if *dst == arg && place.projections.is_empty()
+                && super::is_copy(&program.types, helper.locals[param].ty) => place.local,
+            Op::Borrow { dst, place, mutable } if *dst == arg && place.projections.len() == 1usize
+                && place.projections[0usize] == Projection::Deref => {
+                if !matches!(program.types[helper.locals[param].ty].kind, TypeKind::Ref { mutable: mode, .. } if mode == *mutable) { return false; }
+                place.local
+            }
+            _ => return false,
+        };
+        if source >= new.params || arg < new.params || helper.locals[param].mutable
+            || new.locals[source].ty != helper.locals[param].ty || mapping.contains(&source)
+            || !administrative.insert(arg) { return false; }
+        mapping.push(source);
+    }
+    // Removed temporary slots cannot be observed elsewhere, even in an
+    // unreachable branch or via an index embedded in a place.
+    for (at, instruction) in new.body.iter().enumerate() {
+        if at >= start && at <= call + 1usize { continue; }
+        let mut operands = Vec::new(); local_operands(&instruction.op, &mut operands);
+        for local in operands { if administrative.contains(&local) { return false; } }
+    }
+    if helper.body.len() < helper.params + 2usize { return false; }
+    let end = helper.body.len() - helper.params - 2usize;
+    let returned = match helper.body[end].op { Op::Unit { dst } => dst, _ => return false };
+    if returned < helper.params || helper.body.last().unwrap().op != (Op::Return { src: returned }) { return false; }
+    for param in 0usize..helper.params {
+        if !scalar_drop(&helper.body[end + param + 1usize].op, helper.params - 1usize - param) { return false; }
+    }
+    let mut expanded = new.clone();
+    for at in helper.params..helper.locals.len() {
+        mapping.push(expanded.locals.len()); expanded.locals.push(helper.locals[at].clone());
+    }
+    expanded.body.clear();
+    expanded.body.extend_from_slice(&new.body[..start]);
+    for instruction in &helper.body[..end] {
+        // Straight line only. All parameter uses must be explicitly
+        // nonmoving reads or reborrows; they may not escape as bare operands.
+        if matches!(instruction.op, Op::If { .. } | Op::Else | Op::End | Op::Loop | Op::Break | Op::Continue
+            | Op::BreakTo { .. } | Op::ContinueTo { .. } | Op::Return { .. }) { return false; }
+        let mut operands = Vec::new(); local_operands(&instruction.op, &mut operands);
+        if operands.contains(&returned) { return false; }
+        for local in operands {
+            if local < helper.params {
+                let allowed = match &instruction.op {
+                    Op::Read { dst, place, moving: false } => *dst >= helper.params && place.local == local
+                        && place.projections.is_empty() && super::is_copy(&program.types, helper.locals[local].ty),
+                    Op::Borrow { dst, place, .. } => *dst >= helper.params && place.local == local
+                        && place.projections.len() == 1usize && place.projections[0usize] == Projection::Deref,
+                    _ => false,
+                };
+                if !allowed { return false; }
+            }
+        }
+        let mut value = instruction.clone(); value.op = remap(&value.op, &mapping); expanded.body.push(value);
+    }
+    expanded.body.extend_from_slice(&new.body[call + 2usize..]);
+    administrative.insert(mapping[returned]);
+    same_erasing(old, &expanded, old_calls, new_calls, &administrative)
+}
+
+pub struct Witnesses {
+    pub functions: BTreeMap<String, String>,
+    pub helpers: BTreeSet<String>,
+}
+
+// The certificate's correspondence keys select the proposed pairs only. The
+// checker compares the full typed operation graphs, including all call targets.
+// No changed type/witness/cleanup row is exempted by the caller.
+pub fn prove(old: &CheckedProgram, new: &CheckedProgram, old_ids: &[String], new_ids: &[String],
+    changed: &BTreeSet<String>) -> Witnesses {
+    let mut out = Witnesses { functions: BTreeMap::new(), helpers: BTreeSet::new() };
+    let before = old.program(); let after = new.program();
+    if changed.is_empty() || before.types != after.types || before.dyn_witnesses != after.dyn_witnesses { return out; }
+    let old_calls: Vec<usize> = (0usize..old_ids.len()).collect();
+    let mut positions: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, identity) in old_ids.iter().enumerate() { positions.insert(identity.clone(), index); }
+    let mut new_calls = Vec::new();
+    for identity in new_ids { new_calls.push(*positions.get(identity).unwrap_or(&usize::MAX)); }
+    for witness in &after.dyn_witnesses {
+        for method in &witness.methods { if new_calls[*method] != *method { return out; } }
+        if let Some(drop) = witness.drop { if new_calls[drop] != drop { return out; } }
+    }
+    for identity in changed {
+        let old_at = match old_ids.iter().position(|name| name == identity) { Some(at) => at, None => continue };
+        let new_at = match new_ids.iter().position(|name| name == identity) { Some(at) => at, None => continue };
+        let original = &before.functions[old_at]; let candidate = &after.functions[new_at];
+        if reorder(after, original, candidate, &old_calls, &new_calls) {
+            out.functions.insert(identity.clone(), "adjacent-independent-statements".to_string()); continue;
+        }
+        for instruction in &candidate.body {
+            if let Op::Call { function: target, .. } = instruction.op {
+                if new_calls[target] != usize::MAX || !private_helper(new, target, new_at) { continue; }
+                let helper = &after.functions[target];
+                if tail(after, original, candidate, helper, target, &old_calls, &new_calls)
+                    || statement_helper(after, original, candidate, helper, target, &old_calls, &new_calls) {
+                    out.functions.insert(identity.clone(), "private-helper-extraction".to_string());
+                    out.helpers.insert(new_ids[target].clone());
+                    out.functions.insert(new_ids[target].clone(), "private-helper-extraction".to_string()); break;
+                }
+            }
+        }
+    }
+    out
+}

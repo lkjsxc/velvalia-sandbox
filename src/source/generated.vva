@@ -1,0 +1,277 @@
+//! Explicit generated sources are loader inputs, never ambient build-script effects.
+use super::*;
+use crate::ast::macros::MacroProviderEnvironmentInput;
+
+fn token(tokens: &[MacroToken], at: usize, text: &str) -> bool {
+    tokens.get(at).is_some_and(|token| token.text == text && token.kind != 2u8 && token.kind != 3u8)
+}
+fn string_expression(program: &Program, invocation: &MacroInvocation,
+    tokens: &[MacroToken], at: &mut usize, environment: &[MacroProviderEnvironmentInput])
+    -> Result<String, (String, String)> {
+    let malformed = || ("E_INCLUDE_PATH".to_string(),
+        "include! needs a string literal or selected env!/concat! string expression".to_string());
+    let Some(first) = tokens.get(*at) else { return Err(malformed()); };
+    if first.kind == 2u8 || first.kind == 3u8 {
+        *at += 1usize;
+        return Ok(first.text.clone());
+    }
+    let name = syntax::identifier_name(&first.text);
+    if first.kind != 0u8 || (name != "env" && name != "concat")
+        || !token(tokens, *at + 1usize, "!") { return Err(malformed()); }
+    let close = if token(tokens, *at + 2usize, "(") { ")" }
+        else if token(tokens, *at + 2usize, "[") { "]" }
+        else if token(tokens, *at + 2usize, "{") { "}" }
+        else { return Err(malformed()); };
+    if !syntax::macros::imports::unbound_source_builtin(program, invocation, name, first.span) {
+        return Err(("E_INCLUDE_PATH".to_string(), "include path macros must use the unshadowed env/concat built-ins".to_string()));
+    }
+    let env = name == "env";
+    *at += 3usize;
+    if env {
+        let Some(name) = tokens.get(*at) else { return Err(malformed()); };
+        if name.kind != 2u8 { return Err(malformed()); }
+        let name = name.text.clone();
+        *at += 1usize;
+        let mut custom = None;
+        if token(tokens, *at, ",") {
+            *at += 1usize;
+            if !token(tokens, *at, close) {
+                let Some(message) = tokens.get(*at) else { return Err(malformed()); };
+                if message.kind != 2u8 { return Err(malformed()); }
+                custom = Some(message.text.clone());
+                *at += 1usize;
+                if token(tokens, *at, ",") { *at += 1usize; }
+            }
+        }
+        if !token(tokens, *at, close) { return Err(malformed()); }
+        *at += 1usize;
+        for value in environment {
+            if value.name == name { return Ok(value.value.clone()); }
+        }
+        return Err(("E_INCLUDE_ENV".to_string(), custom.unwrap_or_else(||
+            format!("environment variable {name} is not selected for this provider"))));
+    }
+    let mut value = String::new();
+    while !token(tokens, *at, close) {
+        value.push_str(&string_expression(program, invocation, tokens, at, environment)?);
+        if token(tokens, *at, ",") { *at += 1usize; }
+        else if !token(tokens, *at, close) { return Err(malformed()); }
+    }
+    *at += 1usize;
+    Ok(value)
+}
+
+pub(super) fn selected(program: &Program, invocation: &MacroInvocation)
+    -> Result<(usize, usize), (String, String)> {
+    let root = program.scopes[invocation.scope].crate_root;
+    let Some(owner) = program.macro_providers.iter().position(|provider| provider.root == Some(root)) else {
+        return Err(("E_INCLUDE_SELECTION".to_string(), "include! requires a selected provider crate".to_string()));
+    };
+    let provider = &program.macro_providers[owner].input;
+    let mut at = 0usize;
+    // A bare character is not a string expression, although concat! accepts characters.
+    if invocation.tokens.first().is_some_and(|token| token.kind == 3u8) {
+        return Err(("E_INCLUDE_PATH".to_string(), "include! requires a string path, not a character".to_string()));
+    }
+    let requested = string_expression(program, invocation, &invocation.tokens, &mut at, &provider.environment)?;
+    if token(&invocation.tokens, at, ",") { at += 1usize; }
+    if at != invocation.tokens.len() {
+        return Err(("E_INCLUDE_PATH".to_string(), "include! requires exactly one string path".to_string()));
+    }
+    let path = super::include_path(&program.files[invocation.span.file].path, &requested)
+        .map_err(|message| ("E_INCLUDE_PATH".to_string(), message))?;
+    let Some(input) = provider.generated.iter().position(|selected| selected == &path) else {
+        return Err(("E_INCLUDE_SELECTION".to_string(), format!("generated source {path} is not selected for provider {}", provider.name)));
+    };
+    Ok((owner, input))
+}
+
+struct Loader<'a, F: FnMut(&str) -> Result<Option<Vec<u8>>, String>> {
+    texts: &'a mut Vec<String>,
+    read: &'a mut F,
+    diagnostics: &'a mut Vec<Diagnostic>,
+    blocked: &'a mut Vec<BlockedRegion>,
+    recovery: &'a mut Vec<Recovery>,
+    active: Vec<String>,
+}
+impl<'a, F: FnMut(&str) -> Result<Option<Vec<u8>>, String>> Loader<'a, F> {
+    fn refusal(&mut self, program: &Program, invocation: &MacroInvocation, code: &str, message: &str) {
+        let diagnostic = super::load_error(program, invocation.span, code, message);
+        self.blocked.push(BlockedRegion { path: diagnostic.path.clone(), span: invocation.span,
+            kind: "macro invocation".to_string(), reason: message.to_string() });
+        self.recovery.push(Recovery { span: invocation.span, scope: invocation.scope, block: invocation.block,
+            kind: "macro invocation".to_string(), names: Vec::new(), namespace: true, coherence: true, declarations: None,
+            diagnostic: diagnostic.clone() });
+        self.diagnostics.push(diagnostic);
+    }
+    fn include(&mut self, program: &mut Program, call: usize) -> Vec<Item> {
+        let invocation = program.macro_invocations[call].clone();
+        let (provider, input) = match selected(program, &invocation) {
+            Ok(selection) => selection,
+            Err((code, message)) => { self.refusal(program, &invocation, &code, &message); return Vec::new(); }
+        };
+        let path = program.macro_providers[provider].input.generated[input].clone();
+        if self.active.contains(&path) {
+            self.refusal(program, &invocation, "E_INCLUDE_CYCLE", "generated source recursively includes an active source file");
+            return Vec::new();
+        }
+        let bytes = match (self.read)(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                self.refusal(program, &invocation, "E_INCLUDE_MISSING", &format!("missing selected generated source {path}"));
+                return Vec::new();
+            }
+            Err(message) => {
+                self.refusal(program, &invocation, "E_IO", &format!("cannot read selected generated source {path}: {message}"));
+                return Vec::new();
+            }
+        };
+        for prior in &program.source_includes {
+            if program.files[prior.file].path == path && prior.bytes != bytes {
+                self.refusal(program, &invocation, "E_INCLUDE_CHANGED", "selected generated source changed between include sites");
+                return Vec::new();
+            }
+        }
+        let text = match String::from_utf8(bytes.clone()) {
+            Ok(text) => text,
+            Err(_) => {
+                self.refusal(program, &invocation, "E_INCLUDE_UTF8", &format!("selected generated source {path} is not valid UTF-8"));
+                return Vec::new();
+            }
+        };
+        let file = program.files.len();
+        program.files.push(SourceFile { path: path.clone(), byte_len: bytes.len(),
+            crate_root: program.scopes[invocation.scope].crate_root });
+        program.source_includes.push(SourceInclude { invocation: call, provider, input, file, bytes });
+        self.texts.push(text.clone());
+        let first_expression = program.exprs.len();
+        let first_module = program.modules.len();
+        let parsed = syntax::parse_file_report(program, &text, file, invocation.scope);
+        super::expand_includes(program, first_expression, self.read, self.diagnostics);
+        for diagnostic in parsed.diagnostics { self.diagnostics.push(diagnostic); }
+        for region in parsed.blocked { self.blocked.push(region); }
+        for failure in parsed.recovery { self.recovery.push(failure); }
+        // External modules need their own loader scheduling and selected-file policy.
+        // Refuse this new include boundary instead of discovering a wrong parent directory.
+        for index in first_module..program.modules.len() {
+            let module = &program.modules[index];
+            if module.external {
+                let diagnostic = super::load_error(program, module.span, "E_INCLUDE_MODULE",
+                    "external modules in selected generated sources require separate source discovery");
+                self.recovery.push(super::unloaded_module(program, index, &diagnostic));
+                self.diagnostics.push(diagnostic);
+            }
+        }
+        self.active.push(path);
+        let items = self.items(program, parsed.items);
+        self.active.pop();
+        items
+    }
+    fn items(&mut self, program: &mut Program, input: Vec<Item>) -> Vec<Item> {
+        let mut output = Vec::new();
+        for item in input {
+            if let Item::MacroInvocation(call) = item {
+                let invocation = program.macro_invocations[call].clone();
+                if syntax::macros::imports::unbound_include(program, &invocation) {
+                    for item in self.include(program, call) { output.push(item); }
+                    continue;
+                }
+            }
+            if let Item::Module(index) = item {
+                if !program.modules[index].external {
+                    let items = program.modules[index].items.clone();
+                    program.modules[index].items = self.items(program, items);
+                }
+            }
+            output.push(item);
+        }
+        output
+    }
+}
+
+pub(super) fn load<F: FnMut(&str) -> Result<Option<Vec<u8>>, String>>(
+    program: &mut Program, texts: &mut Vec<String>, read: &mut F,
+    diagnostics: &mut Vec<Diagnostic>, blocked: &mut Vec<BlockedRegion>, recovery: &mut Vec<Recovery>,
+) {
+    let items = program.items.clone();
+    let mut loader = Loader { texts, read, diagnostics, blocked, recovery, active: Vec::new() };
+    program.items = loader.items(program, items);
+    for included in &program.source_includes {
+        let invocation = &program.macro_invocations[included.invocation];
+        if !syntax::macros::imports::unbound_include(program, invocation) {
+            loader.refusal(program, invocation, "E_INCLUDE_SELECTION", "generated sources changed an earlier include! binding");
+        }
+    }
+}
+
+/// Validate the graph before any lexical traversal. Every edge points to an older source file.
+pub(super) fn validate(program: &Program) -> Result<(), String> {
+    let mut files = std::collections::BTreeSet::new();
+    let mut calls = std::collections::BTreeSet::new();
+    for included in &program.source_includes {
+        let Some(invocation) = program.macro_invocations.get(included.invocation) else {
+            return Err("generated source include invocation is absent".to_string());
+        };
+        let Some(file) = program.files.get(included.file) else {
+            return Err("generated source include file is absent".to_string());
+        };
+        if invocation.scope >= program.scopes.len() || invocation.span.file >= included.file
+            || invocation.span.start > invocation.span.end
+            || invocation.span.end > program.files[invocation.span.file].byte_len
+            || invocation.name != "include" || invocation.position != MacroPosition::Item
+            || invocation.parent.is_some() || invocation.block.is_some()
+            || invocation.destination != invocation.scope || !files.insert(included.file)
+            || !calls.insert(included.invocation) || included.bytes.len() != file.byte_len
+            || program.loaded_modules.iter().any(|loaded| loaded.file == included.file)
+            || file.crate_root != program.scopes[invocation.scope].crate_root
+            || file.crate_root != program.files[invocation.span.file].crate_root {
+            return Err("generated source include has no exact acyclic source owner".to_string());
+        }
+    }
+    for (index, included) in program.source_includes.iter().enumerate() {
+        let path = &program.files[included.file].path;
+        for prior in &program.source_includes[..index] {
+            if program.files[prior.file].path == *path && prior.bytes != included.bytes {
+                return Err("repeated generated source sites retain different bytes".to_string());
+            }
+        }
+        let mut ancestor = program.macro_invocations[included.invocation].span.file;
+        loop {
+            if program.files[ancestor].path == *path {
+                return Err("generated source include repeats an active ancestor path".to_string());
+            }
+            let Some(parent) = program.source_includes.iter().find(|parent| parent.file == ancestor) else { break; };
+            ancestor = program.macro_invocations[parent.invocation].span.file;
+        }
+    }
+    for (file, source) in program.files.iter().enumerate() {
+        if program.macro_providers.iter().any(|provider| provider.root == Some(source.crate_root)) {
+            let modules = program.loaded_modules.iter().filter(|loaded| loaded.file == file).count();
+            let includes = program.source_includes.iter().filter(|included| included.file == file).count();
+            if modules + includes != 1usize {
+                return Err("provider source file has no unique module or include owner".to_string());
+            }
+        }
+    }
+    validate_bindings(program).map_err(|problem| problem.message)?;
+    Ok(())
+}
+
+/// Recheck both include and nested path bindings after all declarative imports are known.
+pub(super) fn validate_bindings(program: &Program) -> Result<(), Diagnostic> {
+    for included in &program.source_includes {
+        let invocation = &program.macro_invocations[included.invocation];
+        if !syntax::macros::imports::unbound_include(program, invocation) {
+            return Err(super::load_error(program, invocation.span, "E_INCLUDE_SELECTION",
+                "generated imports changed an earlier include! binding"));
+        }
+        let (provider, input) = selected(program, invocation)
+            .map_err(|(code, message)| super::load_error(program, invocation.span, &code, &message))?;
+        if provider != included.provider || input != included.input
+            || program.files[included.file].path != program.macro_providers[provider].input.generated[input] {
+            return Err(super::load_error(program, invocation.span, "E_INCLUDE_SELECTION",
+                "generated source include differs from its selected input"));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,138 @@
+//! The v1 checked, single-page child image for the M1 machine route.
+use super::{admit, platform::Platform, Assembler, Diagnostic, Image, Span};
+use crate::{check, ir_text};
+use crate::ir::{Op, TypeKind};
+use crate::x86::*;
+
+pub(crate) const MAGIC: &[u8] = b"velvalia-user 1\n";
+pub(crate) const MAX_IR: usize = 1024 * 1024;
+pub(super) const CODE: u64 = 0x4000_0000;
+pub(super) const STACK: u64 = CODE + 4096;
+pub(super) const STACK_TOP: u64 = STACK + 4096;
+pub(super) const SUPERVISOR: u64 = 0xffff_8000_0000_0000;
+pub(super) const EXIT: u8 = 0x80;
+pub(super) const TRAP: u8 = 0x81;
+
+pub(crate) fn emit(checked: &check::CheckedProgram, entry: usize) -> Result<Image, Diagnostic> {
+    let program = checked.program();
+    let admitted = {
+        let no_grants: Vec<String> = Vec::new();
+        admit(checked, entry, &no_grants)?
+    };
+    if admitted.machine.is_some() || program.functions[entry].params != 0 {
+        return Err(Diagnostic::new(Span::default(), "E_TARGET", "velvalia-user requires fn() -> u8"));
+    }
+    for (index, function) in program.functions.iter().enumerate() {
+        if !admitted.reachable[index] { continue; }
+        if function.locals.iter().any(|local| matches!(program.types[local.ty].kind, TypeKind::F32 | TypeKind::F64))
+            || matches!(program.types[function.result].kind, TypeKind::F32 | TypeKind::F64) {
+            return Err(Diagnostic::new(super::first_site(function), "E_TARGET", "velvalia-user v1 admits integer registers only"));
+        }
+        if function.body.iter().any(|instruction| matches!(instruction.op, Op::Loop)
+            || matches!(instruction.op, Op::Call { function: target, .. } if target == index)) {
+            return Err(Diagnostic::new(super::first_site(function), "E_TARGET", "velvalia-user v1 requires bounded control flow"));
+        }
+    }
+    // Topological elimination refuses all reachable direct recursion, including mutual recursion.
+    let mut pending = admitted.reachable.clone();
+    loop {
+        let mut progress = false;
+        for (index, function) in program.functions.iter().enumerate() {
+            if !pending[index] { continue; }
+            let mut waits = false;
+            for instruction in &function.body {
+                if let Op::Call { function: target, .. } = instruction.op {
+                    if pending[target] { waits = true; break; }
+                }
+            }
+            if waits { continue; }
+            pending[index] = false;
+            progress = true;
+        }
+        let mut remaining = false;
+        for item in &pending { remaining |= *item; }
+        if !remaining { break; }
+        if !progress {
+            return Err(Diagnostic::new(Span::default(), "E_TARGET", "velvalia-user v1 refuses recursive calls"));
+        }
+    }
+    let image = admitted.encode(&[0u8; 0], true)?;
+    if image.bytes.len() > 4096 {
+        return Err(Diagnostic::new(Span::default(), "E_TARGET", "velvalia-user text exceeds one page"));
+    }
+    Ok(image)
+}
+
+pub(crate) fn pack(checked: &check::CheckedProgram, entry: usize, image: &Image) -> Result<Vec<u8>, Diagnostic> {
+    let ir = ir_text::write(checked.program());
+    if ir.len() > MAX_IR {
+        return Err(Diagnostic::new(Span::default(), "E_TARGET", "velvalia-user checked IR exceeds the image limit"));
+    }
+    let mut artifact = MAGIC.to_vec();
+    for word in [entry, ir.len()] {
+        for index in 0..4 { artifact.push((word >> (8 * index)) as u8); }
+    }
+    artifact.extend_from_slice(ir.as_bytes());
+    artifact.extend_from_slice(&image.bytes);
+    Ok(artifact)
+}
+
+pub(crate) fn unpack(bytes: &[u8]) -> Option<(usize, &[u8], &[u8])> {
+    let start = MAGIC.len();
+    let ir_at = start + 8;
+    if !bytes.starts_with(MAGIC) || bytes.len() <= ir_at { return None; }
+    let read = |at: usize| -> usize {
+        let mut word = 0usize;
+        for index in 0..4 { word |= (bytes[at + index] as usize) << (8 * index); }
+        word
+    };
+    let ir_bytes = read(start + 4);
+    if ir_bytes > MAX_IR || bytes.len() <= ir_at + ir_bytes || bytes.len() - ir_at - ir_bytes > 4096 {
+        return None;
+    }
+    Some((read(start), &bytes[ir_at..ir_at + ir_bytes], &bytes[ir_at + ir_bytes..]))
+}
+
+pub(super) fn emit_entry(a: &mut Assembler, p: Platform, entry: usize, messages: &[String]) -> (usize, usize) {
+    a.immediate(STACK_FLOOR, STACK);
+    a.call(entry);
+    a.raw(&[0xcd, EXIT, 0x0f, 0x0b]); // int exit; ud2
+    let entry_text = a.bytes.len();
+    a.bind(p.grow_stack);
+    a.mov(R11, A);
+    a.immediate(A, 0);
+    a.jump_register(R11);
+    a.bind(p.trap);
+    for kind in 0..4 {
+        let probe: &str = match kind {
+            0 => "velvalia-user supervisor read probe",
+            1 => "velvalia-user executable write probe",
+            2 => "velvalia-user writable execute probe",
+            _ => "velvalia-user deadline probe",
+        };
+        let address = match kind { 0 => SUPERVISOR, 1 => CODE, 2 => STACK, _ => 0 };
+        for (index, message) in messages.iter().enumerate() {
+            if message.as_str() != probe { continue; }
+            let ordinary = a.label();
+            a.immediate(R11, 16 + index as u64);
+            a.compare(A, R11);
+            a.condition(5, ordinary);
+            a.immediate(R11, address);
+            match kind {
+                0 => a.load(R11, R11, 0),
+                1 => a.store_width(R11, 0, A, 1),
+                2 => a.jump_register(R11),
+                _ => {
+                    let waiting = a.label();
+                    a.bind(waiting);
+                    a.raw(&[0xf3, 0x90]); // pause with interrupts enabled in CPL3
+                    a.jump(waiting);
+                }
+            }
+            a.bind(ordinary);
+            break;
+        }
+    }
+    a.raw(&[0xcd, TRAP, 0x0f, 0x0b]); // int trap; ud2
+    (entry_text, a.bytes.len() - entry_text)
+}

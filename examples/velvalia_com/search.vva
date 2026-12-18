@@ -1,0 +1,291 @@
+//! Server-side search over the sealed documentation and tour corpus.
+//! Each corpus line is url, page, section and text separated by U+001F. Matching
+//! is ASCII case-insensitive, so byte offsets in the folded copy are offsets in
+//! the original text and snippets can be cut and highlighted without remapping.
+use std::text;
+
+const MAX_QUERY: usize = 128usize;
+const MAX_TERMS: usize = 8usize;
+const MAX_SHOWN: usize = 40usize;
+const SNIPPET_BEFORE: usize = 70usize;
+const SNIPPET_LENGTH: usize = 240usize;
+
+struct Entry {
+    url: String,
+    page: String,
+    section: String,
+    text: String,
+    folded_text: String,
+    folded_section: String,
+    folded_page: String,
+}
+pub struct Search {
+    before_query: String,
+    between: String,
+    after: String,
+    empty: String,
+    entries: Vec<Entry>,
+}
+
+fn marker(template: &str, needle: &str) -> Result<usize, String> {
+    match template.find(needle) {
+        Some(at) => Ok(at),
+        None => Err(format!("search template is missing {needle}")),
+    }
+}
+fn continuation(byte: u8) -> bool { byte >= 0x80u8 && byte < 0xc0u8 }
+
+// The decoded q field; other fields are ignored. None means the query is
+// longer than MAX_QUERY bytes or contains a control character.
+fn query_text(raw: &str) -> Option<String> {
+    let mut value = String::new();
+    for field in raw.split('&') {
+        let split = field.find('=').unwrap_or(field.len());
+        if text::form_decode(&field[..split]) != "q" { continue; }
+        if split < field.len() { value = text::form_decode(&field[split + 1usize..]); }
+        break;
+    }
+    if value.len() > MAX_QUERY { return None; }
+    for character in value.as_str().chars() {
+        if character.is_control() { return None; }
+    }
+    Some(text::trim(value.as_str()).to_string())
+}
+fn terms(folded: &str) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for character in folded.chars() {
+        if character.is_whitespace() {
+            if !current.is_empty() && !result.contains(&current) && result.len() < MAX_TERMS {
+                result.push(current.clone());
+            }
+            current = String::new();
+        } else {
+            current.push(character);
+        }
+    }
+    if !current.is_empty() && !result.contains(&current) && result.len() < MAX_TERMS { result.push(current); }
+    result
+}
+fn occurrences(haystack: &str, needle: &str, cap: usize) -> usize {
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while count < cap {
+        match haystack[at..].find(needle) {
+            Some(offset) => {
+                count += 1usize;
+                at = at + offset + needle.len();
+            }
+            None => break,
+        }
+    }
+    count
+}
+// Escape `original` for HTML and wrap every folded term match in <mark>.
+fn highlight(original: &str, folded: &str, terms: &Vec<String>) -> String {
+    let bytes = folded.as_bytes();
+    let mut result = String::new();
+    let mut plain = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let mut matched = 0usize;
+        for term in terms {
+            if term.len() > matched && folded[at..].starts_with(term.as_str()) { matched = term.len(); }
+        }
+        if matched > 0usize {
+            result.push_str(&text::escape_html(&original[plain..at]));
+            result.push_str("<mark>");
+            result.push_str(&text::escape_html(&original[at..at + matched]));
+            result.push_str("</mark>");
+            at += matched;
+            plain = at;
+        } else {
+            at += 1usize;
+            while at < bytes.len() && continuation(bytes[at]) { at += 1usize; }
+        }
+    }
+    result.push_str(&text::escape_html(&original[plain..]));
+    result
+}
+fn snippet(entry: &Entry, terms: &Vec<String>) -> String {
+    let folded = entry.folded_text.as_str();
+    let bytes = folded.as_bytes();
+    if bytes.is_empty() { return String::new(); }
+    let mut first = bytes.len();
+    for term in terms {
+        if let Some(at) = folded.find(term.as_str()) {
+            if at < first { first = at; }
+        }
+    }
+    if first == bytes.len() { first = 0usize; }
+    let mut start = if first > SNIPPET_BEFORE { first - SNIPPET_BEFORE } else { 0usize };
+    if start > 0usize {
+        // Begin after a space so the snippet starts on a whole word.
+        let mut probe = start;
+        while probe < first && bytes[probe] != b' ' { probe += 1usize; }
+        start = if probe < first { probe + 1usize } else { start };
+        while start < bytes.len() && continuation(bytes[start]) { start += 1usize; }
+    }
+    let mut end = start + SNIPPET_LENGTH;
+    if end >= bytes.len() {
+        end = bytes.len();
+    } else {
+        let mut probe = end;
+        while probe > first && bytes[probe] != b' ' { probe -= 1usize; }
+        if probe > first { end = probe; }
+        while end > start && end < bytes.len() && continuation(bytes[end]) { end -= 1usize; }
+    }
+    let mut result = String::new();
+    if start > 0usize { result.push_str("… "); }
+    result.push_str(&highlight(&entry.text[start..end], &folded[start..end], terms));
+    if end < bytes.len() { result.push_str(" …"); }
+    result
+}
+
+impl Search {
+    pub fn open(template: &str, empty: &str, corpus: &str) -> Result<Search, String> {
+        let query_at = marker(template, "{{QUERY}}")?;
+        let results_at = marker(template, "{{RESULTS}}")?;
+        if results_at < query_at { return Err("search template markers are out of order".to_string()); }
+        let mut entries: Vec<Entry> = Vec::new();
+        for line in corpus.split('\n') {
+            if line.is_empty() { continue; }
+            let mut fields: Vec<String> = Vec::new();
+            let mut start = 0usize;
+            while let Some(offset) = line[start..].find('\u{1f}') {
+                fields.push(line[start..start + offset].to_string());
+                start = start + offset + 1usize;
+            }
+            fields.push(line[start..].to_string());
+            if fields.len() != 4usize { return Err(format!("search corpus line {} has {} fields", entries.len() + 1usize, fields.len())); }
+            entries.push(Entry {
+                folded_text: fields[3usize].to_ascii_lowercase(),
+                folded_section: fields[2usize].to_ascii_lowercase(),
+                folded_page: fields[1usize].to_ascii_lowercase(),
+                url: fields[0usize].clone(),
+                page: fields[1usize].clone(),
+                section: fields[2usize].clone(),
+                text: fields[3usize].clone(),
+            });
+        }
+        if entries.is_empty() { return Err("search corpus is empty".to_string()); }
+        Ok(Search {
+            before_query: template[..query_at].to_string(),
+            between: template[query_at + "{{QUERY}}".len()..results_at].to_string(),
+            after: template[results_at + "{{RESULTS}}".len()..].to_string(),
+            empty: empty.to_string(),
+            entries,
+        })
+    }
+    fn page(&self, query: &str, results: &str) -> String {
+        let mut page = self.before_query.clone();
+        page.push_str(&text::escape_html(query));
+        page.push_str(&self.between);
+        page.push_str(results);
+        page.push_str(&self.after);
+        page
+    }
+    // Rank: section-title hits, then page-title hits, then capped body
+    // occurrences, with a bonus for the whole phrase. Every term must match.
+    // Ties keep corpus order, which follows the documentation navigation.
+    fn matches(&self, terms: &Vec<String>, phrase: &str) -> Vec<(usize, usize)> {
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for index in 0usize..self.entries.len() {
+            let entry = &self.entries[index];
+            let mut score = 0usize;
+            let mut all = true;
+            for term in terms {
+                let in_section = entry.folded_section.contains(term.as_str());
+                let in_page = entry.folded_page.contains(term.as_str());
+                let count = occurrences(&entry.folded_text, term, 12usize);
+                if !in_section && !in_page && count == 0usize { all = false; break; }
+                if in_section { score += 30usize; }
+                if in_page { score += 8usize; }
+                score += count;
+            }
+            if !all { continue; }
+            if terms.len() > 1usize && (entry.folded_section.contains(phrase) || entry.folded_text.contains(phrase)) {
+                score += 25usize;
+            }
+            hits.push((1_000_000usize - score, index));
+        }
+        hits.sort();
+        hits
+    }
+    pub fn render(&self, raw_query: &str) -> (u16, String) {
+        let query = match query_text(raw_query) {
+            Some(query) => query,
+            None => {
+                let note = "<p class=\"search-note problem\">Search text must be at most 128 bytes, without control characters.</p>";
+                return (400u16, self.page("", note));
+            }
+        };
+        if query.is_empty() { return (200u16, self.page("", &self.empty)); }
+        let folded = query.to_ascii_lowercase();
+        let terms = terms(&folded);
+        let mut phrase = String::new();
+        for term in &terms {
+            if !phrase.is_empty() { phrase.push(' '); }
+            phrase.push_str(term);
+        }
+        let hits = self.matches(&terms, &phrase);
+        let shown = text::escape_html(&query);
+        let mut results = String::new();
+        if hits.is_empty() {
+            results.push_str(&format!("<p class=\"search-note\">No sections match “{shown}”. Every word must appear in a section; try fewer or shorter words.</p>"));
+            results.push_str(&self.empty);
+            return (200u16, self.page(&query, &results));
+        }
+        let noun = if hits.len() == 1usize { "section matches" } else { "sections match" };
+        if hits.len() > MAX_SHOWN {
+            results.push_str(&format!("<p class=\"search-note\">{} {noun} “{shown}”. Showing the best {MAX_SHOWN}.</p>", hits.len()));
+        } else {
+            results.push_str(&format!("<p class=\"search-note\">{} {noun} “{shown}”.</p>", hits.len()));
+        }
+        results.push_str("<ol class=\"hits\">");
+        let mut position = 0usize;
+        while position < hits.len() && position < MAX_SHOWN {
+            let entry = &self.entries[hits[position].1];
+            let path = if entry.section == entry.page { text::escape_html(&entry.page) }
+                else { format!("{} › {}", text::escape_html(&entry.page), text::escape_html(&entry.section)) };
+            let title = highlight(&entry.section, &entry.folded_section, &terms);
+            results.push_str(&format!(
+                "<li class=\"hit\"><a href=\"{}\"><span class=\"hit-path\">{path}</span><span class=\"hit-title\">{title}</span><span class=\"hit-text\">{}</span></a></li>",
+                text::escape_html(&entry.url), snippet(entry, &terms)));
+            position += 1usize;
+        }
+        results.push_str("</ol>");
+        (200u16, self.page(&query, &results))
+    }
+}
+
+#[test]
+fn query_fields_and_limits() {
+    assert!(query_text("q=checked+IR") == Some("checked IR".to_string()));
+    assert!(query_text("x=1&q=%20arena%20") == Some("arena".to_string()));
+    assert!(query_text("") == Some(String::new()));
+    assert!(query_text("q=a%0Ab").is_none());
+    let long = format!("q={}", "a".repeat(129usize));
+    assert!(query_text(&long).is_none());
+}
+#[test]
+fn ranking_and_escaping() {
+    let template = "<input value=\"{{QUERY}}\">{{RESULTS}}</main>";
+    let corpus = "/a\u{1f}Alpha\u{1f}Arena handles\u{1f}Arenas brand handles.\n/b\u{1f}Beta\u{1f}Other\u{1f}An arena appears here, arena again.\n/c\u{1f}Gamma\u{1f}None\u{1f}Nothing relevant.\n";
+    let search = Search::open(template, "<p>empty</p>", corpus).unwrap();
+    let (status, page) = search.render("q=ARENA");
+    assert!(status == 200u16);
+    assert!(page.contains("value=\"ARENA\""));
+    let first = page.find("href=\"/a\"").unwrap();
+    let second = page.find("href=\"/b\"").unwrap();
+    assert!(first < second);
+    assert!(!page.contains("href=\"/c\""));
+    assert!(page.contains("<mark>Arena</mark>s brand"));
+    let (_, hostile) = search.render("q=%3Cscript%3E");
+    assert!(hostile.contains("value=\"&lt;script&gt;\""));
+    assert!(!hostile.contains("<script>"));
+    let (status, _) = search.render("q=a%01");
+    assert!(status == 400u16);
+    let (_, empty) = search.render("q=");
+    assert!(empty.contains("<p>empty</p>"));
+}

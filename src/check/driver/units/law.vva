@@ -1,0 +1,338 @@
+use super::{interface, location, read_path, CheckedUnit, Interface, Options, Record, Records};
+use crate::{ir, ir_binary, ir_text, sha256, store};
+use crate::check::units::Binding;
+use std::collections::{BTreeMap, BTreeSet};
+
+mod call;
+mod cursor;
+mod model;
+mod signed;
+mod site;
+mod transition;
+
+pub(super) enum Replay {
+    States(usize),
+    Call { inputs: usize, certificate: String },
+}
+
+pub(super) fn replay_transition(claim: &str, entry: &str, root: &str, store: &mut store::Store, records: &mut Records,
+    configuration: crate::ast::BuildConfiguration) -> Result<Replay, String> {
+    let mut words = claim.split(' ');
+    let version = words.next();
+    if version == Some("v1") && words.skip(1usize).next() == Some("at") {
+        return call::replay(claim, entry, root, store, records);
+    }
+    match version {
+        Some("cursor-v1") => Ok(Replay::States(cursor::replay(claim, entry, store, records, configuration)?)),
+        _ => Ok(Replay::States(transition::replay(claim, entry, store, records, configuration)?)),
+    }
+}
+
+const NAMESPACE: &str = "velvalia-unit-law-body-1";
+
+fn error(detail: &str) -> String { format!("E_UNIT_LAW {detail}") }
+
+fn located(program: &ir::Program, file: usize, line: usize, detail: &str) -> String {
+    let path = program.sources.get(file).map_or("<replay>", |path| path.as_str());
+    format!("{path}:{line}: {}", error(detail))
+}
+
+struct Slot {
+    name: String,
+    provider: String,
+    export: String,
+}
+
+enum Proposition {
+    Lean(String),
+    Signed { minimum: i64, maximum: i64, sites: Vec<site::Site> },
+}
+
+pub(super) struct Requirement {
+    path: String,
+    bytes: Vec<u8>,
+    entry: String,
+    consumer: String,
+    target: String,
+    proposition: Proposition,
+    slots: Vec<Slot>,
+}
+
+fn owner(name: &str) -> &str { name.split("::").next().unwrap_or("") }
+
+impl Requirement {
+    pub(super) fn read(world: &mut World, path: &str, entry: &str) -> Result<Self, String> {
+        let bytes = read_path(world, path)?;
+        let source = String::from_utf8(bytes.clone()).map_err(|_| error("requirement must be UTF-8"))?;
+        let mut lines = source.as_str().lines();
+        if lines.next() != Some("velvalia-unit-law 1") { return Err(error("expected velvalia-unit-law 1")); }
+        let expected_entry = format!("entry {entry}");
+        if lines.next() != Some(expected_entry.as_str()) { return Err(error("requirement entry differs from the selected manifest entry")); }
+        let target = match lines.next().unwrap_or("").strip_prefix("target ") {
+            Some(name) if !name.is_empty() => name,
+            _ => return Err(error("missing proof target")),
+        };
+        let claim = lines.next().unwrap_or("");
+        let signed = match claim.strip_prefix("proposition signed-result-range ") {
+            Some(bounds) => Some(signed::bounds(bounds)?),
+            None => None,
+        };
+        let mut sites = Vec::new();
+        let mut coordinates = BTreeSet::new();
+        let mut slots = Vec::new();
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        while let Some(line) = lines.next() {
+            if signed.is_some() {
+                if let Some(coordinate) = line.strip_prefix("at ") {
+                    let site = site::Site::read(coordinate)
+                        .ok_or_else(|| error("expected a source-root-relative FILE:LINE:COLUMN"))?;
+                    if !coordinates.insert(site.coordinate()) { return Err(error("duplicate call site")); }
+                    sites.push(site);
+                    continue;
+                }
+            }
+            let words: Vec<String> = line.split(' ').map(|word: &str| word.to_string()).collect();
+            if words.len() != 4usize || words[0] != "import" || words[1].is_empty() || words[2].is_empty()
+                || words[3].as_str() == words[2].as_str() || owner(&words[3]) != words[2].as_str() {
+                return Err(error("expected import SLOT PROVIDER EXPORT"));
+            }
+            if !names.insert(words[1].clone()) { return Err(error("duplicate import slot")); }
+            slots.push(Slot { name: words[1].clone(), provider: words[2].clone(), export: words[3].clone() });
+        }
+        if slots.is_empty() { return Err(error("requirement must name at least one import")); }
+        let proposition = match signed {
+            Some((minimum, maximum)) => {
+                if sites.is_empty() || slots.len() != 1usize || slots[0usize].name.as_str() != target {
+                    return Err(error("signed result range requires one target import and at least one entry call site"));
+                }
+                Proposition::Signed { minimum, maximum, sites }
+            }
+            None => match claim {
+                "proposition first-argument" => Proposition::Lean("firstArgument".to_string()),
+                "proposition zero" => Proposition::Lean("zero".to_string()),
+                _ => return Err(error("unknown scalar return proposition")),
+            },
+        };
+        Ok(Self { path: path.to_string(), bytes, entry: entry.to_string(), consumer: owner(entry).to_string(),
+            target: target.to_string(), proposition, slots })
+    }
+
+    pub(super) fn validate_tool(&self, options: &Options) -> Result<(), String> {
+        match &self.proposition {
+            Proposition::Lean(_) if options.unit_law_tool.is_none() =>
+                Err("E_USAGE this import law requires --unit-law-tool TOOL".to_string()),
+            Proposition::Signed { .. } if options.unit_law_tool.is_some() || !options.unit_law_arguments.is_empty() =>
+                Err("E_USAGE signed-result-range uses built-in replay and takes no --unit-law-tool or --unit-law-arg".to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn validate_input(&self, world: &mut World) -> Result<(), String> {
+        if read_path(world, &self.path)? != self.bytes { return Err(error("requirement changed during checking")); }
+        Ok(())
+    }
+}
+
+struct Unit {
+    program: ir::Program,
+    imports: Vec<Option<Binding>>,
+    body_identity: String,
+}
+
+fn key(record: &Record) -> String { Interface::store_key(&record.name, &record.input, &record.dependencies) }
+
+pub(super) fn remember(store: &mut store::Store, record: &Record, unit: &CheckedUnit) {
+    let mut bytes = Vec::new();
+    store::push_bytes(&mut bytes, unit.interface().identity().as_bytes());
+    store::push_word(&mut bytes, unit.program().functions.len());
+    for index in 0usize..unit.program().functions.len() {
+        if unit.imported(index) {
+            let binding = unit.binding(index);
+            store::push_word(&mut bytes, 1usize);
+            store::push_bytes(&mut bytes, binding.unit.as_bytes());
+            store::push_bytes(&mut bytes, binding.interface_identity.as_bytes());
+            store::push_bytes(&mut bytes, binding.name.as_bytes());
+        } else {
+            store::push_word(&mut bytes, 0usize);
+        }
+    }
+    store::push_bytes(&mut bytes, &ir_binary::write(unit.program()));
+    store.put(NAMESPACE, &key(record), &bytes);
+}
+
+fn open(store: &mut store::Store, record: &Record, header: &Interface) -> Option<Unit> {
+    let bytes = store.get(NAMESPACE, &key(record))?;
+    let mut reader = store::Reader::new(&bytes);
+    if reader.text()?.as_str() != header.identity() { return None; }
+    let count = reader.word()?;
+    if count > bytes.len() / 8usize { return None; }
+    let mut imports = Vec::new();
+    for _ in 0usize..count {
+        let binding = match reader.word()? {
+            0usize => None,
+            1usize => Some(Binding { unit: reader.text()?, interface_identity: reader.text()?, name: reader.text()? }),
+            _ => return None,
+        };
+        imports.push(binding);
+    }
+    let encoded = reader.bytes()?;
+    if !reader.done() || sha256::hex_digest(&encoded).as_str() != header.body_identity() { return None; }
+    let program = ir_binary::read(&encoded)?;
+    if program.functions.len() != count { return None; }
+    Some(Unit { program, imports, body_identity: header.body_identity().to_string() })
+}
+
+pub(super) fn reusable(store: &mut store::Store, record: &Record, header: &Interface) -> bool {
+    open(store, record, header).is_some()
+}
+
+impl Unit {
+    fn function(&self, name: &str) -> Result<usize, String> {
+        self.program.functions.iter().position(|function| function.name.as_str() == name)
+            .ok_or_else(|| error(&format!("missing selected function {name}")))
+    }
+}
+
+fn selected(store: &mut store::Store, records: &mut Records, name: &str) -> Result<Unit, String> {
+    let record = records.get(name)?.ok_or_else(|| error(&format!("missing selected unit {name}")))?;
+    let header = interface(store, &record).ok_or_else(|| error(&format!("missing admitted interface for {name}")))?;
+    open(store, &record, &header).ok_or_else(|| error(&format!("missing admitted body for {name}")))
+}
+
+fn link_binding(records: &mut Records, binding: &Binding) -> Result<(), String> {
+    let selected = records.get(&binding.unit)?
+        .ok_or_else(|| error(&format!("missing import provider {}", binding.unit)))?;
+    if selected.interface != binding.interface_identity { return Err(error("import does not bind the selected provider interface")); }
+    Ok(())
+}
+
+struct Target {
+    unit: String,
+    name: String,
+}
+
+fn project(request: &Requirement, store: &mut store::Store, records: &mut Records) -> Result<ir::Program, String> {
+    let consumer = selected(store, records, &request.consumer)?;
+    let mut required: BTreeSet<String> = BTreeSet::new();
+    for slot in &request.slots {
+        let index = consumer.function(&slot.name)?;
+        let binding = consumer.imports[index].as_ref().ok_or_else(|| error(&format!("{} is not an import slot", slot.name)))?;
+        if binding.unit != slot.provider || binding.name != slot.export {
+            return Err(error(&format!("selected import {} differs from the required export", slot.name)));
+        }
+        link_binding(records, binding)?;
+        required.insert(slot.name.clone());
+    }
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let id = consumer.function(&request.target)?;
+    let root = match &consumer.imports[id] {
+        Some(binding) => {
+            used.insert(request.target.clone());
+            Target { unit: binding.unit.clone(), name: binding.name.clone() }
+        }
+        None => Target { unit: request.consumer.clone(), name: request.target.clone() },
+    };
+    if consumer.program.types.len() < 7usize { return Err(error("missing canonical scalar types")); }
+    let types = consumer.program.types[..7usize].to_vec();
+    drop(consumer);
+    let mut ids: BTreeMap<(String, String), usize> = BTreeMap::new();
+    ids.insert((root.unit.clone(), root.name.clone()), 0usize);
+    let mut pending = vec![root];
+    let mut functions: Vec<ir::Function> = Vec::new();
+    while functions.len() < pending.len() {
+        let at = functions.len();
+        let target = Target { unit: pending[at].unit.clone(), name: pending[at].name.clone() };
+        let unit = selected(store, records, &target.unit)?;
+        let part = unit.function(&target.name)?;
+        if unit.imports[part].is_some() { return Err(error("proof target is not a selected local definition")); }
+        if unit.program.types.len() < types.len() || unit.program.types[..types.len()] != types[..] {
+            return Err(error("proof target has different scalar types"));
+        }
+        let mut body = unit.program.functions[part].clone();
+        body.file = 0usize;
+        for instruction_index in 0usize..body.body.len() {
+            let instruction = &mut body.body[instruction_index];
+            instruction.file = None;
+            if let ir::Op::Call { function, .. } = &mut instruction.op {
+                let name = &unit.program.functions[*function].name;
+                let next = match &unit.imports[*function] {
+                    Some(binding) => {
+                        link_binding(records, binding)?;
+                        if target.unit == request.consumer { used.insert(name.clone()); }
+                        Target { unit: binding.unit.clone(), name: binding.name.clone() }
+                    }
+                    None => Target { unit: target.unit.clone(), name: name.clone() },
+                };
+                let lookup = (next.unit.clone(), next.name.clone());
+                let existing = ids.get(&lookup).copied();
+                if let Some(index) = existing {
+                    *function = index;
+                } else {
+                    *function = pending.len();
+                    ids.insert(lookup, *function);
+                    pending.push(next);
+                }
+            }
+        }
+        functions.push(body);
+    }
+    if used != required { return Err(error("proof must use exactly the required consumer import slots")); }
+    Ok(ir::Program { sources: Vec::new(), types, functions,
+        destructors: Vec::new(), dyn_witnesses: Vec::new() })
+}
+
+fn quote(output: &mut String, value: &str) {
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\t' => output.push_str("\\t"),
+            '\r' => output.push_str("\\r"),
+            c if (c as u32) < 32u32 || (c as u32) == 127u32 => output.push_str(&format!("\\x{:02x}", c as u32)),
+            c => output.push(c),
+        }
+    }
+    output.push('"');
+}
+
+pub(super) fn replay(world: &mut World, options: &Options, request: &Requirement, root: &str,
+    store: &mut store::Store, records: &mut Records) -> Result<Option<String>, String> {
+    match &request.proposition {
+        Proposition::Lean(proposition) => replay_lean(world, options, request, proposition, store, records).map(|_| None),
+        Proposition::Signed { minimum, maximum, sites } =>
+            signed::replay(request, root, sites, *minimum, *maximum, store, records).map(|receipt: String| Some(receipt)),
+    }
+}
+
+fn replay_lean(world: &mut World, options: &Options, request: &Requirement, proposition: &str,
+    store: &mut store::Store, records: &mut Records) -> Result<(), String> {
+    let program = project(request, store, records)?;
+    let mut proof = "import ImportLaw\nopen Vva.Calls\ndef rows : List String := [\n".to_string();
+    let rows = ir_text::write(&program);
+    let mut lines = rows.as_str().split('\n');
+    if let Some(line) = lines.next() { quote(&mut proof, line); }
+    for line in lines {
+        if !line.is_empty() { proof.push_str(",\n"); quote(&mut proof, line); }
+    }
+    proof.push_str(&format!("\n]\nexample := certified_import rows 0 .{proposition} (by decide)\n"));
+    proof.push_str("#eval IO.println \"velvalia-import-law-accepted\"\n");
+    let (parent, name) = location(options.unit_law_tool.as_ref().unwrap());
+    let mut directory = world.directory(&parent).map_err(|_| error("could not open replayer directory"))?;
+    let executable = directory.open(&name).map_err(|_| error("could not open replayer"))?;
+    let mut input = world.temporary_file().map_err(|_| error("could not stage proof input"))?;
+    input.write_all(proof.as_bytes()).map_err(|_| error("could not write proof input"))?;
+    input.rewind().map_err(|_| error("could not rewind proof input"))?;
+    let mut output = world.temporary_file().map_err(|_| error("could not stage proof output"))?;
+    let errors = world.stderr_file().map_err(|_| error("could not open replayer diagnostics"))?;
+    let result = world.temporary_file().map_err(|_| error("could not stage proof status"))?;
+    let mut process = world.process();
+    let mut child = process.spawn_file(&executable, &options.unit_law_arguments, &input, &output, &errors, &result)
+        .map_err(|_| error("could not start replayer"))?;
+    let code = child.wait().map_err(|_| error("could not collect replayer result"))?;
+    if code != 0 { return Err(error(&format!("scalar return proposition refused (replayer exit {code})"))); }
+    output.rewind().map_err(|_| error("could not rewind replayer result"))?;
+    let verdict = output.read_to_end().map_err(|_| error("could not read replayer result"))?;
+    if verdict.as_slice() != b"velvalia-import-law-accepted\n" { return Err(error("missing proof acceptance from replayer")); }
+    Ok(())
+}

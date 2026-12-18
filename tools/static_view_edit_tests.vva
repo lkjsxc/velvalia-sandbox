@@ -1,0 +1,85 @@
+//! Apply the private static-label ownership edit, then observe both routes.
+use super::{command, contains, diagnostic_edits, display_bytes, invoke, path, run_values, write, Config, Report, ValueRequest};
+
+fn applied(world: &mut World, executable: &File, directory: &mut Directory,
+    config: &Config, report: &mut Report, values: &mut Vec<ValueRequest>, name: &str, source: &str, expected: &str) -> Result<(), String> {
+    write(directory, name, source.as_bytes())?;
+    let rejected = invoke(world, executable, &command(config, "check", name), b"")?;
+    report.require(rejected.status == 1 && contains(&rejected.errors, b"private static label")
+        && contains(&rejected.errors, b"docs/language.md"),
+        format!("static label construct/rule missing for {name}: {}", display_bytes(&rejected.errors)));
+    let rewritten = diagnostic_edits::apply(source, &rejected.errors, &path(config, name))?;
+    report.require(rewritten.contains("kind: std::String") && !rewritten.contains("kind: &'static str"),
+        format!("static label ownership/type edit missing for {name}"));
+    // Original eligibility intentionally excludes reads of the migrating field.
+    // Add an independent post-edit assertion to observe its owned contents.
+    let observed = rewritten.as_str().replace("assert!(value.text == \"hello\");",
+        "assert!(value.kind.as_str() == \"text/plain\"); assert!(value.text == \"hello\");");
+    report.require(observed != rewritten, format!("static label content oracle missing for {name}"));
+    write(directory, name, observed.as_bytes())?;
+    values.push(ValueRequest { name: name.to_string(), entry: "main".to_string(), expected: expected.to_string() });
+    Ok(())
+}
+
+pub fn run(world: &mut World, executable: &File, directory: &mut Directory,
+    config: &Config, report: &mut Report) -> Result<(), String> {
+    let mut values: Vec<ValueRequest> = Vec::new();
+    let original = include_str!("../tests/diagnostics/static_view_owned_aggregate.vva");
+    applied(world, executable, directory, config, report, &mut values, "static-private-label.vva", original, "")?;
+    let explicit = original.replace("Reply { kind, text }", "Reply { kind: kind, text: text }");
+    applied(world, executable, directory, config, report, &mut values, "static-explicit-label.vva", &explicit, "")?;
+    let utf8 = format!("// π before every edit\n{original}").as_str().replace("\n", "\r\n");
+    applied(world, executable, directory, config, report, &mut values, "static-utf8-label.vva", &utf8, "")?;
+    let literal = r#"struct Reply { kind: &'static str, text: String }
+fn reply(text: String) -> Reply { Reply { kind: "text/plain", text } }
+fn main() { let value = reply("hello".to_string()); assert!(value.text == "hello"); }
+"#;
+    applied(world, executable, directory, config, report, &mut values, "static-literal-label.vva", literal, "")?;
+    let order = r#"struct Reply { kind: &'static str, text: String }
+fn reply(kind: &'static str, text: String) -> Reply { Reply { kind, text } }
+struct Guard { output: Stdout }
+impl Drop for Guard { fn drop(&mut self) { self.output.write(b"D"); } }
+fn text(output: &mut Stdout) -> String { output.write(b"A"); "hello".to_string() }
+pub fn main(mut world: World) {
+    let guard = Guard { output: world.stdout() };
+    let mut output = world.stdout();
+    let value = reply("text/plain", text(&mut output));
+    output.write(b"B");
+    assert!(value.text == "hello");
+    drop(value);
+    output.write(b"C");
+    drop(guard);
+    output.write(b"\n");
+}
+"#;
+    applied(world, executable, directory, config, report, &mut values, "static-label-order.vva", order, "ABCD\n")?;
+
+    let negatives: Vec<(String, String)> = vec![
+        ("static-public-type.vva".to_string(), original.replace("struct Reply", "pub struct Reply")),
+        ("static-public-constructor.vva".to_string(), original.replace("fn reply(", "pub fn reply(")),
+        ("static-public-api.vva".to_string(), format!("{original}\npub fn exposed() -> Reply {{ reply(\"text/plain\", \"hello\".to_string()) }}\n")),
+        ("static-used-field.vva".to_string(), original.replace("assert!(value.text", "assert!(value.kind == \"text/plain\"); assert!(value.text")),
+        ("static-pattern-field.vva".to_string(), r#"struct Reply { kind: &'static str, text: String }
+fn reply(kind: &'static str, text: String) -> Reply { Reply { kind, text } }
+fn main() { let Reply { kind: _, text } = reply("text/plain", "hello".to_string()); assert!(text == "hello"); }
+"#.to_string()),
+        ("static-computed-label.vva".to_string(), format!("{}\nfn label() -> &'static str {{ \"text/plain\" }}\n", original.replace("reply(\"text/plain\",", "reply(label(),"))),
+        ("static-other-constructor.vva".to_string(), format!("{original}\nfn another(kind: &'static str, text: String) -> Reply {{ Reply {{ kind, text }} }}\n")),
+        ("static-reordered-fields.vva".to_string(), original.replace("Reply { kind, text }", "Reply { text, kind }")),
+        ("static-mutable-input.vva".to_string(), original.replace("fn reply(kind:", "fn reply(mut kind:")),
+        ("static-computed-field.vva".to_string(), original.replace("Reply { kind, text }", "Reply { kind, text: kind.to_string() }")),
+        ("static-function-value.vva".to_string(), original.replace("fn main() {", "fn main() { let function = reply;")),
+        ("static-custom-method.vva".to_string(), format!("{original}\ntrait OtherText {{ fn to_string(&self) -> String; }}\nimpl OtherText for str {{ fn to_string(&self) -> String {{ String::new() }} }}\n")),
+        ("static-string-drop.vva".to_string(), format!("{original}\nimpl Drop for std::String {{ fn drop(&mut self) {{ assert!(self.as_str() == \"hello\"); }} }}\n")),
+        ("static-string-alias-drop.vva".to_string(), format!("{original}\ntype OwnedText = std::String;\nimpl Drop for OwnedText {{ fn drop(&mut self) {{ assert!(self.as_str() == \"hello\"); }} }}\n")),
+        ("static-shadowed-string.vva".to_string(), format!("{original}\nstruct String;\n")),
+        ("static-shadowed-std.vva".to_string(), format!("{original}\nmod std {{ pub struct String; }}\n")),
+    ];
+    for (name, source) in negatives {
+        write(directory, &name, source.as_bytes())?;
+        let rejected = invoke(world, executable, &command(config, "check", &name), b"")?;
+        report.require(rejected.status == 1 && !contains(&rejected.errors, b"VELVALIA_EDITS "),
+            format!("unsafe static label rewrite for {name}: {}", display_bytes(&rejected.errors)));
+    }
+    run_values(world, executable, config, report, &values)
+}
