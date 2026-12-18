@@ -1,0 +1,181 @@
+//! Relocate a finite client model and its authenticated direct-call closure.
+use super::{error, link_binding, located, selected, Records, Unit};
+use super::transition::{finite_types, fragment};
+use crate::{check, ir, store};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const INIT: usize = 0usize;
+pub(super) const STEP: usize = 1usize;
+
+struct Source {
+    unit: Unit,
+    file_base: usize,
+    types: Vec<Option<usize>>,
+}
+
+impl Source {
+    fn append(unit: Unit, name: &str, files: &mut Vec<String>) -> Self {
+        let file_base = files.len();
+        if unit.program.sources.is_empty() { files.push(name.to_string()); }
+        else { files.extend_from_slice(&unit.program.sources); }
+        let types: Vec<Option<usize>> = vec![None; unit.program.types.len()];
+        Self { unit, file_base, types }
+    }
+
+    // finite_types has already checked the original declarations and drop
+    // table. Type nesting here is bounded by the flat fragment.
+    fn map_type(&mut self, id: usize, types: &mut Vec<ir::Type>,
+        names: &mut BTreeMap<String, usize>) -> Result<usize, String> {
+        if let Some(mapped) = self.types[id] { return Ok(mapped); }
+        let mut children = Vec::new();
+        super::super::type_children(&self.unit.program.types[id], &mut children);
+        for child in children { self.map_type(child, types, names)?; }
+        let original = &self.unit.program.types[id];
+        let value = check::units::mapped_type(original, &self.types)
+            .map_err(|problem: crate::diagnostic::Diagnostic| -> String { problem.message })?;
+        let previous = names.get(&value.name).copied();
+        let mapped = if let Some(index) = previous {
+            if types[index] != value { return Err(format!("conflicting finite type {}", value.name)); }
+            index
+        } else {
+            let index = types.len();
+            names.insert(value.name.clone(), index);
+            types.push(value);
+            index
+        };
+        self.types[id] = Some(mapped);
+        Ok(mapped)
+    }
+
+    fn signature(&mut self, id: usize, types: &mut Vec<ir::Type>,
+        names: &mut BTreeMap<String, usize>) -> Result<Vec<usize>, String> {
+        let f = &self.unit.program.functions[id];
+        let mut original = vec![f.result];
+        for local in &f.locals[..f.params] { original.push(local.ty); }
+        let mut mapped = Vec::new();
+        for ty in original { mapped.push(self.map_type(ty, types, names)?); }
+        Ok(mapped)
+    }
+
+    fn relocate_types(&mut self, f: &mut ir::Function, types: &mut Vec<ir::Type>,
+        names: &mut BTreeMap<String, usize>) -> Result<(), String> {
+        f.result = self.map_type(f.result, types, names)?;
+        for index in 0usize..f.locals.len() {
+            f.locals[index].ty = self.map_type(f.locals[index].ty, types, names)?;
+        }
+        Ok(())
+    }
+
+    fn body(&mut self, id: usize, types: &mut Vec<ir::Type>,
+        names: &mut BTreeMap<String, usize>) -> Result<ir::Function, String> {
+        let mut f = self.unit.program.functions[id].clone();
+        finite_types(&self.unit.program, &f, true)?;
+        let line = if f.body.is_empty() { 1usize } else { f.body[0usize].line };
+        let file = f.file;
+        if let Err(detail) = self.relocate_types(&mut f, types, names) {
+            return Err(located(&self.unit.program, file, line, &detail));
+        }
+        f.file += self.file_base;
+        if let Some(ceiling) = &mut f.authority { ceiling.file += self.file_base; }
+        for index in 0usize..f.requires.len() { f.requires[index].file += self.file_base; }
+        for index in 0usize..f.ensures.len() { f.ensures[index].file += self.file_base; }
+        for index in 0usize..f.body.len() {
+            if let Some(file) = f.body[index].file { f.body[index].file = Some(file + self.file_base); }
+        }
+        Ok(f)
+    }
+}
+
+pub(super) fn project(consumer: Unit, client: &str, roots: &[usize], entry_imports: &BTreeSet<usize>,
+    store: &mut store::Store, records: &mut Records) -> Result<check::CheckedProgram, String> {
+    let mut program = ir::Program { sources: Vec::new(), types: ir::primitives(),
+        functions: Vec::new(), destructors: Vec::new(), dyn_witnesses: Vec::new() };
+    let mut names: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, ty) in program.types.iter().enumerate() { names.insert(ty.name.clone(), id); }
+    let mut units = vec![Source::append(consumer, client, &mut program.sources)];
+    let mut unit_ids: BTreeMap<String, usize> = BTreeMap::new();
+    unit_ids.insert(client.to_string(), 0usize);
+    let mut ids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut projected_roots = Vec::new();
+    for id in roots {
+        let key = (0usize, *id);
+        let index = pending.len();
+        if ids.insert(key, index).is_some() { return Err(error("duplicate finite projection root")); }
+        pending.push(key);
+        projected_roots.push(index);
+    }
+    while program.functions.len() < pending.len() {
+        let (unit_id, id) = pending[program.functions.len()];
+        let mut body = units[unit_id].body(id, &mut program.types, &mut names)?;
+        for index in 0usize..body.body.len() {
+            let row = &mut body.body[index];
+            let ir::Op::Call { function, .. } = &mut row.op else { continue; };
+            let mut target = (unit_id, *function);
+            if let Some(binding) = units[unit_id].unit.imports[*function].clone() {
+                let file = row.file.unwrap_or(body.file);
+                if unit_id != 0usize || !entry_imports.contains(&*function) {
+                    return Err(located(&program, file, row.line,
+                        &format!("finite model import {} is not a selected entry import", binding.name)));
+                }
+                link_binding(records, &binding)?;
+                let known_provider = unit_ids.get(&binding.unit).copied();
+                let provider = if let Some(index) = known_provider {
+                    index
+                } else {
+                    let provider = selected(store, records, &binding.unit)?;
+                    let index = units.len();
+                    units.push(Source::append(provider, &binding.unit, &mut program.sources));
+                    unit_ids.insert(binding.unit.clone(), index);
+                    index
+                };
+                let definition = units[provider].unit.function(&binding.name)?;
+                let selected = &units[provider].unit;
+                if selected.imports[definition].is_some() || selected.program.functions[definition].body.is_empty() {
+                    return Err(located(&program, file, row.line, "finite model import is not a selected local definition"));
+                }
+                finite_types(&selected.program, &selected.program.functions[definition], true)?;
+                let stub = &units[unit_id].unit;
+                finite_types(&stub.program, &stub.program.functions[*function], true)?;
+                let caller = units[unit_id].signature(*function, &mut program.types, &mut names);
+                let line = row.line;
+                let caller = match caller {
+                    Ok(types) => types,
+                    Err(detail) => return Err(located(&program, file, line, &detail)),
+                };
+                let callee = units[provider].signature(definition, &mut program.types, &mut names);
+                let callee = match callee {
+                    Ok(types) => types,
+                    Err(detail) => return Err(located(&program, file, line, &detail)),
+                };
+                if caller != callee {
+                    return Err(located(&program, file, line, "finite model import signature differs from the selected definition"));
+                }
+                target = (provider, definition);
+            }
+            let known_target = ids.get(&target).copied();
+            *function = if let Some(index) = known_target {
+                index
+            } else {
+                let index = pending.len();
+                ids.insert(target, index);
+                pending.push(target);
+                index
+            };
+        }
+        program.functions.push(body);
+    }
+    fragment(&program, &projected_roots, true)?;
+    let files = program.sources.clone();
+    match check::check(program) {
+        Ok(checked) => Ok(checked),
+        Err(problem) => {
+            let file = match files.get(problem.file) {
+                Some(path) => path.as_str(),
+                None => "<replay>",
+            };
+            let detail = format!("relocated finite model failed IR checking: {} {}", problem.code, problem.message);
+            Err(format!("{file}:{}: {}", problem.line, error(&detail)))
+        }
+    }
+}

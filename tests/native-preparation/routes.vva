@@ -1,0 +1,282 @@
+//! Differential observer staged against both native implementations.
+mod ast;
+mod diagnostic;
+mod facts;
+mod ir;
+mod ir_binary;
+mod ir_text;
+mod check;
+mod reuse;
+mod native;
+mod runtime;
+mod runtime_diagnostics;
+mod child_image;
+mod entry_grants;
+mod json;
+mod x86;
+mod unit_native_cases;
+pub use std::sha256;
+
+fn read(world: &mut World, path: &str) -> ir::Program {
+    let mut file = world.directory(".").unwrap().open(path).unwrap();
+    let text = String::from_utf8(file.read_to_end().unwrap()).unwrap();
+    ir_text::read(&text).unwrap()
+}
+
+fn save(world: &mut World, name: &str, bytes: &[u8]) {
+    world.directory(".").unwrap().create(name).unwrap().write_all(bytes).unwrap();
+}
+
+fn capture(world: &mut World, name: &str, bytes: &[u8], events: &[(usize, usize, usize, usize)]) {
+    let mut trace = Vec::new();
+    for (wave, kind, index, offset) in events {
+        trace.extend_from_slice(format!("{} {} {} {}\n", *wave, *kind, *index, *offset).as_bytes());
+    }
+    save(world, &format!("{name}.trace"), &trace);
+    save(world, &format!("{name}.bytes"), bytes);
+}
+
+fn now(world: &mut World) -> u64 { world.clock().nanoseconds().unwrap() as u64 }
+
+fn finish(world: &mut World, name: &str, start: u64, prepared: native::PreparedImage) {
+    let elapsed = now(world) - start;
+    let events = prepared.assembler.events.clone();
+    let mut fields = String::new();
+    for value in &prepared.counts[..] { fields.push_str(&format!(" {}", *value)); }
+    let mut restores = String::new();
+    for index in &prepared.restores { restores.push_str(&format!(" {}", *index)); }
+    save(world, &format!("{name}.accepted"), restores.as_bytes());
+    let begin = now(world);
+    let image = prepared.finish().unwrap();
+    let assembled = now(world) - begin;
+    capture(world, name, &image.bytes, &events);
+    world.stdout().write(format!("{name}{fields} {elapsed} {assembled}\n").as_bytes());
+}
+
+fn find(program: &ir::Program, name: &str) -> usize {
+    for (index, function) in program.functions.iter().enumerate() {
+        if function.name == name { return index; }
+    }
+    unreachable!()
+}
+
+fn fragments(world: &mut World, runtime: &runtime::Runtime, profile: Option<&str>, tag: &str) {
+    let mut program = read(world, "graph.vvair");
+    let entry = find(&program, "probe");
+    let suffix = find(&program, "suffix");
+    let image = find(&program, "from_image");
+    let grants: Vec<ir::EntryGrant> = Vec::new();
+    // Fixed test domain, no persistent store and no complete-image cache.
+    let mut records = reuse::Records::new(&[7u8; 32], &[9u8; 32]);
+    let checked = check::check_all_cached(reuse::Prepared::new(program.clone()), &mut records).unwrap();
+    let namespace = native::cache_namespace(&checked, runtime, &grants, profile);
+    let start = now(world);
+    let fresh = native::prepare_granted(checked.checked(), runtime, entry, &grants, None, profile).unwrap();
+    let sizes = fresh.function_bytes.clone();
+    assert!(sizes[image] != 0 && sizes[find(&program, "unused")] == 0);
+    finish(world, &format!("{tag}-fresh"), start, fresh);
+    for cold in [true, false] {
+        let start = now(world);
+        let output = native::prepare_granted_reusing(&checked, runtime, entry, &grants, None, profile,
+            &namespace, &mut records).unwrap();
+        assert_eq!(output.function_bytes, sizes);
+        if cold {
+            assert!(output.restores.is_empty());
+            finish(world, &format!("{tag}-cold"), start, output);
+            let mut restored = reuse::Records::new(&[7u8; 32], &[9u8; 32]);
+            for (index, record) in records.pending().iter().enumerate() {
+                assert!(restored.load(&record.namespace, &record.key, &record.bytes));
+                save(world, &format!("{tag}-{index}-{}.record", record.key), &record.bytes);
+            }
+            records = restored;
+        } else {
+            assert!(output.restores.contains(&entry));
+            assert!(!output.restores.contains(&image));
+            assert!(output.counts[12] >= 2 && output.counts[13] > 0);
+            finish(world, &format!("{tag}-warm"), start, output);
+        }
+    }
+    assert!(matches!(program.functions[suffix].body[0].op, ir::Op::Int { dst: 0, value: 1 }));
+    program.functions[suffix].body[0].op = ir::Op::Int { dst: 0, value: 2 };
+    let edited = check::check_all_cached(reuse::Prepared::new(program), &mut records).unwrap();
+    assert_eq!(namespace, native::cache_namespace(&edited, runtime, &grants, profile));
+    let start = now(world);
+    let mixed = native::prepare_granted_reusing(&edited, runtime, entry, &grants, None, profile,
+        &namespace, &mut records).unwrap();
+    assert!(mixed.restores.contains(&entry));
+    assert!(!mixed.restores.contains(&image) && !mixed.restores.contains(&suffix));
+    finish(world, &format!("{tag}-mixed"), start, mixed);
+    let start = now(world);
+    let edited = native::prepare_granted(edited.checked(), runtime, entry, &grants, None, profile).unwrap();
+    finish(world, &format!("{tag}-edited"), start, edited);
+}
+
+// Each destructor constructs and drops the next value. The program starts
+// with F0 D7 in wave 0 and ends with the last destructor alone in wave N.
+fn alternating(count: usize, primitives: &ir::Program) -> ir::Program {
+    let mut text = ir_text::write(primitives);
+    for index in 0usize..count {
+        let ty = 7usize + index * 2;
+        text.push_str(&format!("type \"T{index}\" struct move\ntype \"&mut t{ty}\" ref mut {ty}\n"));
+    }
+    for index in 0usize..count {
+        text.push_str(&format!("destructor {} {}\n", 7usize + index * 2, index + 1));
+    }
+    text.push_str("fn \"f0\" 0 3\nlocal \"t\" 7 let\nlocal \"s\" 3 let\n");
+    text.push_str("@7:3 struct 0\n@7:3 drop 0\n@7:3 int 1 42\n@8:3 return 1\nendfn\n");
+    for index in 0usize..count {
+        let ty = 7usize + index * 2;
+        text.push_str(&format!("fn \"f{}\" 1 0\nlocal \"self\" {} let\nlocal \"u\" 0 let\n", index + 1, ty + 1));
+        if index + 1 < count {
+            text.push_str(&format!("local \"s\" {} let\n@7:3 struct 2\n@7:3 drop 2\n", ty + 2));
+        }
+        text.push_str("@7:3 unit 1\n@7:3 drop 0\n@8:3 return 1\nendfn\n");
+    }
+    ir_text::read(&text).unwrap()
+}
+
+fn graph(kind: &str, count: usize) -> ir::Program {
+    let mut program = ir::Program { sources: vec!["graph.vva".to_string()], types: ir::primitives(),
+        functions: Vec::new(), dyn_witnesses: Vec::new(), destructors: Vec::new() };
+    if kind == "alternating" { return alternating(count, &program); }
+    for index in 0usize..count {
+        let mut calls = Vec::new();
+        if kind == "ascending" && index + 1 < count { calls.push(index + 1); }
+        if kind == "descending" && index > 0 { calls.push(index - 1); }
+        if kind == "sparse" && index + 1 == count { calls.push(0usize); }
+        if kind == "fanout" && index == 0 {
+            for target in 1usize..count { calls.push(count - target); }
+        }
+        let locals = vec![ir::Local { name: "v0".to_string(), ty: ir::I64, mutable: true }];
+        let mut body = Vec::new();
+        for position in 0usize..calls.len().max(1usize) {
+            if position > 0 {
+                body.push(ir::Instruction { op: ir::Op::Drop { place: ir::Place::local(0) },
+                    file: None, line: 7, column: 3 });
+            }
+            let op = if calls.is_empty() { ir::Op::Int { dst: 0, value: 42 } }
+                else { ir::Op::Call { dst: 0, function: calls[position], args: Vec::new() } };
+            body.push(ir::Instruction { op, file: None, line: 7, column: 3 });
+        }
+        body.push(ir::Instruction { op: ir::Op::Return { src: 0 }, file: None, line: 8, column: 3 });
+        program.functions.push(ir::Function { name: format!("f{index}"), file: 0, test: false,
+            params: 0, result: ir::I64, requires: Vec::new(), ensures: Vec::new(), authority: None,
+            return_source: None, locals, body });
+    }
+    program
+}
+
+fn negative(world: &mut World, runtime: &runtime::Runtime) {
+    let mut records = reuse::Records::new(&[7u8; 32], &[9u8; 32]);
+    let checked = check::check_all_cached(reuse::Prepared::new(graph("ascending", 2)), &mut records).unwrap();
+    let grants: Vec<ir::EntryGrant> = Vec::new();
+    let namespace = "omit-one";
+    let cold = native::prepare_granted_reusing(&checked, runtime, 0, &grants, None, None, namespace, &mut records).unwrap();
+    assert!(cold.function_bytes[1] > 0);
+    cold.finish().unwrap();
+    let warm = native::prepare_granted_reusing(&checked, runtime, 0, &grants, None, None, namespace, &mut records).unwrap();
+    assert_eq!(warm.restores, vec![0usize]);
+    assert_eq!(warm.counts[14], 1usize);
+    assert_eq!(warm.function_bytes[1], 0usize);
+    let Err(error) = warm.finish() else { unreachable!() };
+    assert_eq!(error.code, "E_EMIT");
+    assert_eq!(error.message, "unbound x86-64 label");
+    assert_eq!(error.line, 7usize);
+    assert_eq!(error.column, 3usize);
+    save(world, "mutant.result", format!("{} {} {} {}\n", error.code, error.line, error.column, error.message).as_bytes());
+}
+
+fn rejected(world: &mut World, runtime: &runtime::Runtime, namespace: &str) {
+    let mut records = reuse::Records::new(&[7u8; 32], &[9u8; 32]);
+    let checked = check::check_all_cached(reuse::Prepared::new(graph("sparse", 3)), &mut records).unwrap();
+    let grants: Vec<ir::EntryGrant> = Vec::new();
+    let cold = native::prepare_granted_reusing(&checked, runtime, 2, &grants, None, None, namespace, &mut records).unwrap();
+    let start = now(world);
+    let warm = native::prepare_granted_reusing(&checked, runtime, 2, &grants, None, None, namespace, &mut records).unwrap();
+    assert_eq!(warm.counts[14], 1usize);
+    assert_eq!(warm.restores, vec![0usize]);
+    assert_eq!(warm.assembler.events, cold.assembler.events);
+    assert_eq!(warm.function_bytes[1], 0usize);
+    let expected = cold.finish().unwrap().bytes;
+    finish(world, namespace, start, warm);
+    let actual = world.directory(".").unwrap().open(&format!("{namespace}.bytes")).unwrap().read_to_end().unwrap();
+    assert_eq!(actual, expected);
+}
+
+fn firmware(world: &mut World, runtime: &runtime::Runtime, name: &str) {
+    let mut program = read(world, &format!("{name}.vvair"));
+    let entry = find(&program, "main");
+    if name == "three-way" {
+        let mut calls = Vec::new();
+        for instruction in &program.functions[entry].body {
+            if let ir::Op::Call { function, .. } = instruction.op { calls.push(function); }
+        }
+        assert_eq!(calls, vec![0usize, 2]);
+    } else {
+        let mut unused = program.functions[0].clone();
+        unused.name = "unused".to_string();
+        program.functions.push(unused);
+    }
+    let mut records = reuse::Records::new(&[7u8; 32], &[9u8; 32]);
+    let checked = check::check_all_cached(reuse::Prepared::new(program), &mut records).unwrap();
+    let grants: Vec<String> = Vec::new();
+    let admitted = native::uefi::admit(checked.checked(), entry, &grants).unwrap();
+    let image = admitted.emit(&[0u8; 0]).unwrap();
+    capture(world, name, &image.bytes, &image.events);
+    if name == "three-way" {
+        // The same checked graph distinguishes firmware, direct and FIFO order.
+        let direct: Vec<ir::EntryGrant> = Vec::new();
+        let namespace = native::cache_namespace(&checked, runtime, &direct, None);
+        for warm in [false, true] {
+            let prepared = native::prepare_granted_reusing(&checked, runtime, entry, &direct,
+                None, None, &namespace, &mut records).unwrap();
+            if warm {
+                assert_eq!(prepared.restores, vec![1usize, 2, 0]);
+                assert_eq!(prepared.counts[12], 2usize);
+            } else { assert!(prepared.restores.is_empty()); }
+            let events = prepared.assembler.events.clone();
+            let image = prepared.finish().unwrap();
+            let stage = if warm { "warm" } else { "cold" };
+            capture(world, &format!("{name}-{stage}"), &image.bytes, &events);
+        }
+    }
+}
+
+fn main(mut world: World) {
+    let runtime = runtime::seal(check::check(read(&mut world, "runtime.vvair")).unwrap()).unwrap();
+    if !world.args().is_empty() {
+        let checked = check::check(read(&mut world, "workload.vvair")).unwrap();
+        let entry = find(checked.program(), "main");
+        let start = now(&mut world);
+        let output = native::timed(world.clock(), &checked, &runtime, entry, &[ir::EntryGrant::World]).unwrap();
+        finish(&mut world, "workload", start, output);
+        return;
+    }
+    fragments(&mut world, &runtime, None, "plain");
+    fragments(&mut world, &runtime, Some("profile.data"), "profile");
+    negative(&mut world, &runtime);
+    rejected(&mut world, &runtime, "bad-append");
+    rejected(&mut world, &runtime, "bad-copy");
+    let start = now(&mut world);
+    finish(&mut world, "model", start, native::model(&runtime));
+    for count in [64usize, 256, 1024, 4096] {
+        for shape in 0usize..5usize {
+            let kind = match shape {
+                0usize => "ascending", 1usize => "descending", 2usize => "fanout", 3usize => "sparse", _ => "alternating",
+            };
+            let checked = check::check(graph(kind, count)).unwrap();
+            if count == 4096 {
+                save(&mut world, &format!("{kind}.vvair"), ir_text::write(checked.program()).as_bytes());
+            }
+            let entry = if kind == "descending" || kind == "sparse" { count - 1 } else { 0usize };
+            let grants: Vec<ir::EntryGrant> = Vec::new();
+            let start = now(&mut world);
+            let result = native::timed(world.clock(), &checked, &runtime, entry, &grants).unwrap();
+            finish(&mut world, &format!("{kind}-{count}"), start, result);
+        }
+    }
+    firmware(&mut world, &runtime, "scalar");
+    firmware(&mut world, &runtime, "stack");
+    firmware(&mut world, &runtime, "three-way");
+    unit_native_cases::snapshots(&mut world, &runtime);
+}

@@ -1,0 +1,101 @@
+//! Batch-local syntax reuse for embedded library files. A store-backed batch
+//! worker keeps the exact key and syntax of a file's first eligible fresh parse
+//! while a later source row remains, and installs it on an exact key match.
+//! The loader, whole outcomes and authenticated store restores run first.
+use super::*;
+use std::collections::BTreeMap;
+use crate::syntax;
+
+// Retained paths, keys and fragments together. Encoding and decode scratch,
+// allocator overhead and process RSS are outside this bound.
+const LIMIT: usize = 16777216usize;
+
+struct Record {
+    key: Vec<u8>,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct Table {
+    records: BTreeMap<String, Record>,
+    enabled: bool,
+    limit: usize,
+    // A later source row can still use a capture. The final row can only hit.
+    pub(crate) later: bool,
+    bytes: usize,
+    peak: usize,
+    pub(crate) hits: usize,
+    captures: usize,
+    failed: usize,
+    oversize: usize,
+}
+
+impl Table {
+    pub(crate) fn start(&mut self) { self.start_with(LIMIT); }
+
+    fn start_with(&mut self, limit: usize) {
+        self.enabled = true;
+        self.limit = limit;
+    }
+
+    // Store the exact bytes only. Never keep a Program, source snapshot,
+    // resolution result or proof alive across rows.
+    fn remember(&mut self, path: String, key: Vec<u8>, data: Vec<u8>) {
+        let charge = path.len() + key.len() + data.len();
+        if charge > self.limit - self.bytes { self.oversize += 1usize; return; }
+        self.captures += 1usize;
+        self.bytes += charge;
+        if self.bytes > self.peak { self.peak = self.bytes; }
+        assert!(self.records.insert(path, Record { key, data }).is_none());
+    }
+
+    // `embedded` is the caller's mount selection: the embedded library with no
+    // explicit library directory and no macro providers. A path alone cannot select it.
+    pub(crate) fn parse(&mut self, p: &mut Program, text: &str, file: usize, scope: usize,
+        embedded: bool) -> ParseReport {
+        if !self.enabled || !embedded || p.files[file].crate_root != 1usize {
+            return syntax::parse_file_report(p, text, file, scope);
+        }
+        let Some(site) = fragment::site(p, text, file, scope) else {
+            return syntax::parse_file_report(p, text, file, scope);
+        };
+        let path = p.files[file].path.clone();
+        if let Some(entry) = self.records.get(&path) {
+            if site.key == entry.key {
+                // A failed installation leaves the program intact for the ordinary parser.
+                if let Some(report) = fragment::install(p, &site, &entry.data) {
+                    self.hits += 1usize;
+                    return report;
+                }
+                self.failed += 1usize;
+            }
+        }
+        let report = syntax::parse_file_report(p, text, file, scope);
+        if !report.diagnostics.is_empty() || !report.blocked.is_empty()
+            || !report.recovery.is_empty() || !fragment::supported(p) {
+            return report;
+        }
+        // One generation per path: a different eligible key starts over.
+        if let Some(old) = self.records.remove(&path) {
+            self.bytes -= path.len() + old.key.len() + old.data.len();
+        }
+        if self.later {
+            if let Some(data) = fragment::capture(p, &site, &report) {
+                self.remember(path, site.key, data);
+            }
+        }
+        report
+    }
+
+    // Batch counters by name, for statistics; none while disabled.
+    pub(crate) fn counters(&self) -> Vec<(String, usize)> {
+        if !self.enabled { return Vec::new(); }
+        vec![("worker_memo_hits".to_string(), self.hits), ("worker_memo_captures".to_string(), self.captures),
+            ("worker_memo_failed".to_string(), self.failed), ("worker_memo_oversize".to_string(), self.oversize),
+            ("worker_memo_retained".to_string(), self.bytes), ("worker_memo_peak".to_string(), self.peak)]
+    }
+}
+
+mod tests;
+
+pub(crate) fn contracts() -> usize { tests::run() }

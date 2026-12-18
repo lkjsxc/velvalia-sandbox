@@ -1,0 +1,991 @@
+//! Source loading owns module discovery; the host supplies bytes for requested paths.
+mod generated;
+use crate::ast::*;
+use crate::diagnostics::{BlockedRegion, Recovery};
+use crate::syntax;
+use std::collections::BTreeMap;
+
+pub struct SourceInput {
+    pub path: String,
+    pub text: String,
+}
+pub struct SourceBundle {
+    pub configuration: BuildConfiguration,
+    pub root: String,
+    pub library: Option<String>,
+    pub files: Vec<SourceInput>,
+}
+
+/// Recovered syntax is retained for diagnostics only. An error in
+/// this report prevents every production path from constructing checked IR.
+pub struct SourceReport {
+    pub program: Program,
+    pub diagnostics: Vec<Diagnostic>,
+    pub blocked: Vec<BlockedRegion>,
+    pub recovery: Vec<Recovery>,
+    pub macro_expansion_attempts: usize,
+    /// Expanded include expressions whose contents came from a source read.
+    pub included_literals: Vec<ExprId>,
+    /// Original loaded UTF-8 source bytes, indexed by program.files. Recovered
+    /// syntax and these texts support diagnostics only, never source admission.
+    pub texts: Vec<String>,
+}
+impl SourceReport {
+    pub fn into_result(self) -> Result<Program, Diagnostic> {
+        match self.diagnostics.into_iter().next() {
+            Some(error) => Err(error),
+            None => Ok(self.program),
+        }
+    }
+}
+
+pub fn parse_bundle(bundle: &SourceBundle) -> Result<Program, Diagnostic> {
+    parse_bundle_report(bundle).into_result()
+}
+
+pub fn parse_bundle_report(bundle: &SourceBundle) -> SourceReport {
+    let mut files: BTreeMap<String, usize> = BTreeMap::new();
+    let mut duplicates = Vec::new();
+    for index in 0..bundle.files.len() {
+        let file = &bundle.files[index];
+        if files.contains_key(&file.path) {
+            let mut error = Diagnostic::new(
+                Span::default(),
+                "E_SOURCE_DUPLICATE",
+                &format!("source bundle repeats {}", file.path),
+            );
+            error.path = file.path.clone();
+            duplicates.push(error);
+        } else {
+            files.insert(file.path.clone(), index);
+        }
+    }
+    let library = match &bundle.library {
+        Some(path) => Some(path.as_str()),
+        None => None,
+    };
+    let providers: Vec<crate::ast::macros::MacroProviderInput> = Vec::new();
+    let mut report = load_report_with_providers(&bundle.root, library, &providers, bundle.configuration, &mut |path: &str| {
+        let text = match files.get(&path.to_string()) {
+            Some(index) => Some(bundle.files[*index].text.as_bytes().to_vec()),
+            None => None,
+        };
+        Ok(text)
+    });
+    if !duplicates.is_empty() {
+        for diagnostic in &duplicates {
+            report.recovery.push(Recovery {
+                span: Span::default(), scope: 0usize, block: None,
+                kind: "source bundle".to_string(), names: Vec::new(),
+                namespace: true, coherence: true, declarations: None, diagnostic: diagnostic.clone(),
+            });
+        }
+        let mut diagnostics = duplicates;
+        for diagnostic in report.diagnostics {
+            diagnostics.push(diagnostic);
+        }
+        report.diagnostics = diagnostics;
+        report.blocked.push(BlockedRegion {
+            path: bundle.root.clone(),
+            span: Span::default(),
+            kind: "source bundle".to_string(),
+            reason: "duplicate source inputs prevent an unambiguous compilation".to_string(),
+        });
+    }
+    report
+}
+
+fn parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) => &path[..1],
+        Some(at) => &path[..at],
+        None => "",
+    }
+}
+fn join(directory: &str, file: &str) -> String {
+    if directory.is_empty() {
+        file.to_string()
+    } else if directory == "/" {
+        format!("/{file}")
+    } else {
+        format!("{directory}/{file}")
+    }
+}
+fn stem(path: &str) -> &str {
+    let start = match path.rfind('/') {
+        Some(at) => at + 1,
+        None => 0,
+    };
+    let name = &path[start..];
+    if name.ends_with(".vva") {
+        &name[..name.len() - 4]
+    } else {
+        path
+    }
+}
+
+pub(crate) const INPUT_BYTES: usize = 128usize * 1024usize * 1024usize;
+pub(crate) const MANIFEST_BYTES: usize = 16usize * 1024usize * 1024usize;
+
+pub(crate) fn charge_input(remaining: &mut usize, count: usize, path: &str, flag: &str) -> Result<(), String> {
+    if count > *remaining {
+        return Err(format!("{path}:1:1: E_IO --{flag} byte budget exceeded"));
+    }
+    *remaining -= count;
+    Ok(())
+}
+
+pub(crate) struct InputBudget {
+    remaining: usize,
+    exhausted: bool,
+}
+impl InputBudget {
+    pub(crate) fn new(limit: usize) -> Self { Self { remaining: limit, exhausted: false } }
+
+    pub(crate) fn check(&self, path: &str, flag: &str) -> Result<(), String> {
+        if self.exhausted { return Err(format!("{path}:1:1: E_IO --{flag} byte budget exceeded")); }
+        Ok(())
+    }
+
+    pub(crate) fn charge(&mut self, count: usize, path: &str, flag: &str) -> Result<(), String> {
+        let result = charge_input(&mut self.remaining, count, path, flag);
+        if result.is_err() { self.exhausted = true; }
+        result
+    }
+}
+
+// Read at most one byte beyond the remaining allowance to distinguish an
+// exact-length input from a longer one. The probe never enters the output.
+pub(crate) fn read_input(file: &mut File, path: &str, flag: &str, budget: &mut InputBudget) -> Result<Vec<u8>, String> {
+    budget.check(path, flag)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192usize];
+    loop {
+        let want = if budget.remaining < 8192usize { budget.remaining + 1usize } else { 8192usize };
+        let count = file.read(&mut chunk[..want])
+            .map_err(|errno: i64| -> String { format!("{path}:1:1: E_IO read failed (errno {errno})") })?;
+        if count == 0usize { return Ok(bytes); }
+        budget.charge(count, path, flag)?;
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
+// Paths sent to a scoped provider are relative to its reviewed Directory.
+// The standard library has a separate provider and a reserved virtual prefix.
+pub(crate) fn scoped_path(path: &str) -> Result<String, String> {
+    if path.is_empty() || path.starts_with('/') || path.as_bytes().contains(&0u8) {
+        return Err("expected a relative path beneath the source directory".to_string());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() { return Err("path escapes the source directory".to_string()); }
+            }
+            _ => parts.push(part.to_string()),
+        }
+    }
+    if !parts.is_empty() && parts[0usize] == "$std" {
+        return Err("path names the separate standard-library mount".to_string());
+    }
+    let mut normalized = String::new();
+    for part in parts {
+        if !normalized.is_empty() { normalized.push('/'); }
+        normalized.push_str(&part);
+    }
+    if normalized.is_empty() { normalized.push('.'); }
+    Ok(normalized)
+}
+
+fn read_source<F: FnMut(&str) -> std::result::Result<Option<Vec<u8>>, String>>(
+    read: &mut F,
+    path: &str,
+    span: Span,
+) -> Result<Option<String>, Diagnostic> {
+    let bytes = read(path).map_err(|message| {
+        let mut e = Diagnostic::new(span, "E_IO", &message);
+        e.path = path.to_string();
+        e
+    })?;
+    match bytes {
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => {
+                let mut error = Diagnostic::new(span, "E_IO", "source is not valid UTF-8");
+                error.path = path.to_string();
+                Err(error)
+            }
+        },
+        None => Ok(None),
+    }
+}
+
+fn include_path(source: &str, requested: &str) -> Result<String, String> {
+    if requested.is_empty() || requested.starts_with('/') {
+        return Err(
+            "an embedded file needs a nonempty path beneath the source directory".to_string(),
+        );
+    }
+    for byte in requested.bytes() {
+        if byte == 0u8 {
+            return Err("an embedded file path cannot contain a NUL byte".to_string());
+        }
+    }
+    let directory = parent(source);
+    let absolute = directory.starts_with('/');
+    let mut parts: Vec<String> = Vec::new();
+    for part in directory.split('/') {
+        if part != "" && part != "." {
+            if part == ".." {
+                if parts.pop().is_none() {
+                    return Err("embedded file escapes the source directory".to_string());
+                }
+            } else {
+                parts.push(part.to_string());
+            }
+        }
+    }
+    let floor = if !parts.is_empty() && parts[0] == "$std" {
+        1usize
+    } else {
+        0usize
+    };
+    for part in requested.split('/') {
+        if part != "" && part != "." {
+            if part == ".." {
+                if parts.len() == floor {
+                    return Err("embedded file escapes the source directory".to_string());
+                }
+                parts.pop();
+            } else {
+                parts.push(part.to_string());
+            }
+        }
+    }
+    if !absolute && floor == 0usize && !parts.is_empty() && parts[0] == "$std" {
+        return Err("embedded file crosses into the separate standard-library mount".to_string());
+    }
+    let mut path = if absolute {
+        "/".to_string()
+    } else {
+        String::new()
+    };
+    for part in parts {
+        if !path.is_empty() && path != "/" {
+            path.push('/');
+        }
+        path.push_str(&part);
+    }
+    Ok(path)
+}
+
+fn expand_includes<F: FnMut(&str) -> Result<Option<Vec<u8>>, String>>(
+    program: &mut Program,
+    first: usize,
+    read: &mut F,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<ExprId> {
+    let mut included = Vec::new();
+    let mut index = first;
+    while index < program.exprs.len() {
+        let expression = program.exprs[index].clone();
+        if let Expr::Macro {
+            name,
+            args,
+            separator,
+        } = expression.kind
+        {
+            if name == "include_str" || name == "include_bytes" {
+                let span = expression.span;
+                let requested: Option<String> = if args.len() == 1 && separator == "," {
+                    match &program.exprs[args[0]].kind {
+                        Expr::String(path) => Some(path.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let result: Result<String, String> = match requested {
+                    Some(requested) => include_path(&program.files[span.file].path, &requested),
+                    None => Err(format!("{name}! requires one literal file path")),
+                };
+                let path = match result {
+                    Ok(path) => path,
+                    Err(message) => {
+                        diagnostics.push(load_error(program, span, "E_INCLUDE_PATH", &message));
+                        index += 1;
+                        continue;
+                    }
+                };
+                match read(&path) {
+                    Ok(Some(bytes)) => {
+                        if name == "include_bytes" {
+                            program.exprs[index].kind = Expr::Bytes(bytes);
+                            included.push(index);
+                        } else {
+                            match String::from_utf8(bytes) {
+                                Ok(text) => {
+                                    program.exprs[index].kind = Expr::String(text);
+                                    included.push(index);
+                                }
+                                Err(_) => diagnostics.push(load_error(
+                                    program,
+                                    span,
+                                    "E_INCLUDE_UTF8",
+                                    &format!("embedded file {path} is not valid UTF-8"),
+                                )),
+                            }
+                        }
+                    }
+                    Ok(None) => diagnostics.push(load_error(
+                        program,
+                        span,
+                        "E_INCLUDE_MISSING",
+                        &format!("missing embedded file {path}"),
+                    )),
+                    Err(message) => diagnostics.push(load_error(
+                        program,
+                        span,
+                        "E_IO",
+                        &format!("cannot read embedded file {path}: {message}"),
+                    )),
+                }
+            }
+        }
+        index += 1;
+    }
+    included
+}
+
+fn capture_macro_includes<F: FnMut(&str) -> Result<Option<Vec<u8>>, String>>(
+    program: &mut Program, read: &mut F, diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut inputs: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let mut captured = |path: &str| -> Result<Option<Vec<u8>>, String> {
+            match read(path) {
+                Ok(Some(bytes)) => {
+                    let mut found = false;
+                    for input in &inputs {
+                        if input.0.as_str() == path {
+                            if input.1 != bytes { return Err("macro include input changed during expansion".to_string()); }
+                            found = true;
+                        }
+                    }
+                    if !found { inputs.push((path.to_string(), bytes.clone())); }
+                    Ok(Some(bytes))
+                }
+                other => other,
+            }
+        };
+        expand_includes(program, 0usize, &mut captured, diagnostics);
+    }
+    program.macro_inputs = inputs;
+}
+
+/// Replay only immutable include receipts, never ambient filesystem access.
+pub(crate) fn replay_macro_includes(program: &mut Program, inputs: &[(String, Vec<u8>)]) -> Result<(), Diagnostic> {
+    let span = program.macro_invocations.first().map(|invocation| invocation.span).unwrap_or(Span::default());
+    let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for input in inputs {
+        if !paths.insert(input.0.clone()) {
+            return Err(Diagnostic::new(span, "E_IDENTITY_ORIGIN", "duplicate macro include receipt"));
+        }
+    }
+    let mut seen = vec![false; inputs.len()];
+    let mut diagnostics = Vec::new();
+    {
+        let mut captured = |path: &str| -> Result<Option<Vec<u8>>, String> {
+            let mut at = 0usize;
+            while at < inputs.len() {
+                if inputs[at].0.as_str() == path {
+                    seen[at] = true;
+                    return Ok(Some(inputs[at].1.clone()));
+                }
+                at += 1usize;
+            }
+            Err("macro include read has no captured receipt".to_string())
+        };
+        expand_includes(program, 0usize, &mut captured, &mut diagnostics);
+    }
+    if !diagnostics.is_empty() {
+        let mut diagnostic = diagnostics[0usize].clone();
+        diagnostic.code = "E_IDENTITY_ORIGIN".to_string();
+        return Err(diagnostic);
+    }
+    for read in seen {
+        if !read { return Err(Diagnostic::new(span, "E_IDENTITY_ORIGIN", "unused macro include receipt")); }
+    }
+    program.macro_inputs = inputs.to_vec();
+    Ok(())
+}
+
+/// Both bundle compilation and the bootstrap CLI use this module interpretation.
+/// `read` supplies bytes only; it does not resolve source names or select modules.
+pub fn load<F: FnMut(&str) -> std::result::Result<Option<Vec<u8>>, String>>(
+    root: &str,
+    standard: Option<&str>,
+    read: &mut F,
+) -> Result<Program, Diagnostic> {
+    load_report(root, standard, read).into_result()
+}
+
+/// Load every independently discoverable file even after source errors. File
+/// reads and parsing use the same path rules as ordinary compilation.
+pub fn load_report<F: FnMut(&str) -> std::result::Result<Option<Vec<u8>>, String>>(
+    root: &str,
+    standard: Option<&str>,
+    read: &mut F,
+) -> SourceReport {
+    let providers: Vec<crate::ast::macros::MacroProviderInput> = Vec::new();
+    load_report_with_providers(root, standard, &providers, BuildConfiguration::default(), read)
+}
+
+// Parser failures carry their exact recovery owner. Loader and expansion failures
+// only receive a narrower owner when an authored source edge proves it; unknown
+// input or expansion failures poison the global namespace and coherence context.
+fn complete_recovery(program: &Program, texts: &[String], diagnostics: &[Diagnostic],
+    recovery: &mut Vec<Recovery>) {
+    for diagnostic in diagnostics {
+        if recovery.iter().any(|failure| failure.diagnostic == *diagnostic) { continue; }
+        let mut span = Span { file: diagnostic.file, line: diagnostic.line,
+            column: diagnostic.column, ..Span::default() };
+        let mut scope = 0usize;
+        let mut block = None;
+        let mut names = Vec::new();
+        let mut kind = "source input".to_string();
+        let mut namespace = true;
+        let mut coherence = true;
+        if let Some(file) = program.files.iter().position(|file| file.path == diagnostic.path) {
+            span.file = file;
+            span.start = 0usize;
+            span.end = texts.get(file).map(|text| text.len()).unwrap_or(0usize);
+        }
+        let mut matches = 0usize;
+        for invocation in &program.macro_invocations {
+            if invocation.parent.is_none() && invocation.span.file < program.files.len()
+                && program.files[invocation.span.file].path == diagnostic.path
+                && invocation.span.line == diagnostic.line && invocation.span.column == diagnostic.column {
+                matches += 1usize;
+                span = invocation.span; scope = invocation.destination; block = invocation.block;
+                kind = "macro invocation".to_string();
+            }
+        }
+        if matches == 0usize {
+            for module in &program.modules {
+                if module.span.file < program.files.len()
+                    && program.files[module.span.file].path == diagnostic.path
+                    && module.span.line == diagnostic.line && module.span.column == diagnostic.column {
+                    matches += 1usize; span = module.span;
+                    scope = program.scopes[module.scope].parent.unwrap_or(0usize);
+                    names = vec![module.name.clone()]; kind = "module".to_string();
+                }
+            }
+        }
+        if matches == 0usize && (diagnostic.code.starts_with("E_INCLUDE") || diagnostic.code == "E_IO") {
+            for expression in &program.exprs {
+                if expression.span.file >= program.files.len()
+                    || program.files[expression.span.file].path != diagnostic.path
+                    || expression.span.line != diagnostic.line || expression.span.column != diagnostic.column { continue; }
+                if let Expr::Macro { name, .. } = &expression.kind {
+                    if name == "include_str" || name == "include_bytes" {
+                        matches += 1usize; span = expression.span;
+                        scope = expression.scope; block = expression.block; kind = "expression".to_string();
+                        namespace = false; coherence = false;
+                        // Partial replay retains these declarations and their exact
+                        // attributes. Module/crate documentation is a context input:
+                        // empty module wrappers cannot discharge its failed read.
+                        let owns = |owner: Span| owner.file == expression.span.file
+                            && owner.start <= expression.span.start && expression.span.end <= owner.end;
+                        let retained = program.functions.iter().any(|value| owns(value.span)
+                            || value.attrs.iter().any(|attr| owns(attr.span)))
+                            || program.structs.iter().any(|value| owns(value.span)
+                                || value.attrs.iter().any(|attr| owns(attr.span)))
+                            || program.enums.iter().any(|value| owns(value.span)
+                                || value.attrs.iter().any(|attr| owns(attr.span)))
+                            || program.constants.iter().any(|value| owns(value.span));
+                        if !retained {
+                            namespace = true; coherence = true; kind = "source input".to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if matches > 1usize {
+            scope = 0usize; block = None; names.clear();
+            namespace = true; coherence = true; kind = "source input".to_string();
+        }
+        recovery.push(Recovery { span, scope, block, kind, names, namespace, coherence, declarations: None,
+            diagnostic: diagnostic.clone() });
+    }
+}
+
+pub(crate) fn validate_generated_sources(program: &Program) -> Result<(), String> {
+    generated::validate(program)
+}
+pub(crate) fn validate_generated_bindings(program: &Program) -> Result<(), Diagnostic> {
+    generated::validate_bindings(program)
+}
+pub(crate) fn generated_source_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('$') || path.as_bytes().contains(&0u8) { return false; }
+    let path = if path.starts_with('/') { &path[1usize..] } else { path };
+    path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+pub(crate) fn generated_environment_name(name: &str) -> bool {
+    !name.is_empty() && !name.as_bytes().contains(&0u8) && !name.contains('=')
+}
+
+/// Validate the complete selected graph before any source bytes are requested.
+/// Edges bind an owner's aliases to selected identities; they never discover files.
+pub(crate) fn validate_macro_provider_inputs(providers: &[crate::ast::macros::MacroProviderInput])
+    -> Result<(), String> {
+    for (index, provider) in providers.iter().enumerate() {
+        if provider.name == "std" || provider.alias == "std" {
+            return Err("macro providers cannot replace the implicit std crate or prelude".to_string());
+        }
+        if !syntax::macro_provider_name(&provider.name) || !syntax::macro_provider_name(&provider.alias)
+            || provider.path.is_empty() {
+            return Err("invalid macro provider name, alias or source root".to_string());
+        }
+        if providers[..index].iter().any(|prior| prior.name == provider.name
+            || prior.alias == provider.alias || prior.path == provider.path) {
+            return Err("duplicate macro provider name, alias or source root".to_string());
+        }
+        for (index, path) in provider.generated.iter().enumerate() {
+            if !generated_source_path(path) || provider.generated[..index].contains(path) {
+                return Err("invalid or duplicate selected generated source path".to_string());
+            }
+        }
+        for (index, value) in provider.environment.iter().enumerate() {
+            if !generated_environment_name(&value.name) || value.value.as_bytes().contains(&0u8)
+                || provider.environment[..index].iter().any(|prior| prior.name == value.name) {
+                return Err("invalid or duplicate selected provider environment value".to_string());
+            }
+        }
+        for (edge, dependency) in provider.dependencies.iter().enumerate() {
+            if dependency.name == "std" || dependency.alias == "std"
+                || !syntax::macro_provider_name(&dependency.name) || !syntax::macro_provider_name(&dependency.alias) {
+                return Err("invalid or reserved macro provider dependency name or alias".to_string());
+            }
+            if !providers.iter().any(|target| target.name == dependency.name) {
+                return Err("macro provider dependency names an unselected crate".to_string());
+            }
+            if provider.dependencies[..edge].iter().any(|prior| prior.alias == dependency.alias) {
+                return Err("duplicate macro provider dependency alias".to_string());
+            }
+        }
+    }
+    // Selected external crates have an acyclic dependency graph. Resolve all
+    // names first, then discharge leaves without recursively following source paths.
+    let mut remaining = Vec::new();
+    let mut ready = Vec::new();
+    for (index, provider) in providers.iter().enumerate() {
+        remaining.push(provider.dependencies.len());
+        if provider.dependencies.is_empty() { ready.push(index); }
+    }
+    let mut visited = 0usize;
+    while let Some(target) = ready.pop() {
+        visited += 1usize;
+        for (owner, provider) in providers.iter().enumerate() {
+            for dependency in &provider.dependencies {
+                if dependency.name == providers[target].name {
+                    remaining[owner] -= 1usize;
+                    if remaining[owner] == 0usize { ready.push(owner); }
+                }
+            }
+        }
+    }
+    if visited != providers.len() {
+        return Err("macro provider dependency graph must be acyclic".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn load_report_with_providers<F: FnMut(&str) -> std::result::Result<Option<Vec<u8>>, String>>(
+    root: &str,
+    standard: Option<&str>,
+    providers: &[crate::ast::macros::MacroProviderInput],
+    configuration: BuildConfiguration,
+    read: &mut F,
+) -> SourceReport {
+    load_report_with_parser(root, standard, providers, configuration, read,
+        &mut |program: &mut Program, text: &str, file: FileId, scope: ModuleId| -> syntax::ParseReport {
+            syntax::parse_file_report(program, text, file, scope)
+        })
+}
+
+pub(crate) fn load_report_with_parser<F: FnMut(&str) -> std::result::Result<Option<Vec<u8>>, String>,
+    P: FnMut(&mut Program, &str, FileId, ModuleId) -> syntax::ParseReport>(
+    root: &str,
+    standard: Option<&str>,
+    providers: &[crate::ast::macros::MacroProviderInput],
+    configuration: BuildConfiguration,
+    read: &mut F,
+    parse: &mut P,
+) -> SourceReport {
+    let mut diagnostics = Vec::new();
+    let mut blocked = Vec::new();
+    let mut recovery = Vec::new();
+    let mut texts = Vec::new();
+    let mut included_literals = Vec::new();
+    let mut program = Program::default();
+    program.configuration = configuration;
+    if let Err(message) = validate_macro_provider_inputs(providers) {
+        let mut diagnostic = Diagnostic::new(Span::default(), "E_MACRO_PROVIDER", &message);
+        diagnostic.path = root.to_string();
+        return SourceReport { program, diagnostics: vec![diagnostic], blocked, recovery,
+            macro_expansion_attempts: 0usize, included_literals, texts };
+    }
+    for input in providers {
+        let mut dependency_declarations = Vec::new();
+        for _ in &input.dependencies {
+            dependency_declarations.push(crate::ast::macros::MacroProviderDeclaration::default());
+        }
+        program.macro_providers.push(crate::ast::macros::MacroProvider {
+            input: input.clone(), declaration: None, macro_use: false, declaration_failed: false,
+            root: None, dependency_declarations,
+        });
+    }
+    program.scopes.push(ModuleScope {
+        path: String::new(),
+        parent: None,
+        crate_root: 0,
+    });
+    let mut pending: Vec<(String, ModuleId, Option<usize>, String)> = Vec::new();
+    if let Some(path) = standard {
+        program.scopes.push(ModuleScope {
+            path: "$std".to_string(),
+            parent: None,
+            crate_root: 1,
+        });
+        pending.push((path.to_string(), 1, None, String::new()));
+    }
+    pending.push((root.to_string(), 0, None, String::new()));
+    let mut directories: BTreeMap<ModuleId, String> = BTreeMap::new();
+    let mut loaded: BTreeMap<ModuleId, String> = BTreeMap::new();
+    let mut next_module = 0;
+    while let Some((path, scope, owner, alternate)) = pending.pop() {
+        let text = match read_source(read, &path, Span::default()) {
+            Ok(Some(text)) => text,
+            result => {
+                let mut error = match result {
+                    Err(error) => error,
+                    _ => Diagnostic::new(
+                        Span::default(),
+                        "E_MODULE_MISSING",
+                        &format!("missing source file {path}"),
+                    ),
+                };
+                error.path = path.clone();
+                blocked.push(BlockedRegion {
+                    path: path.clone(),
+                    span: Span::default(),
+                    kind: "file".to_string(),
+                    reason: error.message.clone(),
+                });
+                if let Some(index) = owner { recovery.push(unloaded_module(&program, index, &error)); }
+                diagnostics.push(error);
+                continue;
+            }
+        };
+        // A file can be mounted in multiple modules, but an ancestor inclusion cycle cannot terminate.
+        let mut ancestor = Some(scope);
+        let mut cycle = false;
+        while let Some(a) = ancestor {
+            if loaded.get(&a) == Some(&path) {
+                cycle = true;
+                break;
+            }
+            ancestor = program.scopes[a].parent;
+        }
+        if cycle {
+            let mut error = Diagnostic::new(
+                Span::default(),
+                "E_MODULE_CYCLE",
+                &format!("recursive module file {path}"),
+            );
+            error.path = path.clone();
+            blocked.push(BlockedRegion {
+                path: path.clone(),
+                span: Span::default(),
+                kind: "file".to_string(),
+                reason: error.message.clone(),
+            });
+            if let Some(index) = owner { recovery.push(unloaded_module(&program, index, &error)); }
+            diagnostics.push(error);
+            continue;
+        }
+        loaded.insert(scope, path.clone());
+        let file = program.files.len();
+        program.files.push(SourceFile {
+            path: path.clone(),
+            crate_root: program.scopes[scope].crate_root, byte_len: text.len(),
+        });
+        program.loaded_modules.push(LoadedModule { scope, file, alternate });
+        let base = if program.scopes[scope].parent.is_none() || stem(&path) == "mod" {
+            parent(&path).to_string()
+        } else {
+            join(parent(&path), stem(&path))
+        };
+        directories.insert(scope, base);
+        let first_expression = program.exprs.len();
+        let parsed = if diagnostics.is_empty() { parse(&mut program, &text, file, scope) }
+            else { syntax::parse_file_report(&mut program, &text, file, scope) };
+        texts.push(text);
+        for failure in parsed.recovery { recovery.push(failure); }
+        for literal in expand_includes(&mut program, first_expression, read, &mut diagnostics) {
+            included_literals.push(literal);
+        }
+        for diagnostic in parsed.diagnostics {
+            diagnostics.push(diagnostic);
+        }
+        for region in parsed.blocked {
+            blocked.push(region);
+        }
+        let mut items = parsed.items;
+        if scope == 0 && !providers.is_empty() {
+            let mut index = program.macro_providers.len();
+            while index > 0usize {
+                index -= 1usize;
+                if !program.macro_providers[index].declaration_failed {
+                    let scope = program.scopes.len();
+                    program.scopes.push(ModuleScope {
+                        path: format!("$macro_provider{index}"), parent: None, crate_root: scope,
+                    });
+                    let provider = &mut program.macro_providers[index];
+                    provider.root = Some(scope);
+                    pending.push((provider.input.path.clone(), scope, None, String::new()));
+                }
+            }
+        }
+        // New capability helpers are ordinary, checked library source. Mounting
+        // this optional module here keeps the library root readable by the
+        // stored seed, whose resolver predates Arguments and Environment.
+        // The old seed does not know these authority types. Their ordinary
+        // source helpers join only a current compiler's library namespace.
+        if scope == 1 && path == "$std/lib.vva" {
+            match read_source(read, "$std/read_io.vva", Span::default()) {
+                Ok(Some(_)) => {
+                    let mut declared = false;
+                    for module in &program.modules {
+                        if module.name == "read_io" && program.scopes[module.scope].parent == Some(scope) { declared = true; }
+                    }
+                    if !declared {
+                        let extra = syntax::parse_file_report(
+                            &mut program, "pub mod read_io;", file, scope,
+                        );
+                        for item in extra.items { items.push(item); }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => diagnostics.push(error),
+            }
+        }
+        if scope == 1 && path == "$std/lib.vva" {
+            match read_source(read, "$std/foreign.vva", Span::default()) {
+                Ok(Some(_)) => {
+                    let mut declared = false;
+                    for module in &program.modules {
+                        if module.name == "foreign" && program.scopes[module.scope].parent == Some(scope) { declared = true; }
+                    }
+                    if !declared {
+                        let extra = syntax::parse_file_report(
+                            &mut program, "pub mod foreign;", file, scope,
+                        );
+                        for item in extra.items { items.push(item); }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => diagnostics.push(error),
+            }
+        }
+        if scope == 1 && path == "$std/lib.vva" {
+            for name in vec!["foreign_session".to_string(),"workers".to_string(),"process_model".to_string()] {
+                let module_path=format!("$std/{name}.vva");
+                match read_source(read,&module_path,Span::default()) {
+                    Ok(Some(_))=>{
+                        let mut declared=false;
+                        for module in &program.modules {
+                            if module.name==name && program.scopes[module.scope].parent==Some(scope) {declared=true;}
+                        }
+                        if !declared {
+                            let extra=syntax::parse_file_report(&mut program,&format!("pub mod {name};"),file,scope);
+                            for item in extra.items {items.push(item);}
+                        }
+                    }
+                    Ok(None)=>{},
+                    Err(error)=>diagnostics.push(error),
+                }
+            }
+        }
+        let mut command_declared = false;
+        for module in &program.modules {
+            if module.name == "command" && program.scopes[module.scope].parent == Some(scope) {
+                command_declared = true;
+            }
+        }
+        if scope == 1 && path == "$std/lib.vva" && !command_declared {
+            match read_source(read, "$std/command.vva", Span::default()) {
+                Ok(Some(_)) => {
+                    let extra = syntax::parse_file_report(
+                        &mut program, "pub mod command;", file, scope,
+                    );
+                    for item in extra.items { items.push(item); }
+                }
+                Ok(None) => {}
+                Err(error) => diagnostics.push(error),
+            }
+        }
+        if let Some(index) = owner {
+            let module: &mut Module = &mut program.modules[index];
+            module.items = items;
+            module.external = false;
+        } else {
+            for item in items {
+                program.items.push(item);
+            }
+        }
+        while next_module < program.modules.len() {
+            let index = next_module;
+            next_module += 1;
+            let module = &program.modules[index];
+            let parent_scope = program.scopes[module.scope].parent.unwrap();
+            let mut parent_path = directories.get(&parent_scope).cloned();
+            let mut at = parent_scope;
+            let mut inline: Vec<String> = Vec::new();
+            while parent_path.is_none() {
+                let info = &program.scopes[at];
+                let start = match info.path.rfind("::") {
+                    Some(position) => position + 2,
+                    None => 0,
+                };
+                inline.push(info.path[start..].to_string());
+                at = info.parent.unwrap();
+                parent_path = directories.get(&at).cloned();
+            }
+            let mut directory = parent_path.unwrap();
+            while let Some(part) = inline.pop() {
+                directory = join(&directory, &part);
+            }
+            if !module.external {
+                directories.insert(module.scope, join(&directory, &module.name));
+                continue;
+            }
+            let direct = join(&directory, &format!("{}.vva", module.name));
+            let nested = join(&directory, &format!("{}/mod.vva", module.name));
+            let first = read_source(read, &direct, module.span);
+            let second = read_source(read, &nested, module.span);
+            let (first, second) = match (first, second) {
+                (Ok(first), Ok(second)) => (first, second),
+                (first, second) => {
+                    for candidate in vec![first.err(), second.err()] {
+                        if let Some(error) = candidate {
+                            blocked.push(BlockedRegion {
+                                path: error.path.clone(),
+                                span: module.span,
+                                kind: "module".to_string(),
+                                reason: error.message.clone(),
+                            });
+                            recovery.push(unloaded_module(&program, index, &error));
+                            diagnostics.push(error);
+                        }
+                    }
+                    continue;
+                }
+            };
+            let (selected, alternate) = match (first, second) {
+                (Some(_), Some(_)) => {
+                    let error = load_error(
+                        &program,
+                        module.span,
+                        "E_MODULE_AMBIGUOUS",
+                        &format!("both {direct} and {nested} define module {}", module.name),
+                    );
+                    blocked.push(BlockedRegion {
+                        path: error.path.clone(),
+                        span: module.span,
+                        kind: "module".to_string(),
+                        reason: error.message.clone(),
+                    });
+                    recovery.push(unloaded_module(&program, index, &error));
+                    diagnostics.push(error);
+                    continue;
+                }
+                (Some(_), None) => (direct, nested),
+                (None, Some(_)) => (nested, direct),
+                (None, None) => {
+                    let error = load_error(
+                        &program,
+                        module.span,
+                        "E_MODULE_MISSING",
+                        &format!("module {} needs {direct} or {nested}", module.name),
+                    );
+                    blocked.push(BlockedRegion {
+                        path: error.path.clone(),
+                        span: module.span,
+                        kind: "module".to_string(),
+                        reason: error.message.clone(),
+                    });
+                    recovery.push(unloaded_module(&program, index, &error));
+                    diagnostics.push(error);
+                    continue;
+                }
+            };
+            pending.push((selected, module.scope, Some(index), alternate));
+        }
+    }
+    generated::load(&mut program, &mut texts, read, &mut diagnostics, &mut blocked, &mut recovery);
+    if !providers.is_empty() {
+        for definition in &program.macro_definitions {
+            let crate_root = program.scopes[definition.scope].crate_root;
+            if definition.exported && syntax::macros::builtin_macro(&definition.name)
+                && program.macro_providers.iter().any(|provider: &crate::ast::macros::MacroProvider|
+                    -> bool { provider.root == Some(crate_root) }) {
+                diagnostics.push(load_error(&program, definition.name_span, "E_MACRO_PROVIDER",
+                    "macro provider export conflicts with a built-in macro"));
+            }
+        }
+    }
+    let expansion = syntax::macros::expand_report(&mut program, recovery);
+    for mut diagnostic in expansion.diagnostics {
+        if diagnostic.path.is_empty() { diagnostic.path = program.files[diagnostic.file].path.clone(); }
+        diagnostics.push(diagnostic);
+    }
+    for region in expansion.blocked { blocked.push(region); }
+    let mut recovery = expansion.recovery;
+    if let Err(problem) = generated::validate_bindings(&program) { diagnostics.push(problem); }
+    if !program.macro_expansions.is_empty() { capture_macro_includes(&mut program, read, &mut diagnostics); }
+    if !diagnostics.is_empty() {
+        blocked.push(BlockedRegion {
+            path: root.to_string(),
+            span: Span::default(),
+            kind: "semantic phase".to_string(),
+            reason: "source errors prevent complete name resolution and semantic checking"
+                .to_string(),
+        });
+    }
+    complete_recovery(&program, &texts, &diagnostics, &mut recovery);
+    SourceReport {
+        program,
+        diagnostics,
+        blocked,
+        recovery,
+        macro_expansion_attempts: expansion.attempts,
+        included_literals,
+        texts,
+    }
+}
+
+fn unloaded_module(program: &Program, index: usize, error: &Diagnostic) -> Recovery {
+    let module = &program.modules[index];
+    Recovery { span: module.span, scope: program.scopes[module.scope].parent.unwrap(),
+        block: None, kind: "module".to_string(), names: vec![module.name.clone()],
+        namespace: true, coherence: true, declarations: None, diagnostic: error.clone() }
+}
+
+fn load_error(program: &Program, span: Span, code: &str, message: &str) -> Diagnostic {
+    let mut e = Diagnostic::new(span, code, message);
+    e.path = program.files[span.file].path.clone();
+    e
+}

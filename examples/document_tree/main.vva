@@ -1,0 +1,354 @@
+//! A document revision keeps node identities even when layout positions change.
+use std::arena::{Arena, Handle};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DocumentNode;
+type NodeId = Handle<DocumentNode>;
+
+enum Edit {
+    Rename(String),
+    ReplaceText(String),
+    Toggle(usize),
+}
+
+trait Component {
+    #[authority()]
+    fn lay_out(&self, page: &mut Page, depth: usize);
+
+    #[authority()]
+    fn edit(&mut self, change: Edit) -> bool;
+}
+
+struct Heading {
+    title: String,
+}
+
+impl Component for Heading {
+    fn lay_out(&self, page: &mut Page, depth: usize) {
+        page.line(depth, "# ", self.title.as_str());
+    }
+
+    fn edit(&mut self, change: Edit) -> bool {
+        if let Edit::Rename(title) = change {
+            self.title = title;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct Paragraph {
+    text: String,
+}
+
+impl Component for Paragraph {
+    fn lay_out(&self, page: &mut Page, depth: usize) {
+        let indent = depth * 2usize;
+        let columns = if page.width > indent { page.width - indent } else { 0usize };
+        let mut line = String::new();
+        let mut used = 0usize;
+        for word in self.text.as_str().split_ascii_whitespace() {
+            let length = word.chars().count();
+            if used != 0usize && used + 1usize + length > columns {
+                page.line(depth, "", line.as_str());
+                line.clear();
+                used = 0usize;
+            }
+            if used != 0usize {
+                line.push(' ');
+                used += 1usize;
+            }
+            line.push_str(word);
+            used += length;
+        }
+        page.line(depth, "", line.as_str());
+    }
+
+    fn edit(&mut self, change: Edit) -> bool {
+        if let Edit::ReplaceText(text) = change {
+            self.text = text;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct Task {
+    label: String,
+    done: bool,
+}
+
+struct Checklist {
+    tasks: Vec<Task>,
+}
+
+impl Component for Checklist {
+    fn lay_out(&self, page: &mut Page, depth: usize) {
+        let mut index = 0usize;
+        while index < self.tasks.len() {
+            let item = &self.tasks[index];
+            let prefix = if item.done { "- [x] " } else { "- [ ] " };
+            page.line(depth, prefix, item.label.as_str());
+            index += 1usize;
+        }
+    }
+
+    fn edit(&mut self, change: Edit) -> bool {
+        if let Edit::Toggle(index) = change {
+            if index < self.tasks.len() {
+                let item = &mut self.tasks[index];
+                item.done = !item.done;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn heading(title: &str) -> Box<dyn Component> {
+    Box::new(Heading { title: title.to_string() })
+}
+
+fn paragraph(text: &str) -> Box<dyn Component> {
+    Box::new(Paragraph { text: text.to_string() })
+}
+
+fn checklist(first: &str, second: &str) -> Box<dyn Component> {
+    Box::new(Checklist {
+        tasks: vec![
+            Task { label: first.to_string(), done: false },
+            Task { label: second.to_string(), done: false },
+        ],
+    })
+}
+
+struct Node {
+    component: Box<dyn Component>,
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+}
+
+struct Document {
+    arena: Arena<Node, DocumentNode>,
+    root: NodeId,
+}
+
+impl Document {
+    fn new(title: &str) -> Document {
+        let mut arena: Arena<Node, DocumentNode> = Arena::new();
+        let root = arena.insert(Node {
+            component: heading(title), parent: None, children: Vec::new(),
+        });
+        Document { arena, root }
+    }
+
+    fn append(&mut self, parent: NodeId, component: Box<dyn Component>) -> Option<NodeId> {
+        if !self.arena.contains(&parent) {
+            return None;
+        }
+        let id = self.arena.insert(Node {
+            component, parent: Some(parent), children: Vec::new(),
+        });
+        self.arena.get_mut(&parent).unwrap().children.push(id);
+        Some(id)
+    }
+
+    fn edit(&mut self, id: NodeId, change: Edit) -> bool {
+        match self.arena.get_mut(&id) {
+            Some(node) => node.component.edit(change),
+            None => false,
+        }
+    }
+
+    fn detach(&mut self, parent: NodeId, id: NodeId) {
+        let node = self.arena.get_mut(&parent).unwrap();
+        let children = &mut node.children;
+        let mut index = 0usize;
+        while children[index] != id {
+            index += 1usize;
+        }
+        children.remove(index);
+    }
+
+    fn move_to_end(&mut self, id: NodeId, destination: NodeId) -> bool {
+        if id == self.root || !self.arena.contains(&id) || !self.arena.contains(&destination) {
+            return false;
+        }
+        let mut ancestor = Some(destination);
+        while let Some(current) = ancestor {
+            if current == id {
+                return false;
+            }
+            ancestor = self.arena.get(&current).unwrap().parent;
+        }
+        let parent = self.arena.get(&id).unwrap().parent.unwrap();
+        self.detach(parent, id);
+        self.arena.get_mut(&destination).unwrap().children.push(id);
+        self.arena.get_mut(&id).unwrap().parent = Some(destination);
+        true
+    }
+
+    fn remove_subtree(&mut self, id: NodeId) -> usize {
+        if id == self.root || !self.arena.contains(&id) {
+            return 0usize;
+        }
+        let parent = self.arena.get(&id).unwrap().parent.unwrap();
+        self.detach(parent, id);
+        let mut pending = vec![id];
+        let mut removed = 0usize;
+        while let Some(current) = pending.pop() {
+            let node = self.arena.remove(&current).unwrap();
+            for child in node.children {
+                pending.push(child);
+            }
+            drop(node.component);
+            removed += 1usize;
+        }
+        removed
+    }
+
+    fn layout(&self, width: usize) -> Page {
+        let mut page = Page { width, text: String::new(), next_line: 1usize, locations: Vec::new() };
+        let mut pending = vec![(self.root, 0usize)];
+        while let Some((id, depth)) = pending.pop() {
+            let node = self.arena.get(&id).unwrap();
+            let first = page.next_line;
+            node.component.lay_out(&mut page, depth);
+            let end = page.next_line;
+            page.locations.push(Location { id, first, end });
+            // A stack visits siblings in document order when pushed in reverse.
+            let mut index = node.children.len();
+            while index != 0usize {
+                index -= 1usize;
+                pending.push((node.children[index], depth + 1usize));
+            }
+        }
+        page
+    }
+}
+
+struct Location {
+    id: NodeId,
+    first: usize,
+    end: usize,
+}
+
+struct Page {
+    width: usize,
+    text: String,
+    next_line: usize,
+    locations: Vec<Location>,
+}
+
+impl Page {
+    fn line(&mut self, depth: usize, prefix: &str, text: &str) {
+        let mut level = 0usize;
+        while level < depth {
+            self.text.push_str("  ");
+            level += 1usize;
+        }
+        self.text.push_str(prefix);
+        for character in text.chars() {
+            self.text.push(if character == '\n' || character == '\r' { ' ' } else { character });
+        }
+        self.text.push('\n');
+        self.next_line += 1usize;
+    }
+
+    // One-based lines, with an exclusive end. Each range covers one component.
+    fn lines_for(&self, id: NodeId) -> Option<(usize, usize)> {
+        let mut index = 0usize;
+        while index < self.locations.len() {
+            let location = &self.locations[index];
+            if location.id == id {
+                return Some((location.first, location.end));
+            }
+            index += 1usize;
+        }
+        None
+    }
+}
+
+fn print_location(report: &mut String, label: &str, page: &Page, id: NodeId) {
+    match page.lines_for(id) {
+        Some((first, end)) => report.push_str(format!("{}: lines {}–{}\n", label, first, end - 1usize).as_str()),
+        None => {
+            report.push_str(label);
+            report.push_str(": removed\n");
+        }
+    }
+}
+
+#[authority()]
+fn revise() -> String {
+    let mut document = Document::new("Station garden");
+    let root = document.root;
+    let introduction = document.append(root, paragraph("Neighbors are planning a garden beside the old station.")).unwrap();
+    let draft = document.append(root, heading("Draft notes")).unwrap();
+    let old_note = document.append(draft, paragraph("Wait for the depot survey.")).unwrap();
+    let work = document.append(root, heading("Work day")).unwrap();
+    let tasks = document.append(work, checklist("Mark the paths", "Bring watering cans")).unwrap();
+    let before = document.layout(32usize);
+
+    assert!(document.edit(work, Edit::Rename("Saturday work day".to_string())));
+    assert!(document.edit(tasks, Edit::Toggle(0usize)));
+    assert!(document.edit(introduction, Edit::ReplaceText("Meet at the old station at nine. The east gate will be open.".to_string())));
+    assert!(document.move_to_end(tasks, root));
+    assert_eq!(document.remove_subtree(draft), 2usize);
+    let handoff = document.append(work, paragraph("Leave extra tools in the café.")).unwrap();
+    assert_eq!(old_note.index(), handoff.index());
+    assert!(!document.edit(old_note, Edit::ReplaceText("A stale edit".to_string())));
+    let after = document.layout(32usize);
+    drop(document);
+
+    let mut report = String::from("Before review\n");
+    report.push_str(before.text.as_str());
+    print_location(&mut report, "Checklist", &before, tasks);
+    report.push_str("\nAfter review\n");
+    report.push_str(after.text.as_str());
+    print_location(&mut report, "Checklist", &after, tasks);
+    print_location(&mut report, "Draft note", &after, old_note);
+    report
+}
+
+#[authority(stdout_write)]
+pub fn main(mut output: Stdout) {
+    let report = revise();
+    output.write(report.as_bytes());
+}
+
+#[test]
+fn invalid_edits_preserve_layout() {
+    let mut document = Document::new("Root");
+    let root = document.root;
+    let first = document.append(root, heading("First")).unwrap();
+    let child = document.append(first, paragraph("Child")).unwrap();
+    let second = document.append(root, checklist("One", "Two")).unwrap();
+    let before = document.layout(30usize);
+    assert!(!document.move_to_end(first, child));
+    assert!(!document.move_to_end(root, second));
+    assert!(!document.edit(first, Edit::Toggle(0usize)));
+    assert!(!document.edit(second, Edit::Toggle(2usize)));
+    assert_eq!(document.remove_subtree(root), 0usize);
+    let after = document.layout(30usize);
+    assert!(before.text.as_str() == after.text.as_str());
+    assert!(document.move_to_end(first, root));
+    assert_eq!(document.layout(30usize).lines_for(child), Some((5usize, 6usize)));
+    assert_eq!(document.remove_subtree(first), 2usize);
+    assert!(!document.move_to_end(second, child));
+    assert!(document.append(child, heading("Stale parent")).is_none());
+    assert_eq!(document.remove_subtree(first), 0usize);
+    assert_eq!(document.layout(30usize).lines_for(second), Some((2usize, 4usize)));
+}
+
+#[test]
+fn paragraph_wraps_by_character_count() {
+    let mut document = Document::new("Root");
+    let root = document.root;
+    document.append(root, paragraph("éé\téé \nstation")).unwrap();
+    document.append(root, paragraph("")).unwrap();
+    let page = document.layout(7usize);
+    assert!(page.text.as_str() == "# Root\n  éé éé\n  station\n  \n");
+}

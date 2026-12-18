@@ -1,0 +1,259 @@
+//! Authenticate the lexical owners and supported shape of regional trait arguments.
+use crate::ast::*;
+use crate::ast::walk::type_children;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn trait_argument_regions(source: &Program, first: TypeId) -> (bool, bool) {
+    let mut pending = vec![first];
+    let mut seen = BTreeSet::new();
+    let mut projection = false;
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        match &source.types[ty].kind {
+            Type::Ref { .. } => return (true, projection),
+            Type::Path(path) => {
+                if path.name.starts_with('\'') { return (true, projection); }
+                projection = projection || path.qualification.is_some()
+                    || (path.declaration.is_none() && path.name.contains("::"));
+                if let Some(declaration) = path.declaration {
+                    match source.declarations[declaration].item {
+                        Item::Alias(index) => {
+                            let alias = &source.aliases[index];
+                            if alias.generics.iter().any(|parameter| parameter.lifetime) { return (true, projection); }
+                            pending.push(alias.ty);
+                        }
+                        Item::Struct(index) => {
+                            if source.structs[index].generics.iter().any(|parameter| parameter.lifetime) { return (true, projection); }
+                        }
+                        Item::Enum(index) => {
+                            if source.enums[index].generics.iter().any(|parameter| parameter.lifetime) { return (true, projection); }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        pending.extend_from_slice(&type_children(source, ty));
+    }
+    (false, projection)
+}
+
+fn named(parameters: &[GenericParam], name: &str) -> bool {
+    parameters.iter().any(|parameter: &GenericParam| parameter.lifetime && parameter.name.as_str() == name)
+}
+
+fn function_declares(source: &Program, function: usize, name: &str) -> bool {
+    named(&source.functions[function].generics, name)
+        || match source.function_owner(FunctionId { index: function }) {
+            FunctionOwner::Implementation(owner) => named(&source.impls[owner.index].generics, name),
+            FunctionOwner::Trait(owner) => named(&source.traits[owner.index].generics, name),
+            FunctionOwner::Free => false,
+        }
+}
+
+pub(crate) fn uses_parameter(source: &Program, root: TypeId, name: &str) -> bool {
+    let mut pending = vec![root];
+    while let Some(ty) = pending.pop() {
+        if let Type::Path(path) = &source.types[ty].kind {
+            if path.declaration.is_none() && path.qualification.is_none()
+                && (path.name.as_str() == name || path.name.starts_with(&format!("{name}::"))) {
+                return true;
+            }
+        }
+        pending.extend_from_slice(&type_children(source, ty));
+    }
+    false
+}
+
+pub(crate) fn method_input(source: &Program, owner: usize, method: usize, position: usize) -> Option<usize> {
+    let name = &source.traits[owner].generics[position].name;
+    source.functions[method].params.iter().position(|parameter: &Param| {
+        matches!(&source.types[parameter.ty].kind, Type::Path(path)
+            if path.declaration.is_none() && path.qualification.is_none()
+                && path.name == *name && path.args.is_empty() && path.bindings.is_empty())
+    })
+}
+
+fn operator_output(source: &Program, owner: usize, position: usize) -> bool {
+    let declaration = &source.traits[owner];
+    // Add's required method returns its associated Output. The selected body
+    // supplies the call's returned origins through the ordinary loan checker.
+    declaration.module == "$std::ops" && declaration.name == "Add" && position == 0usize
+}
+
+fn check_trait(source: &Program, owner: usize, position: usize, span: Span) -> Result<(), Diagnostic> {
+    let declaration = &source.traits[owner];
+    let name = declaration.generics[position].name.as_str();
+    if !operator_output(source, owner, position)
+        && (!declaration.associated.is_empty() || !declaration.constants.is_empty()
+            || !declaration.bounds.is_empty() || !declaration.predicates.is_empty()
+            || declaration.generics.iter().any(|p: &GenericParam| !p.bounds.is_empty() || p.default.is_some())) {
+        return Err(Diagnostic::new(span, "E_UNSUPPORTED",
+            "regional trait arguments require independent trait parameters and no associated members or supertraits"));
+    }
+    for method in &declaration.methods {
+        let function = &source.functions[*method];
+        if uses_parameter(source, function.result, name) {
+            return Err(Diagnostic::new(source.types[function.result].span, "E_UNSUPPORTED",
+                "regional trait arguments cannot determine method result regions"));
+        }
+        if function.body.is_some() || !function.generics.is_empty() || !function.predicates.is_empty() {
+            return Err(Diagnostic::new(function.span, "E_UNSUPPORTED",
+                "regional trait arguments require nongeneric required methods"));
+        }
+        let direct = method_input(source, owner, *method, position);
+        for (index, parameter) in function.params.iter().enumerate() {
+            if Some(index) != direct && uses_parameter(source, parameter.ty, name) {
+                return Err(Diagnostic::new(parameter.span, "E_UNSUPPORTED",
+                    "regional trait arguments can occur once as a direct method input"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_impl(source: &Program, index: usize, owner: usize, position: usize,
+    lifetime: &str, span: Span, annotations: &mut Vec<(TypeId, TraitRegion)>) -> Result<(), Diagnostic> {
+    let implementation = &source.impls[index];
+    let target = implementation.target;
+    let referent = if let Type::Ref { lifetime: receiver, inner, .. } = &source.types[target].kind {
+        if receiver.as_str() == "'static" || (named(&implementation.generics, receiver) && receiver.as_str() == lifetime)
+            || (!receiver.is_empty() && receiver.as_str() != "'_" && !named(&implementation.generics, receiver)) {
+            return Err(Diagnostic::new(source.types[target].span, "E_UNSUPPORTED",
+                "regional trait arguments require an independently quantified receiver region"));
+        }
+        *inner
+    } else { target };
+    if trait_argument_regions(source, referent) != (false, false) {
+        return Err(Diagnostic::new(source.types[target].span, "E_UNSUPPORTED",
+            "regional trait implementations require a receiver with no nested regions"));
+    }
+    if !implementation.predicates.is_empty()
+        || implementation.generics.iter().any(|parameter: &GenericParam| {
+            parameter.bounds.iter().any(|bound| !source.relaxed_bounds.contains(bound))
+        }) {
+        return Err(Diagnostic::new(span, "E_UNSUPPORTED",
+            "regional implementation prerequisites require region substitution"));
+    }
+    for method in &implementation.methods {
+        let function = &source.functions[*method];
+        let Some(declared) = source.traits[owner].methods.iter().find(|method: &&usize| {
+            source.functions[**method].name == function.name
+        }).copied() else { continue; };
+        let Some(input) = method_input(source, owner, declared, position) else { continue; };
+        let Some(parameter) = function.params.get(input) else { continue; };
+        if !matches!(&source.types[parameter.ty].kind, Type::Ref { lifetime: region, .. }
+            if region.as_str() == lifetime || (anonymous(region) && anonymous(lifetime))) {
+            return Err(Diagnostic::new(parameter.span, "E_TRAIT",
+                "implementation method input region differs from its trait argument"));
+        }
+        if lifetime == "'static" { annotations.push((parameter.ty, TraitRegion::Static)); }
+    }
+    Ok(())
+}
+
+fn insert_bounds(owners: &mut BTreeMap<TypeId, usize>, index: usize,
+    parameters: &[GenericParam], predicates: &[WherePredicate]) {
+    for parameter in parameters {
+        for bound in &parameter.bounds { owners.insert(*bound, index); }
+    }
+    for predicate in predicates {
+        for bound in &predicate.bounds { owners.insert(*bound, index); }
+    }
+}
+
+fn anonymous(lifetime: &str) -> bool {
+    lifetime.is_empty() || lifetime == "'_"
+}
+
+pub(super) fn annotate(source: &mut Program) -> Result<(), Diagnostic> {
+    let mut function_bounds = BTreeMap::new();
+    for (index, function) in source.functions.iter().enumerate() {
+        insert_bounds(&mut function_bounds, index, &function.generics, &function.predicates);
+    }
+    let mut headers = BTreeMap::new();
+    let mut implementation_bounds = BTreeMap::new();
+    for (index, implementation) in source.impls.iter().enumerate() {
+        if let Some(trait_ty) = implementation.trait_ty { headers.insert(trait_ty, index); }
+        insert_bounds(&mut implementation_bounds, index, &implementation.generics, &implementation.predicates);
+    }
+    let mut annotations = Vec::new();
+    for id in 0usize..source.types.len() {
+        let node = &source.types[id];
+        let Type::Path(path) = &node.kind else { continue; };
+        let owner = match path.declaration {
+            Some(declaration) if path.qualification.is_none() => match &source.declarations[declaration].item {
+                Item::Trait(index) => Some(*index),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(owner) = owner else {
+            if node.higher_ranked.is_some() {
+                return Err(Diagnostic::new(node.span, "E_TRAIT", "higher-ranked bound requires a declared source trait"));
+            }
+            continue;
+        };
+        let mut regional = None;
+        for (position, ty) in path.args.iter().enumerate() {
+            if !trait_argument_regions(source, *ty).0 { continue; }
+            let argument = &source.types[*ty];
+            let Type::Ref { lifetime, inner, .. } = &argument.kind else {
+                return Err(Diagnostic::new(argument.span, "E_UNSUPPORTED",
+                    "regional trait arguments require a direct positional reference"));
+            };
+            if regional.is_some() || trait_argument_regions(source, *inner) != (false, false) {
+                return Err(Diagnostic::new(argument.span, "E_UNSUPPORTED",
+                    "regional trait applications require one direct reference with a region-free referent"));
+            }
+            let parameters = &source.traits[owner].generics;
+            if position >= parameters.len() || (!path.bindings.is_empty() && !operator_output(source, owner, position)) {
+                return Err(Diagnostic::new(argument.span, "E_UNSUPPORTED",
+                    "regional trait arguments require an exact positional trait application"));
+            }
+            let header = headers.get(&id).copied();
+            let function = function_bounds.get(&id).copied();
+            let region = if lifetime == "'static" {
+                TraitRegion::Static
+            } else if let Some(binder) = &node.higher_ranked {
+                if function.is_none() && !implementation_bounds.contains_key(&id) {
+                    return Err(Diagnostic::new(node.span, "E_UNSUPPORTED",
+                        "higher-ranked declared trait bounds require a function or implementation predicate"));
+                }
+                if let Some(function) = function {
+                    if function_declares(source, function, binder) {
+                        return Err(Diagnostic::new(node.span, "E_TRAIT",
+                            "higher-ranked lifetime shadows an outer lifetime declaration"));
+                    }
+                }
+                if implementation_bounds.get(&id).is_some_and(|index: &usize| named(&source.impls[*index].generics, binder)) {
+                    return Err(Diagnostic::new(node.span, "E_TRAIT",
+                        "higher-ranked lifetime shadows an outer lifetime declaration"));
+                }
+                TraitRegion::Fresh
+            } else if let Some(index) = header {
+                if !anonymous(lifetime) && !named(&source.impls[index].generics, lifetime) {
+                    return Err(Diagnostic::new(argument.span, "E_TRAIT", "undeclared trait argument lifetime"));
+                }
+                TraitRegion::Implementation(index, lifetime.clone())
+            } else if let Some(index) = function {
+                if !function_declares(source, index, lifetime) {
+                    return Err(Diagnostic::new(argument.span, "E_TRAIT", "undeclared trait argument lifetime"));
+                }
+                TraitRegion::Function(index, lifetime.clone())
+            } else {
+                return Err(Diagnostic::new(argument.span, "E_UNSUPPORTED",
+                    "named trait argument lifetime requires a function bound or implementation header"));
+            };
+            check_trait(source, owner, position, node.span)?;
+            if let Some(index) = header {
+                check_impl(source, index, owner, position, lifetime, argument.span, &mut annotations)?;
+            }
+            regional = Some((*ty, region));
+        }
+        if let Some(annotation) = regional { annotations.push(annotation); }
+    }
+    for (ty, region) in annotations { source.types[ty].trait_region = Some(region); }
+    Ok(())
+}

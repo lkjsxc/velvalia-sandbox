@@ -1,0 +1,450 @@
+// A checked-IR fragment over one external receiver and its immutable input.
+use super::words::{initial_cursor, Word, WordProof};
+use super::super::spec_flow::{self, Edge};
+use super::super::units::Binding;
+use crate::ir;
+use crate::ir::{BinaryOp, IntrinsicOp, Op, Place, Projection, TypeKind, UnaryOp};
+
+const STEP_LIMIT: usize = 2048usize;
+const CALL_LIMIT: usize = 8usize;
+const FRAME_LIMIT: usize = 512usize;
+
+#[derive(Clone)]
+pub(crate) enum Value {
+    Unit,
+    Word(Word),
+    Condition(Word),
+    OctetEquals(u8, bool),
+    // Endpoints relative to the start of the sole symbolic input loan.
+    Buffer(Word, Word),
+    Receiver,
+    Product(Vec<Value>),
+    Variant(usize, Vec<Value>),
+    Octets(Vec<Option<Word>>),
+}
+
+type Eval<T> = Result<T, String>;
+
+impl Value {
+    pub(crate) fn literal(value: u64) -> Self { Self::Word(Word::literal(value)) }
+
+    pub(crate) fn word(&self) -> Eval<Word> {
+        match self { Self::Word(value) => Ok(*value), _ => Err("expected an unsigned word".to_string()) }
+    }
+
+    fn condition(&self) -> Eval<Word> {
+        match self {
+            Self::Condition(value) => Ok(*value),
+            Self::Word(value) if value.concrete() == Some(0u64) => Ok(Word::literal(0u64).complement()),
+            Self::Word(value) if value.concrete() == Some(1u64) => Ok(Word::literal(0u64)),
+            _ => Err("expected a branch condition".to_string()),
+        }
+    }
+
+    fn octets(&self) -> Eval<Vec<Option<Word>>> {
+        match self {
+            Self::Octets(lanes) => Ok(lanes.clone()),
+            Self::Word(value) if value.concrete() == Some(0u64) => Ok(vec![None; 8usize]),
+            _ => Err("expected octet lanes or a zero literal".to_string()),
+        }
+    }
+
+    pub(crate) fn agrees(&self, other: &Self, world: &WorldState) -> bool {
+        let guards = &world.guards;
+        match (self, other) {
+            (Self::Word(left), Self::Word(right)) => left.proves_equal(*right, guards),
+            (Self::Buffer(left_start, left_end), Self::Buffer(right_start, right_end)) =>
+                left_start.proves_equal(*right_start, guards) && left_end.proves_equal(*right_end, guards),
+            (Self::Octets(left), Self::Octets(right)) => {
+                for at in 0usize..8usize {
+                    match (left[at], right[at]) {
+                        (Some(left), Some(right)) if left.proves_equal(right, guards) => {}
+                        (None, None) => {}
+                        _ => return false,
+                    }
+                }
+                true
+            }
+            _ => match (self.condition(), other.condition()) {
+                (Ok(left), Ok(right)) => left.proves_equal(right, guards) ||
+                    (left.proves_nonnegative(guards) && right.proves_nonnegative(guards)) ||
+                    (left.complement().proves_nonnegative(guards) && right.complement().proves_nonnegative(guards)),
+                _ => false,
+            },
+        }
+    }
+}
+
+pub(crate) fn shared_bytes(program: &ir::Program, ty: usize) -> bool {
+    let TypeKind::Ref { inner, mutable: false } = program.types[ty].kind else { return false; };
+    matches!(program.types[inner].kind, TypeKind::Slice { inner, mutable: false } if inner == ir::U8)
+}
+
+fn plain(program: &ir::Program, ty: usize, reader: Option<usize>, depth: usize) -> bool {
+    if depth == 0usize || program.destructors.iter().any(|(target, _)| *target == ty) {
+        return false;
+    }
+    if ty == ir::UNIT || ty == ir::BOOL || ty == ir::U8 || ty == ir::U64 || shared_bytes(program, ty) {
+        return true;
+    }
+    match &program.types[ty].kind {
+        TypeKind::Ref { inner, .. } => Some(*inner) == reader && plain(program, *inner, reader, depth - 1usize),
+        TypeKind::Struct { fields, must_consume: false, .. } =>
+            fields.iter().all(|field| plain(program, field.ty, reader, depth - 1usize)),
+        _ => ir::package_option(&program.types[ty])
+            .is_some_and(|inner| plain(program, inner, reader, depth - 1usize)),
+    }
+}
+
+#[derive(Clone)]
+struct State {
+    pc: usize,
+    locals: Vec<Value>,
+    world: WorldState,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorldState {
+    pub(crate) guards: Vec<Word>,
+    pub(crate) receiver: Value,
+    // Possible values at the initial cursor relative to the one input loan.
+    // None represents all 256 values, up to and including 255.
+    octet: Option<Vec<u8>>,
+}
+
+impl WorldState {
+    pub(crate) fn new(receiver: Value) -> Self { Self::with_guards(receiver, Vec::new()) }
+
+    pub(crate) fn with_guards(receiver: Value, guards: Vec<Word>) -> Self { Self { guards, receiver, octet: None } }
+
+    fn select_octet(&self, expected: u8, equal: bool) -> Vec<u8> {
+        let matches = |byte: u8| (byte == expected) == equal;
+        match &self.octet {
+            Some(values) => values.iter().copied().filter(|byte: &u8| matches(*byte)).collect(),
+            None => (0usize..256usize).map(|byte: usize| byte as u8).filter(|byte: &u8| matches(*byte)).collect(),
+        }
+    }
+}
+
+pub(crate) struct Exit {
+    pub(crate) world: WorldState,
+    pub(crate) value: Value,
+    pub(crate) pc: usize,
+}
+
+fn values(locals: &[Value], args: &[usize]) -> Vec<Value> {
+    args.iter().map(|index| locals[*index].clone()).collect()
+}
+
+impl State {
+    fn place(&self, place: &Place) -> Eval<Value> {
+        let mut value = self.locals[place.local].clone();
+        for projection in &place.projections {
+            value = match (value, projection) {
+                (Value::Receiver, Projection::Deref) => self.world.receiver.clone(),
+                (Value::Buffer(start, end), Projection::Deref) => Value::Buffer(start, end),
+                (Value::Product(fields), Projection::Field(field)) => fields[*field].clone(),
+                (Value::Variant(tag, fields), Projection::VariantField(wanted, field)) if tag == *wanted =>
+                    fields[*field].clone(),
+                (Value::Buffer(start, end), Projection::Index(index)) => {
+                    let at = self.locals[*index].word()?;
+                    let absolute = start.plus(at);
+                    if !absolute.proves_word(&self.world.guards) ||
+                        !end.minus(absolute).minus(Word::literal(1u64))
+                            .proves_nonnegative(&self.world.guards) {
+                        return Err("unproved input byte index".to_string());
+                    }
+                    let mut lanes = vec![None; 8usize];
+                    lanes[0usize] = Some(absolute);
+                    Value::Octets(lanes)
+                }
+                _ => return Err("unsupported place projection".to_string()),
+            };
+        }
+        Ok(value)
+    }
+
+    fn assign(&mut self, place: &Place, src: usize, cursor: Option<usize>) -> Eval<()> {
+        let value = self.locals[src].clone();
+        if place.projections.is_empty() {
+            self.locals[place.local] = value;
+            return Ok(());
+        }
+        if place.projections.len() == 2usize && place.projections[0usize] == Projection::Deref &&
+            matches!(self.locals[place.local], Value::Receiver) {
+            if let Projection::Field(field) = place.projections[1usize] {
+                if Some(field) == cursor {
+                    if let Value::Product(fields) = &mut self.world.receiver {
+                        fields[field] = Value::Word(value.word()?);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err("write outside the receiver cursor".to_string())
+    }
+
+    fn binary(&self, op: &BinaryOp, left: usize, right: usize) -> Eval<Value> {
+        let lhs = &self.locals[left];
+        let rhs = &self.locals[right];
+        if *op == BinaryOp::BitOr {
+            let mut lanes = lhs.octets()?;
+            let other = rhs.octets()?;
+            for at in 0usize..lanes.len() {
+                if let Some(index) = other[at] {
+                    if let Some(existing) = lanes[at] {
+                        if !index.proves_equal(existing, &self.world.guards) {
+                            return Err("overlapping unequal octet lanes".to_string());
+                        }
+                    }
+                    lanes[at] = Some(index);
+                }
+            }
+            return Ok(Value::Octets(lanes));
+        }
+        if *op == BinaryOp::Shl {
+            let amount = rhs.word()?.concrete().ok_or("nonliteral octet shift".to_string())?;
+            if amount >= 64u64 || amount % 8u64 != 0u64 {
+                return Err("shift must move whole octets within a word".to_string());
+            }
+            let count = (amount / 8u64) as usize;
+            let lanes = lhs.octets()?;
+            let mut result = vec![None; 8usize];
+            for at in 0usize..8usize - count { result[at + count] = lanes[at]; }
+            return Ok(Value::Octets(result));
+        }
+        let lhs = lhs.word()?;
+        let rhs = rhs.word()?;
+        let value = match op {
+            BinaryOp::Add => lhs.plus(rhs),
+            BinaryOp::Sub => lhs.minus(rhs),
+            BinaryOp::Mul => lhs.product(rhs).ok_or("unproved multiplication".to_string())?,
+            BinaryOp::Le | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Gt => {
+                let guard = match op {
+                    BinaryOp::Le => rhs.minus(lhs),
+                    BinaryOp::Lt => lhs.minus(rhs).complement(),
+                    BinaryOp::Ge => lhs.minus(rhs),
+                    _ => rhs.minus(lhs).complement(),
+                };
+                if !guard.bounded() || !guard.complement().bounded() { return Err("affine guard is too large".to_string()); }
+                return Ok(Value::Condition(guard));
+            }
+            BinaryOp::Eq | BinaryOp::Ne => {
+                let guards = &self.world.guards;
+                let diff = lhs.minus(rhs);
+                // Equality is a single weak inequality once the path proves
+                // its converse. Reject equality across an unordered interval.
+                let guard = if diff.proves_nonnegative(guards) { rhs.minus(lhs) }
+                    else if rhs.minus(lhs).proves_nonnegative(guards) { diff }
+                    else { return Err("unproved ordering for word equality".to_string()); };
+                if !guard.bounded() || !guard.complement().bounded() { return Err("affine guard is too large".to_string()); }
+                return Ok(Value::Condition(if *op == BinaryOp::Eq { guard } else { guard.complement() }));
+            }
+            _ => return Err("unsupported unsigned operation".to_string()),
+        };
+        if !value.proves_word(&self.world.guards) { return Err("unproved unsigned arithmetic".to_string()); }
+        Ok(Value::Word(value))
+    }
+
+    fn octet_equality(&self, left: &Value, right: &Value, equal: bool) -> Eval<Value> {
+        match (left, right) {
+            (Value::Word(left), Value::Word(right)) => {
+                let left = left.concrete().ok_or("expected a literal byte".to_string())?;
+                let right = right.concrete().ok_or("expected a literal byte".to_string())?;
+                Ok(Value::literal(if (left == right) == equal { 1u64 } else { 0u64 }))
+            }
+            (Value::Octets(lanes), Value::Word(word)) | (Value::Word(word), Value::Octets(lanes)) => {
+                if lanes[0usize].is_some_and(|at| at.proves_equal(initial_cursor(), &self.world.guards))
+                    && lanes[1usize..].iter().all(|lane| lane.is_none()) {
+                    if let Some(value) = word.concrete() {
+                        if value < 256u64 { return Ok(Value::OctetEquals(value as u8, equal)); }
+                    }
+                }
+                Err("octet equality must select a literal at the initial input cursor".to_string())
+            }
+            _ => Err("unsupported octet comparison".to_string()),
+        }
+    }
+
+    fn evaluate(&mut self, f: &ir::Function, op: &Op, cursor: Option<usize>) -> Eval<()> {
+        let (dst, value) = match op {
+            Op::Int { dst, value } => (*dst, Value::literal(*value as u64)),
+            Op::Unit { dst } => (*dst, Value::Unit),
+            Op::Read { dst, place, moving } if !*moving || place.projections.is_empty() =>
+                (*dst, self.place(place)?),
+            Op::Borrow { dst, place, mutable } => {
+                let value = if place.projections.len() == 1usize &&
+                    place.projections[0usize] == Projection::Deref &&
+                    matches!(self.locals[place.local], Value::Receiver) {
+                    Value::Receiver
+                } else {
+                    match self.place(place)? {
+                        Value::Buffer(start, end) if !*mutable => Value::Buffer(start, end),
+                        _ => return Err("borrow outside the reader and immutable input".to_string()),
+                    }
+                };
+                (*dst, value)
+            }
+            Op::Assign { place, src } => return self.assign(place, *src, cursor),
+            Op::Drop { place } | Op::DropIf { place } if place.projections.is_empty() => {
+                self.locals[place.local] = Value::Unit;
+                return Ok(());
+            }
+            Op::ViewRange { dst, place, start, end, inclusive: false, mutable: false } => {
+                let Value::Buffer(origin, limit) = self.place(place)? else { return Err("slice has no input origin".to_string()); };
+                let lo = self.locals[*start].word()?;
+                let hi = self.locals[*end].word()?;
+                let guards = &self.world.guards;
+                if !hi.minus(lo).proves_nonnegative(guards) || !limit.minus(origin).minus(hi).proves_nonnegative(guards) {
+                    return Err("unproved input subrange".to_string());
+                }
+                let first = origin.plus(lo);
+                let last = origin.plus(hi);
+                if !first.proves_word(guards) || !last.proves_word(guards) { return Err("unproved absolute input endpoints".to_string()); }
+                (*dst, Value::Buffer(first, last))
+            }
+            Op::Unary { dst, op: UnaryOp::Not, src } if f.locals[*src].ty == ir::BOOL => {
+                let value = match self.locals[*src] {
+                    Value::OctetEquals(byte, equal) => Value::OctetEquals(byte, !equal),
+                    _ => Value::Condition(self.locals[*src].condition()?.complement()),
+                };
+                (*dst, value)
+            }
+            Op::Binary { dst, op, left, right } if f.locals[*left].ty == ir::U64 && f.locals[*right].ty == ir::U64 =>
+                (*dst, self.binary(op, *left, *right)?),
+            Op::Binary { dst, op, left, right }
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && f.locals[*left].ty == ir::U8 && f.locals[*right].ty == ir::U8 =>
+                (*dst, self.octet_equality(&self.locals[*left], &self.locals[*right], *op == BinaryOp::Eq)?),
+            Op::Struct { dst, fields } => (*dst, Value::Product(values(&self.locals, fields))),
+            Op::Variant { dst, variant, fields } => (*dst, Value::Variant(*variant, values(&self.locals, fields))),
+            Op::TagTest { dst, place, variant } => {
+                let Value::Variant(actual, _) = self.place(place)? else { return Err("tag test outside a known variant".to_string()); };
+                (*dst, Value::literal(if *variant == actual { 1u64 } else { 0u64 }))
+            }
+            Op::Intrinsic { dst, name: IntrinsicOp::VecLen, args } => {
+                let Value::Buffer(start, end) = self.locals[args[0usize]] else { return Err("length outside the input".to_string()); };
+                let len = end.minus(start);
+                if !len.proves_word(&self.world.guards) { return Err("unproved input length".to_string()); }
+                (*dst, Value::Word(len))
+            }
+            Op::Intrinsic { dst, name: IntrinsicOp::Cast, args }
+                if f.locals[*dst].ty == ir::U64 && f.locals[args[0usize]].ty == ir::U8 => {
+                let Value::Octets(lanes) = &self.locals[args[0usize]] else { return Err("cast outside a loaded byte".to_string()); };
+                (*dst, Value::Octets(lanes.clone()))
+            }
+            _ => return Err("unsupported instruction on a reachable path".to_string()),
+        };
+        self.locals[dst] = value;
+        Ok(())
+    }
+}
+
+pub(crate) struct Replay<'a> {
+    pub(crate) program: &'a ir::Program,
+    pub(crate) imports: Option<&'a [Option<Binding>]>,
+    pub(crate) reader: Option<usize>,
+    pub(crate) cursor: Option<usize>,
+}
+
+impl Replay<'_> {
+    fn error(&self, detail: &str) -> String {
+        let code = if self.imports.is_some() { "E_UNIT_LAW" } else { "E_CURSOR" };
+        format!("{code} {detail}")
+    }
+
+    pub(crate) fn at(&self, id: usize, pc: usize, problem: &str) -> String {
+        let program = self.program;
+        let f = &program.functions[id];
+        let row = &f.body[pc];
+        let source = &program.sources[row.file.unwrap_or(f.file)];
+        format!("{source}:{}:{}: {problem}", row.line, row.column)
+    }
+
+    pub(crate) fn run(&self, id: usize, args: Vec<Value>, world: WorldState) -> Result<Vec<Exit>, String> {
+        let mut fuel = STEP_LIMIT;
+        self.call(id, args, world, CALL_LIMIT, &mut fuel)
+    }
+
+    fn call(&self, id: usize, args: Vec<Value>, world: WorldState, depth: usize, fuel: &mut usize)
+        -> Result<Vec<Exit>, String> {
+        let program = self.program;
+        let f = &program.functions[id];
+        if depth == 0usize || f.locals.len() > FRAME_LIMIT || f.body.len() > STEP_LIMIT {
+            return Err(self.error(&format!("reader replay frame or call limit in {}", f.name)));
+        }
+        if args.len() != f.params || self.imports.is_some_and(|imports| imports[id].is_some()) || !f.requires.is_empty() || !f.ensures.is_empty()
+            || !plain(program, f.result, self.reader, 5usize)
+            || !f.locals.iter().all(|local| plain(program, local.ty, self.reader, 5usize)) {
+            return Err(self.error(&format!("unsupported reader call closure at {}", f.name)));
+        }
+        let edges = spec_flow::edges(f);
+        let mut locals = args;
+        while locals.len() < f.locals.len() { locals.push(Value::Unit); }
+        let mut pending = vec![State { pc: 0usize, locals, world }];
+        let mut exits = Vec::new();
+        while let Some(mut state) = pending.pop() {
+            loop {
+                if *fuel == 0usize || state.pc >= f.body.len() {
+                    return Err(self.error(&format!("reader replay instruction limit or missing exit in {}", f.name)));
+                }
+                *fuel -= 1usize;
+                let pc = state.pc;
+                state.pc += 1usize;
+                let row = &f.body[pc];
+                let located = |problem: &str| -> String {
+                    self.at(id, pc, &self.error(&format!("reader replay in {}: {problem}", f.name)))
+                };
+                match &row.op {
+                    Op::If { condition } => {
+                        let Edge::Branch(otherwise) = edges[pc] else { return Err(located("missing branch target")); };
+                        if let Value::OctetEquals(byte, equal) = state.locals[*condition] {
+                            let matching = state.world.select_octet(byte, equal);
+                            let other = state.world.select_octet(byte, !equal);
+                            if !other.is_empty() {
+                                let mut alternate = state.clone();
+                                alternate.pc = otherwise;
+                                alternate.world.octet = Some(other);
+                                pending.push(alternate);
+                            }
+                            if matching.is_empty() { break; }
+                            state.world.octet = Some(matching);
+                            continue;
+                        }
+                        let guard = state.locals[*condition].condition().map_err(|problem: String| located(&problem))?;
+                        let complement = guard.complement();
+                        if guard.proves_nonnegative(&state.world.guards) { continue; }
+                        if complement.proves_nonnegative(&state.world.guards) {
+                            state.pc = otherwise;
+                        } else {
+                            let mut alternate = state.clone();
+                            alternate.pc = otherwise;
+                            alternate.world.guards.push(complement);
+                            pending.push(alternate);
+                            state.world.guards.push(guard);
+                        }
+                    }
+                    Op::Else | Op::End | Op::Loop | Op::Break | Op::Continue |
+                        Op::BreakTo { .. } | Op::ContinueTo { .. } => {
+                        if let Edge::Jump(target) | Edge::Reset(target) = edges[pc] { state.pc = target; }
+                    }
+                    Op::Call { dst, function, args } => {
+                        let arguments = values(&state.locals, args);
+                        for exit in self.call(*function, arguments, state.world, depth - 1usize, fuel)? {
+                            let mut locals = state.locals.clone();
+                            locals[*dst] = exit.value;
+                            pending.push(State { pc: state.pc, locals, world: exit.world });
+                        }
+                        break;
+                    }
+                    Op::Return { src } => {
+                        exits.push(Exit { world: state.world, value: state.locals[*src].clone(), pc });
+                        break;
+                    }
+                    Op::Trap { .. } => return Err(located("reachable trap")),
+                    _ => state.evaluate(f, &row.op, self.cursor).map_err(|problem: String| located(&problem))?,
+                }
+            }
+        }
+        Ok(exits)
+    }
+}

@@ -1,0 +1,246 @@
+//! Manifest-to-manifest review. Independent admission precedes comparison;
+//! body receipts never become CheckedProgram or native emission authority.
+use super::*;
+use crate::semantic;
+use crate::meaning::verified::{self, Fact};
+
+struct Selection {
+    interfaces: BTreeMap<String, (String, ReviewIdentity)>,
+    bodies: BTreeMap<String, review::Claim>,
+}
+fn select(world: &mut World, options: &Options, stats: &mut Stats, memo: &mut Memo) -> Result<Selection, String> {
+    let mut interfaces = Some(BTreeMap::new());
+    let mut bodies = Some(BTreeMap::new());
+    run_selected(world, options, stats, memo, &mut interfaces, &mut bodies)?;
+    Ok(Selection { interfaces: interfaces.unwrap(), bodies: bodies.unwrap() })
+}
+fn digest(selected: &Selection) -> String {
+    let mut bytes = b"velvalia-unit-certificate-receipts-1\0"[..].to_vec();
+    for (name, claim) in &selected.bodies {
+        store::push_bytes(&mut bytes, name.as_bytes());
+        store::push_bytes(&mut bytes, claim.exact.as_bytes());
+        store::push_bytes(&mut bytes, claim.projection.as_bytes());
+        let review = &selected.interfaces.get(name).unwrap().1;
+        store::push_bytes(&mut bytes, review.digest.as_bytes());
+    }
+    sha256::hex_digest(&bytes)
+}
+fn review_digest(selected: &Selection, name: &String) -> String {
+    selected.interfaces.get(name).map_or("absent".to_string(), |pair| pair.1.digest.clone())
+}
+// A review header is insufficient to prove unchanged generic applications:
+// also bind the selected source projection (retained templates) and the full
+// dependency closure. Admission always uses exact identities, not these facts.
+fn dependency_changed(old: &Selection, new: &Selection, left: &review::Claim, right: &review::Claim) -> bool {
+    if left.dependencies != right.dependencies { return true; }
+    for name in &left.dependencies {
+        if review_digest(old, name) != review_digest(new, name) { return true; }
+        let a = old.bodies.get(name).unwrap();
+        let b = new.bodies.get(name).unwrap();
+        if a.projection != b.projection { return true; }
+    }
+    false
+}
+struct Row {
+    unit: String,
+    fact: Fact,
+    display: String,
+}
+struct UnitClaim {
+    name: String,
+    reason: String,
+    dependency_changed: bool,
+    projection_changed: bool,
+}
+struct Report {
+    rows: Vec<Row>,
+    units: Vec<UnitClaim>,
+    parent: usize,
+    candidate: usize,
+    identical: usize,
+    modified: usize,
+    added: usize,
+    removed: usize,
+    refused: String,
+}
+fn open(store: &mut store::Store, claim: &review::Claim) -> Result<review::Body, String> {
+    review::Body::open(store, claim).ok_or_else(|| problem("authenticated unit body receipt unavailable; retry with adequate store space"))
+}
+fn compare(store: &mut store::Store, old: &Selection, new: &Selection, policy: bool, refactor: bool) -> Result<Report, String> {
+    let mut names = BTreeSet::new();
+    for (name, _) in &old.bodies { names.insert(name.clone()); }
+    for (name, _) in &new.bodies { names.insert(name.clone()); }
+    let mut report = Report { rows: Vec::new(), units: Vec::new(), parent: 0usize, candidate: 0usize,
+        identical: 0usize, modified: 0usize, added: 0usize, removed: 0usize, refused: String::new() };
+    for name in names {
+        let left = old.bodies.get(&name);
+        let right = new.bodies.get(&name);
+        let mut affected = true;
+        let mut projection_changed = true;
+        let mut exact = false;
+        let mut local_exact = false;
+        if let (Some(left), Some(right)) = (left, right) {
+            affected = dependency_changed(old, new, left, right);
+            projection_changed = left.projection != right.projection;
+            exact = left.exact == right.exact;
+            local_exact = left.local_meaning == right.local_meaning;
+        }
+        let before = review_digest(old, &name);
+        let after = review_digest(new, &name);
+        if (exact || local_exact) && !affected {
+            let count = left.unwrap().count;
+            report.parent += count;
+            report.candidate += count;
+            report.identical += count;
+            report.units.push(UnitClaim { name: name.clone(),
+                reason: (if exact { "identical-authenticated-exact-body-and-checked-dependency-interfaces" }
+                    else { "identical-authenticated-exact-local-projection-and-checked-dependency-interfaces" }).to_string(),
+                dependency_changed: false, projection_changed });
+        } else {
+            // At most one admitted pair of unit programs is retained. A
+            // differing dependency interface forces comparison even if the
+            // dependent's local exact receipt happens to be equal.
+            let a = match left { Some(claim) => Some(open(store, claim)?), None => None };
+            let b = match right { Some(claim) => Some(open(store, claim)?), None => None };
+            let pair = verified::unit_certificate(
+                a.as_ref().map(|body| (&body.program, body.local.as_slice(), body.operations.as_slice(), &body.origins)),
+                b.as_ref().map(|body| (&body.program, body.local.as_slice(), body.operations.as_slice(), &body.origins)),
+                policy, refactor)?;
+            report.parent += pair.parent; report.candidate += pair.candidate;
+            report.identical += pair.identical; report.modified += pair.modified;
+            report.added += pair.added; report.removed += pair.removed;
+            if !pair.refused.is_empty() {
+                if !report.refused.is_empty() { report.refused.push('\n'); }
+                report.refused.push_str(&pair.refused);
+            }
+            let reason = if left.is_none() { "added-unit" }
+                else if right.is_none() { "removed-unit" }
+                else if pair.facts.is_empty() && !affected { "identical-checked-local-meaning-and-dependency-interfaces" }
+                else if affected { "compared-checked-ir-affected-dependency" }
+                else { "compared-checked-ir" };
+            report.units.push(UnitClaim { name: name.clone(), reason: reason.to_string(),
+                dependency_changed: affected, projection_changed });
+            for fact in pair.facts {
+                let display = pair.display.get(&fact.identity).map_or(fact.identity.clone(), |value| value.clone());
+                report.rows.push(Row { unit: name.clone(), fact, display });
+            }
+        }
+        if before != after {
+            if refactor {
+                if !report.refused.is_empty() { report.refused.push('\n'); }
+                report.refused.push_str(&format!("E_CERTIFICATE_POLICY {} changed=unit-interface checked meaning changed under --refactor", semantic::quote(&name)));
+            }
+            report.rows.push(Row { unit: name.clone(), display: name.clone(),
+                fact: Fact { identity: name, kind: "unit-interface".to_string(), before, after } });
+        }
+    }
+    Ok(report)
+}
+
+fn render(report: &Report, old: &Selection, new: &Selection, limit: usize, format: &str) -> String {
+    let kinds: Vec<String> = vec!["instance".to_string(), "authority".to_string(), "ceiling".to_string(),
+        "requires".to_string(), "ensures".to_string(), "signature".to_string(), "unit-interface".to_string(),
+        "layout".to_string(), "type-identity".to_string(), "destructor".to_string()];
+    let mut counts = vec![0usize; kinds.len()];
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); kinds.len()];
+    let mut presence: BTreeSet<(String, String)> = BTreeSet::new();
+    if format == "human" {
+        for row in &report.rows {
+            if row.fact.kind == "instance" && (row.fact.before == "absent" || row.fact.after == "absent") {
+                presence.insert((row.unit.clone(), row.fact.identity.clone()));
+            }
+        }
+    }
+    let mut total = 0usize;
+    for (index, row) in report.rows.iter().enumerate() {
+        let kind = kinds.iter().position(|kind| kind == &row.fact.kind).unwrap();
+        counts[kind] += 1usize;
+        if row.fact.kind != "instance" && presence.contains(&(row.unit.clone(), row.fact.identity.clone())) { continue; }
+        groups[kind].push(index);
+        total += 1usize;
+    }
+    let mut selected = Vec::new();
+    let mut at = 0usize;
+    while selected.len() < limit && selected.len() < total {
+        for group in &groups {
+            if selected.len() == limit { break; }
+            if at < group.len() { selected.push(group[at]); }
+        }
+        at += 1usize;
+    }
+    let omitted = total - selected.len();
+    let mut out = String::new();
+    if format == "json" {
+        let parent = digest(old);
+        let candidate = digest(new);
+        out.push_str(&format!("{{\"version\":1,\"level\":\"checked-ir\",\"scope\":\"unit-local-instance-occurrences; imported bodies compared in defining units\",\"correspondence\":\"checked-canonical-instance\",\"digest_scope\":\"authenticated-unit-receipt-set\",\"parent\":{},\"candidate\":{},\"exact_parent\":{},\"exact_candidate\":{},\"unit_interfaces\":\"checked-or-authenticated-current-producer\",\"counts\":{{\"parent_instances\":{},\"candidate_instances\":{},\"identical\":{},\"modified\":{},\"added\":{},\"removed\":{},\"omitted\":{omitted},\"by_kind\":{{",
+            semantic::quote(&parent), semantic::quote(&candidate), semantic::quote(&parent), semantic::quote(&candidate),
+            report.parent, report.candidate, report.identical, report.modified, report.added, report.removed));
+        for index in 0usize..kinds.len() {
+            if index != 0usize { out.push(','); }
+            out.push_str(&format!("{}:{}", semantic::quote(&kinds[index]), counts[index]));
+        }
+        out.push_str("}},\"changes\":[");
+        for (at, index) in selected.iter().enumerate() {
+            if at != 0usize { out.push(','); }
+            let row = &report.rows[*index];
+            let fact = &row.fact;
+            let level = if fact.kind == "unit-interface" { "checked-unit-interface" } else { "checked-ir" };
+            out.push_str(&format!("{{\"unit\":{},\"identity\":{},\"kind\":{},\"level\":{},\"before\":{},\"after\":{}}}",
+                semantic::quote(&row.unit), semantic::quote(&fact.identity), semantic::quote(&fact.kind),
+                semantic::quote(level), semantic::quote(&fact.before), semantic::quote(&fact.after)));
+        }
+        out.push_str("],\"unit_claims\":[");
+        for (index, unit) in report.units.iter().enumerate() {
+            if index != 0usize { out.push(','); }
+            out.push_str(&format!("{{\"unit\":{},\"claim\":{},\"dependency_changed\":{},\"template_projection_changed\":{}}}",
+                semantic::quote(&unit.name), semantic::quote(&unit.reason), unit.dependency_changed, unit.projection_changed));
+        }
+        out.push_str("],\"all_other_instances_identical\":true}\n");
+    } else {
+        out.push_str(&crate::meaning::review_summary(&counts, report.modified, report.added, report.removed, omitted));
+        out.push('\n');
+        out.push_str(&format!("All other {} checked unit-local instance occurrences are identical (parent={} candidate={} modified={} added={} removed={}; imported bodies compared in defining units).\n",
+            report.identical, report.parent, report.candidate, report.modified, report.added, report.removed));
+        for index in selected {
+            let row = &report.rows[index];
+            let fact = &row.fact;
+            let level = if fact.kind == "unit-interface" { "checked-unit-interface" } else { "checked-ir" };
+            if fact.kind == "instance" && (fact.before == "absent" || fact.after == "absent") {
+                let change = if fact.before == "absent" { "added" } else { "removed" };
+                out.push_str(&format!("{change} {} unit={} level={level}\n", semantic::quote(&row.display), semantic::quote(&row.unit)));
+                continue;
+            }
+            let before = crate::meaning::review_display(&fact.kind, &fact.before);
+            let after = crate::meaning::review_display(&fact.kind, &fact.after);
+            out.push_str(&format!("{} unit={} level={level} changed={}", semantic::quote(&row.display), semantic::quote(&row.unit), fact.kind));
+            if before != "present" || after != "present" {
+                out.push_str(&format!(" before={} after={}", semantic::quote(before), semantic::quote(after)));
+            }
+            out.push('\n');
+        }
+        for unit in &report.units {
+            out.push_str(&format!("unit {} claim={} dependency-changed={} template-projection-changed={}\n",
+                semantic::quote(&unit.name), unit.reason, unit.dependency_changed, unit.projection_changed));
+        }
+        out.push_str("certificate v1 level=checked-ir correspondence=checked-canonical-instance unit-interfaces=checked-or-authenticated-current-producer\n");
+    }
+    out
+}
+
+pub(crate) fn run(world: &mut World, before: &Options, after: &Options, stats: &mut Stats,
+    limit: usize, format: &str, policy: bool, refactor: bool) -> Result<u8, String> {
+    let mut before = before.clone(); before.command = "check-units".to_string();
+    let mut after = after.clone(); after.command = "check-units".to_string();
+    let mut memo = Memo::new(world, &before);
+    let old = select(world, &before, stats, &mut memo)?;
+    memo.store.as_mut().unwrap().finish();
+    drop(memo);
+    let mut memo = Memo::new(world, &after);
+    let new = select(world, &after, stats, &mut memo)?;
+    let report = compare(memo.store.as_mut().unwrap(), &old, &new, policy, refactor)?;
+    memo.store.as_mut().unwrap().finish();
+    world.stdout().write(render(&report, &old, &new, limit, format).as_bytes());
+    if !report.refused.is_empty() { return Err(report.refused); }
+    Ok(0u8)
+}

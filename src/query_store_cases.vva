@@ -1,0 +1,243 @@
+//! Native bridge for authenticated pinned-query storage.
+pub fn main(mut world: World) {
+    match cases::execute(&mut world) {
+        Ok(()) => {}
+        Err(problem) => {
+            world.stderr().write(format!("{problem}\n").as_bytes());
+            world.set_exit_status(1u8);
+        }
+    }
+}
+
+mod diagnostic;
+
+mod ir;
+
+mod ir_binary;
+
+mod reuse;
+
+mod sha256 { pub use std::sha256::{Sha256, digest, hex_digest}; }
+
+
+mod native { pub mod records; }
+mod store;
+
+mod cases {
+use crate::{store, sha256, reuse};
+use crate::store::QueryAccess;
+
+fn read_key(world: &mut World, path: &str) -> Result<Vec<u8>, String> {
+    let at = path.rfind('/').ok_or("key path must be absolute")?;
+    let mut directory = world.directory(&path[..at]).map_err(|errno: i64| -> String { format!("key directory: {errno}") })?;
+    let mut file = directory.open(&path[at + 1usize..]).map_err(|errno: i64| -> String { format!("key file: {errno}") })?;
+    let bytes = file.read_to_end().map_err(|errno: i64| -> String { format!("key read: {errno}") })?;
+    if bytes.len() != 32usize { return Err("key length".to_string()); }
+    Ok(bytes)
+}
+
+fn from_hex(text: &str) -> Vec<u8> {
+    assert_eq!(text.len(), 64usize);
+    let mut bytes = Vec::new();
+    for at in 0usize..32usize {
+        let high = text.as_bytes()[at * 2usize];
+        let low = text.as_bytes()[at * 2usize + 1usize];
+        let high = if high.is_ascii_digit() { high - b'0' } else { high - b'a' + 10u8 };
+        let low = if low.is_ascii_digit() { low - b'0' } else { low - b'a' + 10u8 };
+        bytes.push(high * 16u8 + low);
+    }
+    bytes
+}
+
+fn checked_access<Q: store::QueryAccess>(query: &mut Q, identity: &str, selector: &str,
+    root: &str, producer: &str, pinned: bool) -> Result<(), String> {
+    if query.query_producer() != producer { return Err("producer mismatch".to_string()); }
+    let bytes = query.query_root(identity).ok_or("root missing")?;
+    if sha256::hex_digest(&bytes) != identity { return Err("root digest mismatch".to_string()); }
+    let manifest = store::QueryManifest::decode(&bytes).ok_or("manifest malformed")?;
+    let extent = manifest.root_extent();
+    let page = query.query_node(identity, &extent).ok_or("page missing")?;
+    if sha256::hex_digest(&page) != root { return Err("page digest mismatch".to_string()); }
+    let other = sha256::hex_digest(b"another snapshot");
+    assert!(query.query_node(&other, &extent).is_none());
+    let invalid = store::QueryExtent { digest: extent.digest.clone(), offset: 0usize, length: extent.length };
+    assert!(query.query_node(identity, &invalid).is_none());
+    assert_eq!(query.query_node(identity, &extent), Some(page));
+    if pinned {
+        assert_eq!(query.query_bound_root(), Some(root.to_string()));
+        assert!(query.query_latest(selector).is_none());
+        assert!(query.query_root(&other).is_none());
+    } else { assert!(query.query_bound_root().is_none()); }
+    let question = sha256::hex_digest(b"fixed query");
+    let mut cursor = query.query_cursor(&question, b"v3 state");
+    assert_eq!(query.open_query_cursor(&question, &cursor), Some(b"v3 state"[..].to_vec()));
+    assert!(query.open_query_cursor(&sha256::hex_digest(b"another query"), &cursor).is_none());
+    let last = cursor.len() - 1usize;
+    cursor[last] ^= 1u8;
+    assert!(query.open_query_cursor(&question, &cursor).is_none());
+    Ok(())
+}
+
+fn publish(world: &mut World, path: &Option<String>, key: &Option<String>, label: &str) -> Result<(), String> {
+    let mut cache = store::Store::open_bounded(world, path, key, 65536usize).ok_or("store open")?;
+    let producer = cache.query_producer();
+    let selector = sha256::hex_digest(b"query store selector");
+    let mut page = Vec::new();
+    for word in vec![3usize, 0usize, 0usize, 0usize] { store::push_word(&mut page, word); }
+    let mut writer = cache.begin_query_container()?;
+    if label == "larger-than-reader-cap" {
+        for _ in 0usize..80usize { let _ = writer.append_node(&page)?; }
+    }
+    let root = writer.append_node(&page)?;
+    let source = sha256::hex_digest(format!("source:{label}").as_bytes());
+    let checked_ir = sha256::hex_digest(format!("ir:{label}").as_bytes());
+    let manifest = writer.finish(&source, &checked_ir, &selector, 0usize, &root)?;
+    let identity = manifest.identity.clone();
+    assert!(cache.publish_query_locator(&identity, &selector, &root.digest));
+    cache.put("semantic-latest-v3", &selector, &manifest.encode());
+    cache.put("check", &sha256::hex_digest(b"proof sentinel"), b"unrelated proof bytes");
+    assert!(cache.query_locator_retained(&identity, &selector, &root.digest));
+    assert!(cache.query_container_retained(&identity, manifest.total_bytes));
+    checked_access(&mut cache, &identity, &selector, &root.digest, &producer, false)?;
+    cache.finish();
+    world.stdout().write(format!("id={identity} selector={selector} root={} producer={producer} bytes={} total={}\n",
+        root.digest, cache.retained_bytes, manifest.total_bytes).as_bytes());
+    Ok(())
+}
+
+pub fn execute(world: &mut World) -> Result<(), String> {
+    let mut arguments: Vec<String> = Vec::new();
+    for bytes in world.args() { arguments.push(String::from_utf8(bytes).map_err(|_| -> String { "argument encoding".to_string() })?); }
+    if arguments.len() < 3usize { return Err("mode store key [arguments]".to_string()); }
+    let mode = &arguments[0usize];
+    let path = Some(arguments[1usize].clone());
+    let key = Some(arguments[2usize].clone());
+    if mode == "publish" {
+        if arguments.len() != 4usize { return Err("publish label".to_string()); }
+        return publish(world, &path, &key, &arguments[3usize]);
+    }
+    if mode == "pressure" {
+        let mut cache = store::Store::open_bounded(world, &path, &key, 2048usize).ok_or("store open")?;
+        cache.put("budget-test", &sha256::hex_digest(b"pressure"), &vec![7u8; 512usize]);
+        cache.finish();
+        world.stdout().write(format!("bytes={}\n", cache.retained_bytes).as_bytes());
+        return Ok(());
+    }
+    if mode == "poison-ordinary" || mode == "poison-staged" {
+        return poisoned_writer(world, &path, &key, mode == "poison-staged");
+    }
+    if arguments.len() != 7usize { return Err("mode store key id selector root producer".to_string()); }
+    let identity = &arguments[3usize]; let selector = &arguments[4usize];
+    let root = &arguments[5usize]; let producer = &arguments[6usize];
+    if mode == "oversized-root" || mode == "oversized-page" {
+        return representation_bound(world, &path, &key, mode, selector, producer);
+    }
+    if mode == "current-invalidate" {
+        let mut cache = store::Store::open_bounded(world, &path, &key, 8192usize).ok_or("store open")?;
+        cache.invalidate_query_snapshot(identity, selector);
+        cache.finish();
+        world.stdout().write(b"invalidated current\n");
+        return Ok(());
+    }
+    if mode == "current" || mode == "touch" {
+        let mut cache = store::Store::open_bounded(world, &path, &key, 8192usize).ok_or("store open")?;
+        if mode == "touch" { cache.put("budget-test", &sha256::hex_digest(b"touch"), b"touch"); }
+        checked_access(&mut cache, identity, selector, root, producer, false)?;
+        assert!(cache.query_locator_retained(identity, selector, root));
+        cache.finish();
+        world.stdout().write(format!("bytes={}\n", cache.retained_bytes).as_bytes());
+        return Ok(());
+    }
+    let mut query = store::QueryReader::open(world, &path, &key, 8192usize, identity, selector)?;
+    if mode == "invalidate" {
+        query.invalidate_query_snapshot(identity, selector);
+        world.stdout().write(b"invalidated\n");
+        return Ok(());
+    }
+    if mode != "read" { return Err("unknown mode".to_string()); }
+    checked_access(&mut query, identity, selector, root, producer, true)?;
+    let secret = read_key(world, &arguments[2usize])?;
+    let question = sha256::hex_digest(b"fixed query");
+    let legacy = reuse::seal(&from_hex(producer), &secret, "semantic-cursor", &question, b"v1 state");
+    assert!(query.open_query_cursor(&question, &legacy).is_none());
+    let protocol = sha256::digest(b"velvalia-semantic-cursor-2");
+    let mut framed = b"velvalia-semantic-cursor-question-2"[..].to_vec();
+    store::push_bytes(&mut framed, &from_hex(producer));
+    store::push_bytes(&mut framed, question.as_bytes());
+    let old_key = sha256::hex_digest(&framed);
+    let old_cursor = reuse::seal(&protocol[..], &secret, "semantic-cursor-2", &old_key, b"v2 state");
+    assert!(query.open_query_cursor(&question, &old_cursor).is_none());
+    query.invalidate_query_snapshot(&sha256::hex_digest(b"another snapshot"), selector);
+    assert!(query.query_root(identity).is_some());
+    world.stdout().write(b"ok pinned storage\n");
+    Ok(())
+}
+
+fn representation_bound(world: &mut World, path: &Option<String>, key: &Option<String>, mode: &str,
+    selector: &str, producer: &str) -> Result<(), String> {
+    let mut cache = store::Store::open_bounded(world, path, key, 65536usize).ok_or("store open")?;
+    cache.put("test", &sha256::hex_digest(b"bound writer"), b"establish writer");
+    let secret = read_key(world, key.as_ref().unwrap())?;
+    let producer_bytes = from_hex(producer);
+    let count = if mode == "oversized-root" { 32usize } else { 32769usize };
+    let node = vec![0u8; count];
+    let root = sha256::hex_digest(&node);
+    let node = reuse::seal(&producer_bytes, &secret, "semantic-node-v3", &root, &node);
+    let mut manifest = store::QueryManifest { identity: String::new(), producer: producer.to_string(),
+        source: sha256::hex_digest(b"bound source"), checked_ir: sha256::hex_digest(b"bound IR"),
+        root: root.clone(), selector: selector.to_string(), facts: 0usize, root_offset: 490usize,
+        root_length: node.len(), total_bytes: 490usize + node.len() };
+    let mut payload = manifest.encode();
+    if mode == "oversized-root" { payload.push(0u8); }
+    manifest.identity = sha256::hex_digest(&payload);
+    let front = reuse::seal(&producer_bytes, &secret, "semantic-container-v3", &manifest.identity, &payload);
+    let slot = sha256::hex_digest(&producer_bytes);
+    let name = format!("semantic-container-v3-{slot}-{}", manifest.identity);
+    let mut directory = world.directory(path.as_ref().unwrap()).unwrap();
+    let mut file = directory.create_private(&name).unwrap();
+    file.write_all(&front).unwrap(); file.write_all(&node).unwrap(); drop(file);
+    assert!(cache.publish_query_locator(&manifest.identity, selector, &root));
+    cache.finish();
+    let mut query = store::QueryReader::open(world, path, key, 65536usize, &manifest.identity, selector)?;
+    assert!(query.query_root(&manifest.identity).is_none());
+    world.stdout().write(b"ok authenticated representation bound\n");
+    Ok(())
+}
+
+fn poisoned_writer(world: &mut World, path: &Option<String>, key: &Option<String>, staged: bool) -> Result<(), String> {
+    let mut cache = store::Store::open_bounded(world, path, key, 24000usize).ok_or("store open")?;
+    let first = sha256::hex_digest(b"first");
+    let blocked = sha256::hex_digest(b"blocked");
+    let new_key = sha256::hex_digest(b"new");
+    let small_key = sha256::hex_digest(b"small");
+    cache.put("a-poison", &first, &vec![1u8; 14000usize]);
+    cache.put("b-poison", &blocked, &vec![2u8; 64usize]);
+    cache.finish();
+    let slot = sha256::hex_digest(&from_hex(&cache.query_producer()));
+    let blocked_name = format!("b-poison-{slot}-{blocked}");
+    let mut directory = world.directory(path.as_ref().unwrap()).unwrap();
+    let before = directory.open_regular(".budget-index").unwrap().read_to_end().unwrap();
+    if staged {
+        {
+            let mut writer = cache.begin_query_container()?;
+            directory.remove(&blocked_name).unwrap();
+            directory.create_directory(&blocked_name).unwrap();
+            assert!(writer.append_node(&vec![3u8; 16000usize]).is_err());
+            assert!(writer.append_node(&vec![4u8; 32usize]).is_err());
+        }
+    } else {
+        directory.remove(&blocked_name).unwrap();
+        directory.create_directory(&blocked_name).unwrap();
+        cache.put("c-poison", &new_key, &vec![3u8; 16000usize]);
+    }
+    cache.put("d-poison", &small_key, b"must remain refused");
+    assert!(cache.get("a-poison", &first).is_none());
+    assert!(cache.get("c-poison", &new_key).is_none());
+    assert!(cache.get("d-poison", &small_key).is_none());
+    cache.finish();
+    let after = directory.open_regular(".budget-index").unwrap().read_to_end().unwrap();
+    assert_eq!(before, after);
+    world.stdout().write(b"ok poisoned writer refuses publication after partial eviction\n");
+    Ok(())
+}
+}

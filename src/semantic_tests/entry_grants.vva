@@ -1,0 +1,456 @@
+//! Entry capabilities are validated before acquisition in both execution APIs.
+use super::interpreter_contracts::FailingHost;
+use crate::{check, frontend, interpreter, ir, ir_text, native, runtime, source};
+use interpreter::{ErrorKind, InterpreterError};
+
+fn prepared() -> runtime::Runtime {
+    let input = source::SourceInput {
+        path: "runtime.vva".to_string(),
+        text: include_str!("../../library/runtime.vva").to_string(),
+    };
+    let bundle = source::SourceBundle {
+        configuration: crate::ast::BuildConfiguration::default(),
+        root: "runtime.vva".to_string(),
+        library: None,
+        files: vec![input],
+    };
+    runtime::seal(frontend::check_bundle(&bundle).unwrap()).unwrap()
+}
+fn entry() -> crate::check::CheckedProgram {
+    check::check(
+        ir_text::read(include_str!(
+            "../../tests/fixtures/authority/grant_pair.vvair"
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+}
+fn directory() -> ir::EntryGrant {
+    ir::EntryGrant::Directory("docs\0".as_bytes().to_vec())
+}
+fn listener() -> ir::EntryGrant {
+    ir::EntryGrant::Listener(vec![2u8, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+fn mismatched_grants_do_not_acquire_authority() {
+    let checked = entry();
+    let runtime = prepared();
+    let cases: Vec<Vec<ir::EntryGrant>> = vec![
+        Vec::new(),
+        vec![directory()],
+        vec![directory(), listener(), ir::EntryGrant::Clock],
+        // The first Directory would acquire successfully if validation were incremental.
+        vec![directory(), ir::EntryGrant::Stdout],
+        vec![ir::EntryGrant::Clock, listener()],
+    ];
+    for grants in cases {
+        let mut host = FailingHost(Vec::new());
+        let error = crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &grants, &mut host)
+            .err()
+            .expect("interpreter accepted mismatched entry grants");
+        assert!(error.kind == ErrorKind::Interpreter(InterpreterError::InvalidIr));
+        assert!(
+            host.0.is_empty(),
+            "entry mismatch acquired or closed host authority"
+        );
+        let error = native::encode_granted(&checked, &runtime, 0, &grants, None, None)
+            .err()
+            .expect("native emission accepted mismatched entry grants");
+        assert_eq!(error.code, "E_ENTRY");
+    }
+}
+fn acquisition_failure_closes_the_preceding_directory() {
+    let checked = entry();
+    let mut host = FailingHost(Vec::new());
+    let error = crate::semantic_tests::residual::observed_run_granted(
+        checked.program(),
+        0,
+        &vec![directory(), listener()],
+        &mut host,
+    )
+    .err()
+    .expect("injected Listener acquisition failure was ignored");
+    assert!(error.kind == ErrorKind::Trap(7));
+    // D acquires handle 1, L refuses, C checks and closes that exact handle once.
+    assert_eq!(host.0.as_slice(), b"DLC");
+}
+fn listener_cannot_be_forged_from_raw_scalar_arguments() {
+    let checked = entry();
+    let runtime = prepared();
+    for argument in vec![0u64, 41u64] {
+        let mut host = FailingHost(Vec::new());
+        let error = crate::semantic_tests::residual::observed_run(checked.program(), 1, &[argument], &mut host)
+            .err()
+            .expect("interpreter accepted raw Listener bits");
+        assert!(error.kind == ErrorKind::Interpreter(InterpreterError::InvalidIr));
+        assert!(host.0.is_empty());
+        let selected = native::Entry {
+            function: 1,
+            arguments: vec![argument as i64],
+            result_fd: None,
+        };
+        let error = native::encode(&checked, &runtime, selected)
+            .err()
+            .expect("native emission accepted raw Listener bits");
+        assert_eq!(error.code, "E_ENTRY");
+    }
+}
+fn non_scalar_result_rejects_before_acquisition() {
+    let checked = entry();
+    let runtime = prepared();
+    let grants = vec![directory()];
+    let mut host = FailingHost(Vec::new());
+    let error = crate::semantic_tests::residual::observed_run_granted(checked.program(), 2, &grants, &mut host)
+        .err()
+        .expect("interpreter accepted a capability entry result");
+    assert!(error.kind == ErrorKind::Interpreter(InterpreterError::InvalidIr));
+    assert!(host.0.is_empty(), "invalid entry result acquired authority");
+    let error = native::encode_granted(&checked, &runtime, 2, &grants, None, None)
+        .err()
+        .expect("native emission accepted a capability entry result");
+    assert_eq!(error.code, "E_ENTRY");
+}
+fn connector_grants_are_exact_and_unforgeable() {
+    tcp_port_grants_are_exact_and_unforgeable();
+    temporary_files_grants_are_narrow_and_unforgeable();
+    let checked = check::check(ir_text::read(include_str!(
+        "../../tests/fixtures/authority/connector_entry.vvair"
+    )).unwrap()).unwrap();
+    let runtime = prepared();
+    let mut host = FailingHost(Vec::new());
+    let endpoint = vec![2u8, 0, 1, 187, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let grants = crate::entry_grants::prepare(checked.program(), 0, &[
+        "target=127.000.0.1:443".to_string(),
+    ]).unwrap();
+    assert!(matches!(&grants[0], ir::EntryGrant::Connector(address) if *address == endpoint));
+    crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &grants, &mut host).unwrap();
+    assert!(host.0.is_empty(), "granting an endpoint performs no socket acquisition");
+    native::encode_granted(&checked, &runtime, 0, &grants, None, None).unwrap();
+    for value in vec![0u64, 1u64, 65535u64] {
+        let error = crate::semantic_tests::residual::observed_run(checked.program(), 0, &[value], &mut host)
+            .err().expect("raw bits forged Connector");
+        assert!(error.kind == ErrorKind::Interpreter(InterpreterError::InvalidIr));
+        let selected = native::Entry { function: 0, arguments: vec![value as i64], result_fd: None };
+        assert_eq!(native::encode(&checked, &runtime, selected).err().unwrap().code, "E_ENTRY");
+    }
+    for text in vec![
+        "target".to_string(), "target=localhost:443".to_string(),
+        "target=127.0.0.1:65536".to_string(), "target=127.0.0.256:443".to_string(),
+    ] {
+        assert!(crate::entry_grants::prepare(checked.program(), 0, &[text]).is_err());
+    }
+    let mismatched = vec![ir::EntryGrant::Listener(endpoint)];
+    assert!(crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &mismatched, &mut host).is_err());
+    assert!(native::encode_granted(&checked, &runtime, 0, &mismatched, None, None).is_err());
+    assert!(host.0.is_empty());
+}
+fn temporary_files_grants_are_narrow_and_unforgeable() {
+    let checked = check::check(ir_text::read(include_str!(
+        "../../tests/fixtures/authority/temporary_files_entry.vvair"
+    )).unwrap()).unwrap();
+    let runtime = prepared();
+    let mut host = FailingHost(Vec::new());
+    let grants = crate::entry_grants::prepare(checked.program(), 0usize, &["storage".to_string()]).unwrap();
+    assert!(matches!(grants[0usize], ir::EntryGrant::TemporaryFiles));
+    crate::semantic_tests::residual::observed_run_granted(checked.program(), 0usize, &grants, &mut host).unwrap();
+    native::encode_granted(&checked, &runtime, 0usize, &grants, None, None).unwrap();
+    assert!(host.0.is_empty(), "grant provisioning does not create storage");
+    for supplied in vec![Vec::<String>::new(), vec!["storage=".to_string()],
+        vec!["storage=0".to_string()], vec!["storage=1".to_string()],
+        vec!["storage=/tmp".to_string()], vec!["storage=env:TEMP".to_string()],
+        vec!["storage".to_string(), "storage".to_string()]] {
+        assert!(crate::entry_grants::prepare(checked.program(), 0usize, &supplied).is_err());
+    }
+    for value in vec![0u64, 1u64, 65535u64] {
+        assert!(crate::semantic_tests::residual::observed_run(checked.program(), 0usize, &[value], &mut host).is_err());
+        let selected = native::Entry { function: 0usize, arguments: vec![value as i64], result_fd: None };
+        assert_eq!(native::encode(&checked, &runtime, selected).err().unwrap().code, "E_ENTRY");
+    }
+    for wrong in vec![ir::EntryGrant::World, ir::EntryGrant::Clock, ir::EntryGrant::Entropy,
+        ir::EntryGrant::TcpPort(80u16), directory(), listener()] {
+        assert!(crate::semantic_tests::residual::observed_run_granted(checked.program(), 0usize, &[wrong.clone()], &mut host).is_err());
+        assert!(native::encode_granted(&checked, &runtime, 0usize, &[wrong], None, None).is_err());
+    }
+    assert!(host.0.is_empty(), "wrong kinds refuse before host acquisition");
+}
+
+fn tcp_port_grants_are_exact_and_unforgeable() {
+    let checked = check::check(ir_text::read(include_str!(
+        "../../tests/fixtures/authority/tcp_port_entry.vvair"
+    )).unwrap()).unwrap();
+    let runtime = prepared();
+    let mut host = FailingHost(Vec::new());
+    for port in vec![1u16, 53u16, 80u16, 443u16, 65535u16] {
+        let grants = crate::entry_grants::prepare(checked.program(), 0, &[format!("target={port}")]).unwrap();
+        assert!(matches!(grants[0], ir::EntryGrant::TcpPort(value) if value == port));
+        crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &grants, &mut host).unwrap();
+        native::encode_granted(&checked, &runtime, 0, &grants, None, None).unwrap();
+    }
+    assert!(host.0.is_empty(), "a port grant does not open any socket");
+    for text in vec!["target".to_string(), "target=".to_string(), "target=0".to_string(),
+        "target=65536".to_string(), "target=-1".to_string(), "target=80,443".to_string(),
+        "target=env:PORT".to_string(), "target=127.0.0.1:80".to_string()] {
+        assert!(crate::entry_grants::prepare(checked.program(), 0, &[text]).is_err());
+    }
+    for value in vec![0u64, 1u64, 80u64, 65535u64] {
+        assert!(crate::semantic_tests::residual::observed_run(checked.program(), 0, &[value], &mut host).is_err());
+        let selected = native::Entry { function: 0, arguments: vec![value as i64], result_fd: None };
+        assert_eq!(native::encode(&checked, &runtime, selected).err().unwrap().code, "E_ENTRY");
+    }
+    for grant in vec![ir::EntryGrant::TcpPort(0u16), ir::EntryGrant::Clock] {
+        assert!(crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &[grant.clone()], &mut host).is_err());
+        assert!(native::encode_granted(&checked, &runtime, 0, &[grant], None, None).is_err());
+    }
+    assert!(host.0.is_empty());
+}
+fn readiness_grants_are_owned_and_unforgeable() {
+    let checked = check::check(ir_text::read(include_str!(
+        "../../tests/fixtures/authority/readiness_entry.vvair"
+    )).unwrap()).unwrap();
+    let runtime = prepared();
+    let grants = crate::entry_grants::prepare(checked.program(), 0, &["ready".to_string()]).unwrap();
+    assert!(matches!(&grants[0], ir::EntryGrant::Readiness));
+    let mut host = FailingHost(Vec::new());
+    crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &grants, &mut host).unwrap();
+    assert_eq!(host.0.as_slice(), b"Rr");
+    native::encode_granted(&checked, &runtime, 0, &grants, None, None).unwrap();
+    for supplied in vec![Vec::<String>::new(), vec!["ready=1".to_string()], vec!["ready".to_string(), "ready".to_string()]] {
+        assert!(crate::entry_grants::prepare(checked.program(), 0, &supplied).is_err());
+    }
+    for value in vec![0u64, 1u64, 65535u64] {
+        let mut host = FailingHost(Vec::new());
+        let error = crate::semantic_tests::residual::observed_run(checked.program(), 0, &[value], &mut host).err().unwrap();
+        assert!(error.kind == ErrorKind::Interpreter(InterpreterError::InvalidIr));
+        assert!(host.0.is_empty());
+        let selected = native::Entry { function: 0, arguments: vec![value as i64], result_fd: None };
+        assert_eq!(native::encode(&checked, &runtime, selected).err().unwrap().code, "E_ENTRY");
+    }
+    let mut host = FailingHost(Vec::new());
+    let mismatch = vec![ir::EntryGrant::Clock];
+    assert!(crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &mismatch, &mut host).is_err());
+    assert!(native::encode_granted(&checked, &runtime, 0, &mismatch, None, None).is_err());
+    assert!(host.0.is_empty());
+    let error = crate::semantic_tests::residual::observed_run_granted(checked.program(), 1, &vec![ir::EntryGrant::Readiness, listener()], &mut host).err().unwrap();
+    assert!(error.kind == ErrorKind::Trap(7));
+    assert_eq!(host.0.as_slice(), b"RLr");
+}
+fn lifecycle_grants_are_explicit_owned_and_unforgeable() {
+    let checked = check::check(ir_text::read(include_str!(
+        "../../tests/fixtures/authority/lifecycle_entry.vvair"
+    )).unwrap()).unwrap();
+    let runtime = prepared();
+    for entry in 0usize..2usize {
+        let name = if entry == 0 { "entropy" } else { "stop" };
+        let grants = crate::entry_grants::prepare(checked.program(), entry, &[name.to_string()]).unwrap();
+        let mut host = FailingHost(Vec::new());
+        crate::semantic_tests::residual::observed_run_granted(checked.program(), entry, &grants, &mut host).unwrap();
+        assert_eq!(host.0.as_slice(), if entry == 0 { &b""[..] } else { &b"Qq"[..] });
+        native::encode_granted(&checked, &runtime, entry, &grants, None, None).unwrap();
+        for supplied in vec![Vec::<String>::new(), vec![format!("{name}=1")], vec![name.to_string(), name.to_string()]] {
+            assert!(crate::entry_grants::prepare(checked.program(), entry, &supplied).is_err());
+        }
+        for value in vec![0u64, 1u64, 65535u64] {
+            let mut host = FailingHost(Vec::new());
+            let error = crate::semantic_tests::residual::observed_run(checked.program(), entry, &[value], &mut host).err().unwrap();
+            assert!(error.kind == ErrorKind::Interpreter(InterpreterError::InvalidIr));
+            assert!(host.0.is_empty());
+            let selected = native::Entry { function: entry, arguments: vec![value as i64], result_fd: None };
+            assert_eq!(native::encode(&checked, &runtime, selected).err().unwrap().code, "E_ENTRY");
+        }
+        let mut host = FailingHost(Vec::new());
+        let mismatch = vec![ir::EntryGrant::Clock];
+        assert!(crate::semantic_tests::residual::observed_run_granted(checked.program(), entry, &mismatch, &mut host).is_err());
+        assert!(native::encode_granted(&checked, &runtime, entry, &mismatch, None, None).is_err());
+        assert!(host.0.is_empty());
+    }
+    let mut host = FailingHost(Vec::new());
+    let error = crate::semantic_tests::residual::observed_run_granted(checked.program(), 2, &vec![ir::EntryGrant::Stop, listener()], &mut host).err().unwrap();
+    assert!(error.kind == ErrorKind::Trap(7));
+    assert_eq!(host.0.as_slice(), b"QLq");
+}
+fn command_grants_are_named_affine_and_unforgeable() {
+    let checked = check::check(ir_text::read(include_str!(
+        "../../tests/fixtures/authority/command_entry.vvair"
+    )).unwrap()).unwrap();
+    let runtime = prepared();
+    let grants = crate::entry_grants::prepare(checked.program(), 0, &[
+        "args".to_string(), "value=DESK_STATE".to_string(), "status".to_string(),
+    ]).unwrap();
+    assert!(matches!(&grants[0], ir::EntryGrant::Arguments));
+    assert!(matches!(&grants[1], ir::EntryGrant::Environment(name) if name.as_slice() == b"DESK_STATE\0"));
+    assert!(matches!(&grants[2], ir::EntryGrant::ExitStatus));
+    for ty in 7usize..10usize {
+        assert!(!check::is_copy(&checked.program().types, ty));
+        assert!(!check::is_data(&checked.program().types, ty));
+    }
+    let mut host = FailingHost(Vec::new());
+    crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &grants, &mut host).unwrap();
+    native::encode_granted(&checked, &runtime, 0, &grants, None, None).unwrap();
+    assert!(host.0.is_empty());
+    for name in vec![
+        "value".to_string(), "value=".to_string(), "value=A=B".to_string(),
+        "value=A\0B".to_string(), "value=A B".to_string(),
+    ] {
+        assert!(crate::entry_grants::prepare(checked.program(), 0, &[
+            "args".to_string(), name, "status".to_string(),
+        ]).is_err());
+    }
+    for bad in vec![
+        ir::EntryGrant::Clock,
+        ir::EntryGrant::Environment(Vec::new()),
+        ir::EntryGrant::Environment(b"A=B\0"[..].to_vec()),
+        ir::EntryGrant::Environment(b"A\0B\0"[..].to_vec()),
+        ir::EntryGrant::EnvironmentValue(Some(b"A\0B"[..].to_vec())),
+    ] {
+        let malformed = vec![ir::EntryGrant::Arguments, bad, ir::EntryGrant::ExitStatus];
+        assert!(crate::semantic_tests::residual::observed_run_granted(checked.program(), 0, &malformed, &mut host).is_err());
+        assert!(native::encode_granted(&checked, &runtime, 0, &malformed, None, None).is_err());
+    }
+    let raw = vec![1u64, 1u64, 1u64];
+    assert!(crate::semantic_tests::residual::observed_run(checked.program(), 0, &raw, &mut host).is_err());
+    let selected = native::Entry { function: 0, arguments: vec![1i64, 1i64, 1i64], result_fd: None };
+    assert!(native::encode(&checked, &runtime, selected).is_err());
+    assert!(host.0.is_empty());
+}
+
+fn read_roots_reject_mutation_and_writable_grants() {
+    let program = ir_text::read(include_str!("../../tests/fixtures/authority/read_root_entry.vvair")).unwrap();
+    let checked = check::check(program.clone()).unwrap();
+    let runtime = prepared();
+    for ty in vec![7usize, 8usize] {
+        assert!(!check::is_copy(&checked.program().types, ty));
+        assert!(!check::is_data(&checked.program().types, ty));
+    }
+    let granted = crate::entry_grants::prepare(checked.program(), 0usize, &["root=docs".to_string()]).unwrap();
+    assert!(matches!(&granted[0usize], ir::EntryGrant::ReadDirectory(path) if path.as_slice() == b"docs\0"));
+    let environment = crate::entry_grants::prepare(checked.program(), 0usize, &["root=env:READ_ROOT".to_string()]).unwrap();
+    assert!(matches!(&environment[0usize], ir::EntryGrant::ReadDirectoryEnvironment(name) if name.as_slice() == b"READ_ROOT\0"));
+    let mut host = FailingHost(Vec::new());
+    crate::semantic_tests::residual::observed_run_granted(checked.program(), 0usize, &granted, &mut host).unwrap();
+    assert_eq!(host.0.as_slice(), b"DC");
+    native::encode_granted(&checked, &runtime, 0usize, &granted, None, None).unwrap();
+    for wrong in vec![ir::EntryGrant::Directory(b"docs\0"[..].to_vec()), ir::EntryGrant::Clock,
+        ir::EntryGrant::ReadDirectoryEnvironment(b"BAD=NAME\0"[..].to_vec())] {
+        let mut host = FailingHost(Vec::new());
+        assert!(crate::semantic_tests::residual::observed_run_granted(checked.program(), 0usize, &[wrong.clone()], &mut host).is_err());
+        assert!(native::encode_granted(&checked, &runtime, 0usize, &[wrong], None, None).is_err());
+        assert!(host.0.is_empty());
+    }
+    let manifest = crate::child_image::manifest_program(checked.program(), 0usize).unwrap();
+    assert!(manifest.slots[0usize].kind == crate::child_image::Kind::ReadDirectory);
+    native::prepare_child(&checked, &runtime, 0usize, &manifest).unwrap().finish().unwrap();
+    let mut forged = manifest.clone(); forged.slots[0usize].kind = crate::child_image::Kind::Directory;
+    assert!(native::prepare_child(&checked, &runtime, 0usize, &forged).is_err());
+    // A producer cannot erase the read-only kind by naming a mutating intrinsic.
+    for operation in vec![ir::IntrinsicOp::FileExecutable, ir::IntrinsicOp::FileSeal] {
+        let mut broken = program.clone();
+        broken.functions[1usize].body[1usize].op = ir::Op::Intrinsic {
+            dst: 2usize, name: operation, args: vec![1usize],
+        };
+        assert!(check::check(broken.clone()).is_err());
+        let mut host = FailingHost(Vec::new());
+        let error = crate::semantic_tests::residual::observed_run_granted(&broken, 1usize, &granted, &mut host).err().unwrap();
+        assert!(error.kind == ErrorKind::Interpreter(InterpreterError::InvalidIr));
+        assert_eq!(host.0.as_slice(), b"D");
+    }
+}
+
+
+fn foreign_grants_are_exact_affine_and_unforgeable() {
+    let checked = check::check(ir_text::read(include_str!("../../tests/fixtures/authority/foreign_entry.vvair")).unwrap()).unwrap();
+    let program = checked.program();
+    for ty in vec![7usize, 8usize, 9usize, 10usize] {
+        assert!(!check::is_copy(&program.types, ty));
+        assert!(!check::is_data(&program.types, ty));
+    }
+    let supplied = vec!["tool=/usr/bin/git".to_string(), "root=fixture".to_string(), "sink".to_string()];
+    let grants = crate::entry_grants::prepare(program, 0usize, &supplied).unwrap();
+    assert!(matches!(&grants[0usize], ir::EntryGrant::ForeignCommand(path) if path.as_slice() == b"/usr/bin/git\0"));
+    assert!(matches!(&grants[1usize], ir::EntryGrant::ReadDirectory(path) if path.as_slice() == b"fixture\0"));
+    assert!(matches!(grants[2usize], ir::EntryGrant::NullDevice));
+    for invalid in vec!["tool".to_string(), "tool=".to_string(), "tool=git".to_string(), "tool=env:TOOL".to_string(), "tool=/bin/git\0other".to_string()] {
+        let mut rejected = supplied.clone();
+        rejected[0usize] = invalid.to_string();
+        assert!(crate::entry_grants::prepare(program, 0usize, &rejected).is_err());
+    }
+    let mut rejected = supplied.clone();
+    rejected[2usize] = "sink=/dev/null".to_string();
+    assert!(crate::entry_grants::prepare(program, 0usize, &rejected).is_err());
+    let runtime = prepared();
+    for wrong in vec![ir::EntryGrant::Directory(b"/usr/bin/git\0"[..].to_vec()),
+        ir::EntryGrant::ForeignCommand(b"relative\0"[..].to_vec()),
+        ir::EntryGrant::ForeignCommand(b"/bin/git\0extra\0"[..].to_vec())] {
+        let mut wrong_grants = grants.clone();
+        wrong_grants[0usize] = wrong;
+        let mut host = FailingHost(Vec::new());
+        assert!(crate::semantic_tests::residual::observed_run_granted(program, 0usize, &wrong_grants, &mut host).is_err());
+        assert!(native::encode_granted(&checked, &runtime, 0usize, &wrong_grants, None, None).is_err());
+        assert!(host.0.is_empty());
+    }
+    let mut host = FailingHost(Vec::new());
+    assert!(crate::semantic_tests::residual::observed_run(program, 0usize, &[1u64, 1u64, 1u64], &mut host).is_err());
+    let selected = native::Entry { function: 0usize, arguments: vec![1i64, 1i64, 1i64], result_fd: None };
+    assert!(native::encode(&checked, &runtime, selected).is_err());
+    assert!(host.0.is_empty());
+}
+
+
+fn unix_grants_are_path_scoped_owned_and_unforgeable() {
+    let checked = check::check(ir_text::read(include_str!(
+        "../../tests/fixtures/unix/entry.vvair"
+    )).unwrap()).unwrap();
+    let runtime = prepared();
+    let path = b"/run/user/example/wayland-0\0"[..].to_vec();
+    let grants = crate::entry_grants::prepare(checked.program(), 0usize, &[
+        "socket=unix:/run/user/example/wayland-0".to_string(),
+    ]).unwrap();
+    assert!(matches!(&grants[0usize], ir::EntryGrant::UnixStream(value) if *value == path));
+    let mut host = FailingHost(Vec::new());
+    crate::semantic_tests::residual::observed_run_granted(checked.program(), 0usize, &grants, &mut host).unwrap();
+    assert_eq!(host.0.as_slice(), b"UC");
+    native::encode_granted(&checked, &runtime, 0usize, &grants, None, None).unwrap();
+    for supplied in vec![Vec::<String>::new(), vec!["socket".to_string()],
+        vec!["socket=/run/user/example/wayland-0".to_string()],
+        vec!["socket=unix:relative".to_string()], vec!["socket=unix:env:".to_string()]] {
+        assert!(crate::entry_grants::prepare(checked.program(), 0usize, &supplied).is_err());
+    }
+    for value in vec![0u64, 3u64, 65535u64] {
+        let mut host = FailingHost(Vec::new());
+        let error = crate::semantic_tests::residual::observed_run(checked.program(), 0usize, &[value], &mut host).err().unwrap();
+        assert!(error.kind == ErrorKind::Interpreter(InterpreterError::InvalidIr));
+        assert!(host.0.is_empty());
+        let selected = native::Entry { function: 0usize, arguments: vec![value as i64], result_fd: None };
+        assert_eq!(native::encode(&checked, &runtime, selected).err().unwrap().code, "E_ENTRY");
+    }
+    for grant in vec![directory(), ir::EntryGrant::UnixStream(b"relative\0"[..].to_vec()),
+        ir::EntryGrant::UnixStream(b"/socket\0extra\0"[..].to_vec())] {
+        let mut host = FailingHost(Vec::new());
+        let invalid = vec![grant];
+        assert!(crate::semantic_tests::residual::observed_run_granted(checked.program(), 0usize, &invalid, &mut host).is_err());
+        assert!(native::encode_granted(&checked, &runtime, 0usize, &invalid, None, None).is_err());
+        assert!(host.0.is_empty());
+    }
+    let mut host = FailingHost(Vec::new());
+    let pair = vec![ir::EntryGrant::UnixStream(path), listener()];
+    let error = crate::semantic_tests::residual::observed_run_granted(checked.program(), 1usize, &pair, &mut host).err().unwrap();
+    assert!(error.kind == ErrorKind::Trap(7));
+    assert_eq!(host.0.as_slice(), b"ULC");
+}
+
+pub fn probe() -> i64 {
+
+    mismatched_grants_do_not_acquire_authority();
+    acquisition_failure_closes_the_preceding_directory();
+    listener_cannot_be_forged_from_raw_scalar_arguments();
+    non_scalar_result_rejects_before_acquisition();
+    connector_grants_are_exact_and_unforgeable();
+    unix_grants_are_path_scoped_owned_and_unforgeable();
+    readiness_grants_are_owned_and_unforgeable();
+    lifecycle_grants_are_explicit_owned_and_unforgeable();
+    command_grants_are_named_affine_and_unforgeable();
+    read_roots_reject_mutation_and_writable_grants();
+    foreign_grants_are_exact_affine_and_unforgeable();
+    11
+}
+pub fn run() -> usize {
+    probe() as usize
+}

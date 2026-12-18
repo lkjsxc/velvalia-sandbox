@@ -1,0 +1,571 @@
+//! Deterministic declarative matchers. Fragment parsing uses the ordinary surface parser.
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Rule { pattern: Vec<MacroToken>, template: Vec<MacroToken>, variables: Vec<Binding> }
+#[derive(Clone)]
+struct Value { path: Vec<usize>, tokens: Vec<MacroToken> }
+#[derive(Clone)]
+struct Binding { name: String, fragment: String, depth: usize, values: Vec<Value>, repetitions: Vec<(Vec<usize>, usize)> }
+struct Repetition { body: Vec<MacroToken>, separator: Option<MacroToken>, minimum: usize, optional: bool, next: usize }
+// Rust keeps a dollar literal only at the end of its current token tree.
+// Matchers recurse on group slices; transcribers retain closing delimiters.
+fn literal_dollar(tokens: &[MacroToken], at: usize) -> bool {
+    symbol(&tokens[at], "$") && (at + 1usize == tokens.len()
+        || tokens[at + 1usize].kind == 6u8 && closing(&tokens[at + 1usize].text))
+}
+fn repetition(tokens: &[MacroToken], at: usize) -> Result<Repetition, Diagnostic> {
+    let end = group_end(tokens, at + 1usize)?;
+    let mut next = end + 1usize;
+    let mut separator = None;
+    if next < tokens.len() && !(tokens[next].kind == 6u8 && matches!(tokens[next].text.as_str(), "*" | "+" | "?")) {
+        if tokens[next].kind == 6u8 && (opening(&tokens[next].text) || closing(&tokens[next].text)) {
+            return Err(error(tokens[next].span, "E_MACRO_RULE", "repetition separator must be one non-delimiter token"));
+        }
+        separator = Some(tokens[next].clone());
+        next += 1usize;
+    }
+    if next >= tokens.len() || tokens[next].kind != 6u8 || !matches!(tokens[next].text.as_str(), "*" | "+" | "?") {
+        return Err(error(tokens[at].span, "E_MACRO_RULE", "repetition requires *, +, or ?"));
+    }
+    let optional = tokens[next].text == "?";
+    if optional && separator.is_some() {
+        return Err(error(tokens[next].span, "E_MACRO_RULE", "optional repetition has no separator"));
+    }
+    Ok(Repetition { body: tokens[at + 2usize..end].to_vec(), separator,
+        minimum: if tokens[next].text == "+" { 1usize } else { 0usize }, optional, next: next + 1usize })
+}
+// Each bit describes one restricted fragment's FOLLOW set. Literal, identifier,
+// lifetime, token-tree and block fragments have no following-token restriction.
+const EXPR_FOLLOW: u8 = 1u8;
+const TYPE_FOLLOW: u8 = 2u8;
+const PATTERN_FOLLOW: u8 = 4u8;
+const PATTERN_PARAM_FOLLOW: u8 = 8u8;
+const ALL_FOLLOW: u8 = 15u8;
+fn allowed_followers(token: &MacroToken) -> u8 {
+    if token.kind == 6u8 {
+        match token.text.as_str() {
+            "," | "=>" => ALL_FOLLOW,
+            ";" => EXPR_FOLLOW | TYPE_FOLLOW,
+            "=" => TYPE_FOLLOW | PATTERN_FOLLOW | PATTERN_PARAM_FOLLOW,
+            "|" => TYPE_FOLLOW | PATTERN_PARAM_FOLLOW,
+            "{" | "[" | ":" | ">" | ">>" => TYPE_FOLLOW,
+            _ => 0u8,
+        }
+    } else if token.kind == 0u8 {
+        match token.text.as_str() {
+            "as" | "where" => TYPE_FOLLOW,
+            "if" | "in" => PATTERN_FOLLOW | PATTERN_PARAM_FOLLOW,
+            _ => 0u8,
+        }
+    } else { 0u8 }
+}
+fn followers(tokens: &[MacroToken], at: usize, end: u8) -> Result<u8, Diagnostic> {
+    if at == tokens.len() { return Ok(end); }
+    if symbol(&tokens[at], "$") && at + 1usize < tokens.len() && symbol(&tokens[at + 1usize], "(") {
+        let repeat = repetition(tokens, at)?;
+        let tail = followers(tokens, repeat.next, end)?;
+        // A nullable nested body can expose the outer suffix, not merely the
+        // enclosing delimiter. Both the taken and skipped paths must be legal.
+        let head = followers(&repeat.body, 0usize, tail)?;
+        return Ok(if repeat.minimum != 0usize { head } else { head & tail });
+    }
+    if symbol(&tokens[at], "$") && tokens.get(at + 2usize).is_some_and(|token| symbol(token, ":"))
+        && tokens.get(at + 3usize).is_some_and(|token| token.kind == 0u8 && identifier_name(&token.text) == "block") {
+        return Ok(TYPE_FOLLOW);
+    }
+    Ok(allowed_followers(&tokens[at]))
+}
+fn variables(tokens: &[MacroToken], depth: usize, end: u8,
+    bindings: &mut Vec<Binding>) -> Result<bool, Diagnostic> {
+    let mut at = 0usize;
+    let mut consumes = false;
+    while at < tokens.len() {
+        if symbol(&tokens[at], "$") && !literal_dollar(tokens, at) {
+            if at + 1usize < tokens.len() && symbol(&tokens[at + 1usize], "(") {
+                let repeat = repetition(tokens, at)?;
+                let mut follows = followers(tokens, repeat.next, end)?;
+                if let Some(separator) = &repeat.separator { follows &= allowed_followers(separator); }
+                if !variables(&repeat.body, depth + 1usize, follows, bindings)? {
+                    return Err(error(tokens[at].span, "E_MACRO_RULE", "repetition body must consume input"));
+                }
+                consumes |= repeat.minimum != 0usize;
+                at = repeat.next;
+                continue;
+            }
+            if at + 3usize >= tokens.len() || tokens[at + 1usize].kind != 0u8
+                || !symbol(&tokens[at + 2usize], ":") || tokens[at + 3usize].kind != 0u8 {
+                return Err(error(tokens[at].span, "E_MACRO_RULE", "expected $name:fragment in matcher"));
+            }
+            let name = identifier_name(&tokens[at + 1usize].text).to_string();
+            let fragment = identifier_name(&tokens[at + 3usize].text).to_string();
+            if name == "crate" { return Err(error(tokens[at + 1usize].span, "E_MACRO_RULE", "$crate is reserved for the defining crate")); }
+            if !matches!(fragment.as_str(), "expr" | "ty" | "block" | "ident" | "lifetime" | "tt"
+                | "pat" | "pat_param" | "path" | "literal") {
+                return Err(error(tokens[at + 3usize].span, "E_UNSUPPORTED_MACRO",
+                    "supported declarative fragments are expr, ty, block, ident, lifetime, tt, pat, pat_param, path, and literal"));
+            }
+            for binding in &*bindings {
+                if binding.name == name { return Err(error(tokens[at + 1usize].span, "E_MACRO_RULE", "duplicate matcher binding")); }
+            }
+            let restricted = match fragment.as_str() {
+                "expr" => EXPR_FOLLOW, "ty" | "path" => TYPE_FOLLOW,
+                "pat" => PATTERN_FOLLOW, "pat_param" => PATTERN_PARAM_FOLLOW,
+                _ => 0u8,
+            };
+            if restricted != 0u8 && followers(tokens, at + 4usize, end)? & restricted == 0u8 {
+                return Err(error(tokens[at + 3usize].span, "E_MACRO_RULE", "fragment has an invalid following token"));
+            }
+            bindings.push(Binding { name, fragment, depth, values: Vec::new(), repetitions: Vec::new() });
+            consumes = true;
+            at += 4usize;
+        } else if tokens[at].kind == 6u8 && opening(&tokens[at].text) {
+            let end = group_end(tokens, at)?;
+            variables(&tokens[at + 1usize..end], depth, ALL_FOLLOW, bindings)?;
+            consumes = true;
+            at = end + 1usize;
+        } else { consumes = true; at += 1usize; }
+    }
+    Ok(consumes)
+}
+// Validate every template, including unselected rules and zero-length repeats.
+// Otherwise adding a literal-dollar matcher could admit a malformed definition
+// merely because an earlier rule won or an invalid body happened not to repeat.
+fn template_syntax(tokens: &[MacroToken]) -> Result<(), Diagnostic> {
+    let mut at = 0usize;
+    while at < tokens.len() {
+        if symbol(&tokens[at], "$") && !literal_dollar(tokens, at) {
+            if symbol(&tokens[at + 1usize], "(") {
+                let repeat = repetition(tokens, at)?;
+                template_syntax(&repeat.body)?;
+                at = repeat.next;
+                continue;
+            }
+            if tokens[at + 1usize].kind != 0u8 {
+                return Err(error(tokens[at].span, "E_MACRO_RULE", "expected a capture name after $"));
+            }
+            at += 2usize;
+        } else { at += 1usize; }
+    }
+    Ok(())
+}
+pub(super) fn rules(definition: &MacroDefinition) -> Result<Vec<Rule>, Diagnostic> {
+    let tokens = &definition.body;
+    let mut at = 0usize;
+    let mut result = Vec::new();
+    while at < tokens.len() {
+        if symbol(&tokens[at], ";") { at += 1usize; continue; }
+        let pattern_end = group_end(tokens, at)?;
+        if pattern_end + 2usize >= tokens.len() || !symbol(&tokens[pattern_end + 1usize], "=>") {
+            return Err(error(tokens[at].span, "E_MACRO_RULE", "macro rule requires => and a delimited expansion"));
+        }
+        let template_start = pattern_end + 2usize;
+        let template_end = group_end(tokens, template_start)?;
+        let pattern = tokens[at + 1usize..pattern_end].to_vec();
+        let mut bindings = Vec::new();
+        variables(&pattern, 0usize, ALL_FOLLOW, &mut bindings)?;
+        template_syntax(&tokens[template_start + 1usize..template_end])?;
+        result.push(Rule { pattern, template: tokens[template_start + 1usize..template_end].to_vec(), variables: bindings });
+        at = template_end + 1usize;
+        if at < tokens.len() && !symbol(&tokens[at], ";") {
+            return Err(error(tokens[at].span, "E_MACRO_RULE", "macro rules must be separated by semicolons"));
+        }
+    }
+    if result.is_empty() { return Err(error(definition.span, "E_MACRO_RULE", "macro definition has no rules")); }
+    Ok(result)
+}
+struct MatchInput {
+    tokens: Vec<MacroToken>,
+    mutations: Vec<(usize, MacroToken)>,
+}
+struct Checkpoint {
+    parse: ParseCheckpoint,
+    mutations: usize,
+}
+fn checkpoint(program: &Program, input: &MatchInput) -> Checkpoint {
+    Checkpoint { parse: ParseCheckpoint::new(program), mutations: input.mutations.len() }
+}
+fn rollback(program: &mut Program, input: &mut MatchInput, saved: Checkpoint) {
+    while input.mutations.len() > saved.mutations {
+        let (position, token) = input.mutations.pop().unwrap();
+        input.tokens[position] = token;
+    }
+    saved.parse.rollback(program);
+}
+fn same(left: &MacroToken, right: &MacroToken) -> bool {
+    left.kind == right.kind && left.kind < 8u8 && left.text == right.text
+        && left.literal_spelling == right.literal_spelling
+}
+fn trailing_comma(pattern: &[MacroToken]) -> bool {
+    pattern.len() == 5usize && symbol(&pattern[0usize], "$") && symbol(&pattern[1usize], "(")
+        && symbol(&pattern[2usize], ",") && symbol(&pattern[3usize], ")") && symbol(&pattern[4usize], "?")
+}
+fn requires_input_after_comma(repeat: &Repetition, count: usize) -> bool {
+    if count != 0usize {
+        if let Some(separator) = &repeat.separator { return symbol(separator, ","); }
+    }
+    // A comma followed by a required capture cannot finish at the comma itself.
+    repeat.body.len() >= 5usize && symbol(&repeat.body[0usize], ",")
+        && symbol(&repeat.body[1usize], "$") && repeat.body[2usize].kind == 0u8
+}
+fn may_begin(token: &MacroToken, typed: bool) -> bool {
+    if typed {
+        if token.kind == 9u8 || token.kind == PATH_FRAGMENT { return true; }
+        if token.kind == 0u8 {
+            return !matches!(token.text.as_str(), "as" | "async" | "await" | "break" | "const"
+                | "continue" | "else" | "enum" | "false" | "if" | "in" | "let" | "loop"
+                | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static"
+                | "struct" | "trait" | "true" | "type" | "use" | "where" | "while" | "yield"
+                | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override"
+                | "priv" | "typeof" | "unsized" | "virtual" | "try" | "gen");
+        }
+        token.kind == 6u8 && matches!(token.text.as_str(), "(" | "[" | "!" | "*" | "&" | "&&" | "<" | "<<" | "::")
+    } else if token.kind == 0u8 {
+        token.text != "_" && !super::super::keyword_cannot_begin_expression(&token.text)
+    } else if token.kind == 6u8 {
+        matches!(token.text.as_str(), "::" | "<" | "<<" | "(" | "[" | "{" | "-" | "!" | "*" | "&" | "&&" | ".." | "..=" | "|" | "||")
+    } else { matches!(token.kind, 1u8 | 2u8 | 3u8 | 4u8 | 5u8 | 8u8)
+        || token.kind == BLOCK_FRAGMENT || token.kind == PATH_FRAGMENT || token.kind == LITERAL_FRAGMENT }
+}
+fn literal_token(token: &MacroToken) -> bool {
+    matches!(token.kind, 1u8 | 2u8 | 3u8 | 4u8)
+        || token.kind == 0u8 && matches!(token.text.as_str(), "true" | "false")
+}
+// Rust lets a literal-valued opaque expr match literal, but a parenthesized or
+// compound expression falls through. Inspect only capture spelling here; the
+// ordinary fragment parser still validates the selected literal independently.
+fn literal_capture(program: &Program, token: &MacroToken) -> Result<bool, Diagnostic> {
+    let mut token = token.clone();
+    let mut negative = false;
+    for _ in 0usize..=program.macro_captures.len() {
+        if literal_token(&token) {
+            // Do not fall through to another arm after recognizing a literal.
+            // Nonnumeric negation is a located boundary, even for unused captures.
+            if negative && token.kind != 1u8 {
+                return Err(error(token.span, "E_MACRO_EXPANSION", "negation requires a numeric literal"));
+            }
+            return Ok(true);
+        }
+        if token.kind != 8u8 && token.kind != LITERAL_FRAGMENT { return Ok(false); }
+        let Some(id) = token.capture else { return Ok(false); };
+        let Some(capture) = program.macro_captures.get(id) else { return Ok(false); };
+        if capture.tokens.len() == 1usize { token = capture.tokens[0usize].clone(); }
+        else if capture.tokens.len() == 2usize && !negative && symbol(&capture.tokens[0usize], "-") {
+            negative = true;
+            token = capture.tokens[1usize].clone();
+        } else { return Ok(false); }
+    }
+    Ok(false)
+}
+fn fragment_start(program: &Program, fragment: &str, token: &MacroToken) -> Result<bool, Diagnostic> {
+    Ok(match fragment {
+        "ident" => token.kind == 0u8 && token.text != "_",
+        "lifetime" => token.kind == 5u8,
+        "tt" => token.kind != 7u8 && !(token.kind == 6u8 && closing(&token.text)),
+        // Rust commits these opaque starts to parsing, including errors;
+        // narrowing them would select later rules or erase repetition ambiguity.
+        // A path-shaped opaque type also has a valid path materialization.
+        "block" => token.kind == BLOCK_FRAGMENT || symbol(token, "{")
+            || token.kind == 8u8 || token.kind == LITERAL_FRAGMENT,
+        "literal" => symbol(token, "-") || literal_capture(program, token)?,
+        "path" => token.kind == 0u8 || symbol(token, "::")
+            || matches!(token.kind, 8u8 | 9u8) || token.kind == PATTERN_FRAGMENT
+            || token.kind == PATH_FRAGMENT || token.kind == LITERAL_FRAGMENT,
+        "pat" | "pat_param" => token.kind == 0u8
+            || matches!(token.kind, 1u8 | 2u8 | 3u8 | 4u8 | 8u8 | 9u8)
+            || token.kind == PATTERN_FRAGMENT || token.kind == PATH_FRAGMENT || token.kind == LITERAL_FRAGMENT
+            || token.kind == 6u8 && matches!(token.text.as_str(),
+                "(" | "[" | "&" | "&&" | "-" | ".." | "..=" | "|" | "::" | "<" | "<<"),
+        _ => may_begin(token, fragment == "ty"),
+    })
+}
+// Repetition heads must determine whether to continue without speculative capture choices.
+// Pure literal overlaps can be legal in Rust's NFA matcher; this bounded reader locates them
+// explicitly instead of choosing a later rule after a greedy mis-match.
+fn starts(program: &Program, pattern: &[MacroToken], at: usize, token: &MacroToken) -> Result<(bool, bool), Diagnostic> {
+    if at == pattern.len() { return Ok((false, false)); }
+    if symbol(&pattern[at], "$") && at + 1usize < pattern.len() && symbol(&pattern[at + 1usize], "(") {
+        let repeat = repetition(pattern, at)?;
+        let (head, fragment) = starts(program, &repeat.body, 0usize, token)?;
+        if repeat.minimum != 0usize { return Ok((head, fragment)); }
+        let (tail, tail_fragment) = starts(program, pattern, repeat.next, token)?;
+        return Ok((head || tail, fragment || tail_fragment));
+    }
+    if symbol(&pattern[at], "$") && !literal_dollar(pattern, at) {
+        let fragment = identifier_name(&pattern[at + 3usize].text);
+        let accepts = fragment_start(program, fragment, token)?;
+        return Ok((accepts, accepts));
+    }
+    Ok((same(&pattern[at], token), false))
+}
+fn contains_binding(tokens: &[MacroToken], name: &str) -> bool {
+    let mut at = 0usize;
+    while at + 2usize < tokens.len() {
+        if symbol(&tokens[at], "$") && tokens[at + 1usize].kind == 0u8
+            && identifier_name(&tokens[at + 1usize].text) == name && symbol(&tokens[at + 2usize], ":") { return true; }
+        at += 1usize;
+    }
+    false
+}
+fn matches(program: &mut Program, invocation: &MacroInvocation, pattern: &[MacroToken],
+    input: &mut MatchInput, end: usize, position: &mut usize, path: &[usize], bindings: &mut Vec<Binding>) -> Result<bool, Diagnostic> {
+    let mut at = 0usize;
+    while at < pattern.len() {
+        if symbol(&pattern[at], "$") && at + 1usize < pattern.len() && symbol(&pattern[at + 1usize], "(") {
+            let repeat = repetition(pattern, at)?;
+            let mut count = 0usize;
+            loop {
+                if count >= repeat.minimum && *position < end {
+                    let token = &input.tokens[*position];
+                    let (next, next_fragment) = if count != 0usize && repeat.separator.is_some() {
+                        (same(repeat.separator.as_ref().unwrap(), token), false)
+                    } else { starts(program, &repeat.body, 0usize, token)? };
+                    let (after, after_fragment) = starts(program, pattern, repeat.next, token)?;
+                    if next && after && trailing_comma(&pattern[repeat.next..]) && requires_input_after_comma(&repeat, count) {
+                        // Only the continuation can consume a suffix beyond this comma.
+                        if *position + 1usize == end { break; }
+                    } else if next && after {
+                        let mut fragment_overlap = false;
+                        if *position + 1usize < end && repeat.next < pattern.len()
+                            && same(&pattern[repeat.next], token) {
+                            let following = &input.tokens[*position + 1usize];
+                            let (head, head_fragment) = starts(program, &repeat.body, 0usize, following)?;
+                            let (tail, tail_fragment) = starts(program, pattern, repeat.next + 1usize, following)?;
+                            fragment_overlap = head && tail && (head_fragment || tail_fragment);
+                        }
+                        return Err(error(token.span,
+                            if next_fragment || after_fragment || fragment_overlap { "E_MACRO_AMBIGUITY" } else { "E_UNSUPPORTED_MACRO" },
+                            "repetition continuation overlaps its following matcher"));
+                    }
+                }
+                let start = *position;
+                let saved = checkpoint(program, input);
+                let old = bindings.clone();
+                if count != 0usize {
+                    if let Some(separator) = &repeat.separator {
+                        if *position >= end || !same(separator, &input.tokens[*position]) { break; }
+                        *position += 1usize;
+                    }
+                }
+                let before = *position;
+                let mut nested = path.to_vec(); nested.push(count);
+                if matches(program, invocation, &repeat.body, input, end, position, &nested, bindings)? {
+                    if *position == before { return Err(error(pattern[at].span, "E_MACRO_RULE", "repetition matched without progress")); }
+                    count += 1usize;
+                    if repeat.optional || *position == end { break; }
+                } else {
+                    *position = start; *bindings = old; rollback(program, input, saved); break;
+                }
+            }
+            if count < repeat.minimum { return Ok(false); }
+            for index in 0usize..bindings.len() {
+                if contains_binding(&repeat.body, &bindings[index].name) {
+                    bindings[index].repetitions.push((path.to_vec(), count));
+                }
+            }
+            at = repeat.next;
+            continue;
+        }
+        if *position >= end { return Ok(false); }
+        if symbol(&pattern[at], "$") && !literal_dollar(pattern, at) {
+            let name = identifier_name(&pattern[at + 1usize].text);
+            let binding = bindings.iter().position(|binding| binding.name == name).unwrap();
+            let fragment = bindings[binding].fragment.clone();
+            let start = *position;
+            if !fragment_start(program, &fragment, &input.tokens[start])? { return Ok(false); }
+            let captured: Vec<MacroToken>;
+            if matches!(fragment.as_str(), "ident" | "lifetime") {
+                *position += 1usize; captured = input.tokens[start..*position].to_vec();
+            } else if fragment == "tt" {
+                *position = if input.tokens[start].kind == 6u8 && opening(&input.tokens[start].text) { group_end(&input.tokens, start)? + 1usize } else { start + 1usize };
+                captured = input.tokens[start..*position].to_vec();
+            } else {
+                let (parsed_kind, token_kind) = match fragment.as_str() {
+                    "ty" => (ParsedFragment::Type, 9u8),
+                    "block" => (ParsedFragment::Block, BLOCK_FRAGMENT),
+                    "pat" => (ParsedFragment::Pattern, PATTERN_FRAGMENT),
+                    "pat_param" => (ParsedFragment::PatternParam, PATTERN_FRAGMENT),
+                    "path" => (ParsedFragment::Path, PATH_FRAGMENT),
+                    "literal" => (ParsedFragment::Literal, LITERAL_FRAGMENT),
+                    _ => (ParsedFragment::Expression, 8u8),
+                };
+                // An opaque expr/literal can be captured as a pattern without
+                // being emitted there. Rust validates its pattern admissibility
+                // only on materialization; unused captures retain their opacity.
+                let opaque_pattern = matches!(parsed_kind, ParsedFragment::Pattern | ParsedFragment::PatternParam)
+                    && (input.tokens[start].kind == 8u8 || input.tokens[start].kind == LITERAL_FRAGMENT);
+                let (consumed, remainder) = if parsed_kind != ParsedFragment::Expression
+                    && input.tokens[start].kind == token_kind || opaque_pattern {
+                    (1usize, None)
+                } else {
+                    let saved = checkpoint(program, input);
+                    let parsed = probe_fragment(program, &input.tokens[start..end], invocation, parsed_kind);
+                    rollback(program, input, saved);
+                    let (_, consumed, remainder) = parsed?;
+                    (consumed, remainder)
+                };
+                *position += consumed;
+                let mut tokens = input.tokens[start..*position].to_vec();
+                if let Some(remainder) = remainder {
+                    let original = input.tokens[*position].clone();
+                    if !matches!(parsed_kind, ParsedFragment::Type | ParsedFragment::Path) || original.kind != 6u8
+                        || !matches!(original.text.as_str(), ">>" | ">=" | ">>=") {
+                        return Err(error(original.span, "E_UNSUPPORTED_MACRO",
+                            "expression fragments cannot end inside a split token"));
+                    }
+                    let count = original.text.len() - remainder.text.len();
+                    let mut prefix = original.clone();
+                    prefix.text = original.text[..count].to_string();
+                    prefix.span.end = prefix.span.start + count;
+                    prefix.origin.end = prefix.origin.start + count;
+                    tokens.push(prefix);
+                    let mut suffix = original.clone();
+                    suffix.text = remainder.text;
+                    suffix.span.start += count; suffix.span.column += count;
+                    suffix.origin.start += count; suffix.origin.column += count;
+                    input.mutations.push((*position, original));
+                    input.tokens[*position] = suffix;
+                }
+                let mut span = input.tokens[start].span;
+                if let Some(last) = tokens.last() {
+                    if last.span.file == span.file { span.end = last.span.end; }
+                }
+                let id = program.macro_captures.len();
+                let owner = program.macro_expansions.last().unwrap().invocation;
+                program.macro_captures.push(MacroCapture { materializations: Vec::new(),
+                    type_materializations: Vec::new(), ty: None, pattern_materializations: Vec::new(), pattern: None,
+                    name: name.to_string(),
+                    path: path.to_vec(), invocation: owner, tokens, scope: invocation.scope, span,
+                    parent: invocation.parent, expression: None });
+                captured = vec![MacroToken { kind: token_kind,
+                    text: String::new(), literal_spelling: String::new(), span,
+                    origin: input.tokens[start].origin, context: input.tokens[start].context, capture: Some(id) }];
+            }
+            bindings[binding].values.push(Value { path: path.to_vec(), tokens: captured });
+            at += 4usize;
+        } else if pattern[at].kind == 6u8 && opening(&pattern[at].text) {
+            if !same(&pattern[at], &input.tokens[*position]) { return Ok(false); }
+            let pattern_end = group_end(pattern, at)?;
+            let input_end = group_end(&input.tokens, *position)?;
+            let mut nested = *position + 1usize;
+            if !matches(program, invocation, &pattern[at + 1usize..pattern_end],
+                input, input_end, &mut nested, path, bindings)? || nested != input_end { return Ok(false); }
+            *position = input_end + 1usize; at = pattern_end + 1usize;
+        } else {
+            if !same(&pattern[at], &input.tokens[*position]) { return Ok(false); }
+            at += 1usize; *position += 1usize;
+        }
+    }
+    Ok(true)
+}
+fn root_name(program: &Program, root: ModuleId) -> String {
+    let path = &program.scopes[root].path;
+    if path.is_empty() { "crate".to_string() } else { path.clone() }
+}
+fn projected(token: &MacroToken, invocation: &MacroInvocation, context: usize) -> MacroToken {
+    let mut result = token.clone(); result.span = invocation.span; result.context = context; result
+}
+fn repeat_count(tokens: &[MacroToken], bindings: &[Binding], path: &[usize]) -> Result<usize, Diagnostic> {
+    let mut count: Option<usize> = None;
+    let mut at = 0usize;
+    while at + 1usize < tokens.len() {
+        if symbol(&tokens[at], "$") && tokens[at + 1usize].kind == 0u8 {
+            let name = identifier_name(&tokens[at + 1usize].text);
+            if let Some(binding) = bindings.iter().find(|binding| binding.name == name) {
+                if binding.depth > path.len() {
+                    let mut repetitions = 0usize;
+                    for (parent, length) in &binding.repetitions {
+                        if parent.as_slice() == path { repetitions = *length; }
+                    }
+                    if count.is_some_and(|prior| prior != repetitions) {
+                        return Err(error(tokens[at].span, "E_MACRO_EXPANSION", "repetition bindings have different lengths"));
+                    }
+                    count = Some(repetitions);
+                }
+            }
+        }
+        at += 1usize;
+    }
+    count.ok_or_else(|| error(tokens.first().map(|token| token.span).unwrap_or(Span::default()),
+        "E_MACRO_EXPANSION", "repetition has no binding at this depth"))
+}
+fn transcribe(program: &Program, definition: &MacroDefinition, invocation: &MacroInvocation,
+    template: &[MacroToken], bindings: &[Binding], path: &[usize], context: usize,
+    output: &mut Vec<MacroToken>) -> Result<(), Diagnostic> {
+    let mut at = 0usize;
+    while at < template.len() {
+        if symbol(&template[at], "$") && !literal_dollar(template, at) {
+            if at + 1usize < template.len() && symbol(&template[at + 1usize], "(") {
+                let repeat = repetition(template, at)?;
+                let count = repeat_count(&repeat.body, bindings, path)?;
+                if count < repeat.minimum || repeat.optional && count > 1usize {
+                    return Err(error(template[at].span, "E_MACRO_EXPANSION", "repetition cardinality does not match its operator"));
+                }
+                for index in 0usize..count {
+                    if index != 0usize { if let Some(separator) = &repeat.separator { output.push(projected(separator, invocation, context)); } }
+                    let mut nested = path.to_vec(); nested.push(index);
+                    transcribe(program, definition, invocation, &repeat.body, bindings, &nested, context, output)?;
+                }
+                at = repeat.next;
+                continue;
+            }
+            if at + 1usize >= template.len() || template[at + 1usize].kind != 0u8 {
+                return Err(error(template[at].span, "E_MACRO_RULE", "expected a capture name after $"));
+            }
+            let name = identifier_name(&template[at + 1usize].text);
+            if name == "crate" {
+                let keyword = &template[at + 1usize];
+                // A generator can assemble $crate with a captured dollar. The
+                // keyword's source retains its crate even in the consumer's module.
+                let root = if definition.generated_at.is_some() { program.files[keyword.origin.file].crate_root }
+                    else { program.scopes[definition.scope].crate_root };
+                let mut token = projected(keyword, invocation, 0usize);
+                token.text = root_name(program, root);
+                output.push(token);
+            } else {
+                let Some(binding) = bindings.iter().find(|binding| binding.name == name) else {
+                    // Rust reconstructs an unknown metavariable from its symbol:
+                    // raw for reserved keywords, plain otherwise (even $r#plain).
+                    // The dollar and reconstructed name keep template provenance.
+                    output.push(projected(&template[at], invocation, context));
+                    let mut token = projected(&template[at + 1usize], invocation, context);
+                    token.text = identifier_source(name); output.push(token);
+                    at += 2usize;
+                    continue;
+                };
+                if binding.depth > path.len() { return Err(error(template[at].span, "E_MACRO_EXPANSION", "capture is still repeating at this depth")); }
+                let wanted = &path[..binding.depth];
+                let value = binding.values.iter().find(|value| value.path.as_slice() == wanted)
+                    .ok_or_else(|| error(template[at].span, "E_MACRO_EXPANSION", "capture is missing at this repetition index"))?;
+                for token in &value.tokens { output.push(token.clone()); }
+            }
+            at += 2usize;
+        } else {
+            if definition.local_inner && template[at].kind == 0u8 && at + 1usize < template.len() && symbol(&template[at + 1usize], "!")
+                && (at == 0usize || !symbol(&template[at - 1usize], "::")) {
+                let mut root = projected(&template[at], invocation, 0usize);
+                root.text = root_name(program, program.scopes[definition.scope].crate_root);
+                output.push(root);
+                let mut separator = projected(&template[at], invocation, 0usize); separator.kind = 6u8; separator.text = "::".to_string(); output.push(separator);
+            }
+            output.push(projected(&template[at], invocation, context)); at += 1usize;
+        }
+    }
+    Ok(())
+}
+pub(super) fn apply(program: &mut Program, definition: &MacroDefinition, rules: &[Rule],
+    invocation: &MacroInvocation, context: usize) -> Result<(Vec<MacroToken>, usize), Diagnostic> {
+    for (rule_index, rule) in rules.iter().enumerate() {
+        let mut input = MatchInput { tokens: invocation.tokens.clone(), mutations: Vec::new() };
+        let saved = checkpoint(program, &input);
+        let mut bindings = rule.variables.clone();
+        let mut at = 0usize;
+        if matches(program, invocation, &rule.pattern, &mut input, invocation.tokens.len(), &mut at, &[0usize; 0], &mut bindings)? && at == invocation.tokens.len() {
+            let mut output = Vec::new();
+            transcribe(program, definition, invocation, &rule.template, &bindings, &[0usize; 0], context, &mut output)?;
+            return Ok((output, rule_index));
+        }
+        rollback(program, &mut input, saved);
+    }
+    Err(error(invocation.span, "E_MACRO_MATCH", "no declarative macro rule matches these tokens"))
+}

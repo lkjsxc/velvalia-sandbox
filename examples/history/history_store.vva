@@ -1,0 +1,322 @@
+//! One guarded reference: an append-only hash-linked log and its derived head.
+//!
+//! Record N is the 96-byte header (magic, N, the previous record's SHA-256, the
+//! 32-byte REF, name length, event length), the name, the event, then the SHA-256
+//! of everything before it. That trailing digest is the record's tip, so the next
+//! record's link and this record's checksum are the same 32 bytes. Record 0 names
+//! the history and carries the first REF; later records name an action.
+//!
+//! `head` caches the last record's index, the log's committed length and its tip.
+//! The log is the authority up to `head`, and opening refuses anything there it
+//! cannot explain. Nothing past `head` was acknowledged. A crash or failed sync can
+//! leave zeros, stale blocks or bytes held only in the page cache there, so opening
+//! truncates what does not frame a record and writes the rest again before
+//! adopting it.
+//! Writes follow examples/journal/journal_store.vva: append and sync the record,
+//! then stage `.head-next`, sync it, rename it over `head` and sync the directory.
+use std::collections::HashMap;
+use std::sha256::Sha256;
+
+const RECORD_MAGIC: &[u8] = b"VVAHIS01";
+const HEAD_MAGIC: &[u8] = b"VVAHHD01";
+const RECORD_HEADER: usize = 96usize;
+pub const NAME_LIMIT: usize = 64usize;
+pub const EVENT_LIMIT: usize = 4096usize;
+
+pub struct Record {
+    pub prev: [u8; 32],
+    pub reference: [u8; 32],
+    pub name: Vec<u8>,
+    pub event: Vec<u8>,
+    pub tip: [u8; 32],
+}
+/// Damaged state is answered without any write. Uncertain means an I/O step
+/// failed, so the caller must not reply; the next opening settles the log.
+pub enum Fault { Damaged(String), Uncertain(String) }
+enum Frame { End, Incomplete, Complete(Record, usize) }
+struct Head { index: usize, end: usize, tip: [u8; 32] }
+pub struct Store {
+    root: Directory,
+    lock: File,
+    log: Option<File>,
+    records: Vec<Record>,
+    actions: HashMap<Vec<u8>, usize>,
+    end: usize,
+}
+
+fn uncertain<T>(result: Result<T, i64>, action: &str) -> Result<T, Fault> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(errno) => Err(Fault::Uncertain(format!("{action}: errno {errno}"))),
+    }
+}
+fn damaged<T>(reason: &str) -> Result<T, Fault> { Err(Fault::Damaged(reason.to_string())) }
+fn word(bytes: &[u8], at: usize) -> u64 {
+    let mut value = 0u64;
+    for index in 0usize..8usize {
+        value |= (bytes[at + index] as u64) << ((index * 8usize) as u64);
+    }
+    value
+}
+fn put_word(bytes: &mut [u8], at: usize, value: u64) {
+    for index in 0usize..8usize {
+        bytes[at + index] = (value >> ((index * 8usize) as u64)) as u8;
+    }
+}
+fn header(index: usize, prev: &[u8; 32], reference: &[u8; 32], name: usize, event: usize) -> [u8; 96] {
+    let mut bytes = [0u8; 96];
+    bytes[..8].copy_from_slice(RECORD_MAGIC);
+    put_word(&mut bytes, 8usize, index as u64);
+    bytes[16..48].copy_from_slice(prev);
+    bytes[48..80].copy_from_slice(reference);
+    put_word(&mut bytes, 80usize, name as u64);
+    put_word(&mut bytes, 88usize, event as u64);
+    bytes
+}
+/// The complete bytes of record `index` and its tip.
+pub fn encode(index: usize, prev: &[u8; 32], reference: &[u8; 32], name: &[u8], event: &[u8]) -> (Vec<u8>, [u8; 32]) {
+    let fixed = header(index, prev, reference, name.len(), event.len());
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(&fixed);
+    bytes.extend_from_slice(name);
+    bytes.extend_from_slice(event);
+    let tip = std::sha256::digest(&bytes);
+    bytes.extend_from_slice(&tip);
+    (bytes, tip)
+}
+fn read_part(file: &mut File, bytes: &mut [u8]) -> Result<usize, Fault> {
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let count = uncertain(file.read(&mut bytes[at..]), "read history")?;
+        if count == 0usize { break; }
+        at += count;
+    }
+    Ok(at)
+}
+fn read_frame(log: &mut File, index: usize) -> Result<Frame, Fault> {
+    let mut fixed = [0u8; 96];
+    let count = read_part(log, &mut fixed)?;
+    if count == 0usize { return Ok(Frame::End); }
+    if count != fixed.len() { return Ok(Frame::Incomplete); }
+    if &fixed[..8] != RECORD_MAGIC { return damaged("record has invalid magic"); }
+    if word(&fixed, 8usize) != index as u64 { return damaged("record index is not contiguous"); }
+    let name = word(&fixed, 80usize);
+    let event = word(&fixed, 88usize);
+    if name == 0u64 || name > NAME_LIMIT as u64 || event > EVENT_LIMIT as u64 {
+        return damaged("record field exceeds its limit");
+    }
+    let name = name as usize;
+    let event = event as usize;
+    let content = name + event;
+    let mut body = [0u8; 4192];
+    assert!(body.len() == NAME_LIMIT + EVENT_LIMIT + 32usize);
+    let size = content + 32usize;
+    if read_part(log, &mut body[..size])? != size { return Ok(Frame::Incomplete); }
+    let mut hash = Sha256::new();
+    hash.update(&fixed);
+    hash.update(&body[..content]);
+    let tip = hash.finish();
+    if &tip[..] != &body[content..size] { return damaged("record checksum mismatch"); }
+    let mut prev = [0u8; 32];
+    prev[..].copy_from_slice(&fixed[16..48]);
+    let mut reference = [0u8; 32];
+    reference[..].copy_from_slice(&fixed[48..80]);
+    let record = Record { prev, reference, name: body[..name].to_vec(),
+        event: body[name..content].to_vec(), tip };
+    Ok(Frame::Complete(record, RECORD_HEADER + size))
+}
+fn head_bytes(index: usize, end: usize, tip: &[u8; 32]) -> [u8; 88] {
+    let mut bytes = [0u8; 88];
+    bytes[..8].copy_from_slice(HEAD_MAGIC);
+    put_word(&mut bytes, 8usize, index as u64);
+    put_word(&mut bytes, 16usize, end as u64);
+    bytes[24..56].copy_from_slice(tip);
+    let mut hash = Sha256::new();
+    hash.update(&bytes[..56]);
+    bytes[56..].copy_from_slice(&hash.finish());
+    bytes
+}
+fn parse_head(bytes: &[u8]) -> Result<Head, Fault> {
+    if bytes.len() != 88usize || &bytes[..8] != HEAD_MAGIC { return damaged("head has invalid framing"); }
+    let mut hash = Sha256::new();
+    hash.update(&bytes[..56]);
+    if &hash.finish()[..] != &bytes[56..] { return damaged("head checksum mismatch"); }
+    let mut tip = [0u8; 32];
+    tip[..].copy_from_slice(&bytes[24..56]);
+    Ok(Head { index: word(bytes, 8usize) as usize, end: word(bytes, 16usize) as usize, tip })
+}
+fn read_head(root: &mut Directory) -> Result<Option<Head>, Fault> {
+    let mut file = match root.open("head") {
+        Ok(file) => file,
+        Err(2i64) => return Ok(None),
+        Err(errno) => return Err(Fault::Uncertain(format!("open history head: errno {errno}"))),
+    };
+    let mut bytes = [0u8; 89];
+    let count = read_part(&mut file, &mut bytes)?;
+    Ok(Some(parse_head(&bytes[..count])?))
+}
+impl Store {
+    /// Take the writer lock, check the whole log against `head`, then repair only
+    /// what a crash or failed sync can leave past `head`.
+    pub fn open(mut root: Directory) -> Result<Store, Fault> {
+        let mut lock = uncertain(root.open_append("lock"), "open history lock")?;
+        uncertain(lock.lock_wait(), "lock history")?;
+        let head = read_head(&mut root)?;
+        // Only a write creates the log; a read of an empty root adds just the lock.
+        let mut log = match root.open("log") {
+            Ok(_) => Some(uncertain(root.open_append("log"), "open history log")?),
+            Err(2i64) => None,
+            Err(errno) => return Err(Fault::Uncertain(format!("open history log: errno {errno}"))),
+        };
+        let mut store = Store { root, lock, log: None, records: Vec::new(),
+            actions: HashMap::new(), end: 0usize };
+        let mut matched = head.is_none();
+        let mut confirmed = 0usize;
+        let mut incomplete = false;
+        if let Some(file) = &mut log {
+            loop {
+                // Past `head`, bytes that do not frame a record are an unconfirmed tail.
+                let frame = match read_frame(file, store.records.len()) {
+                    Ok(frame) => frame,
+                    Err(Fault::Damaged(reason)) => {
+                        if !matched { return Err(Fault::Damaged(reason)); }
+                        Frame::Incomplete
+                    }
+                    Err(fault) => return Err(fault),
+                };
+                match frame {
+                    Frame::End => break,
+                    Frame::Incomplete => {
+                        incomplete = true;
+                        break;
+                    }
+                    Frame::Complete(record, size) => {
+                        let index = store.records.len();
+                        if index == 0usize {
+                            if record.prev != [0u8; 32] || !record.event.is_empty() {
+                                return damaged("record 0 is not a history root");
+                            }
+                        } else {
+                            if record.prev != store.records[index - 1usize].tip {
+                                return damaged("record link is broken");
+                            }
+                            if store.actions.insert(record.name.clone(), index).is_some() {
+                                return damaged("action is recorded twice");
+                            }
+                        }
+                        store.end += size;
+                        store.records.push(record);
+                        if let Some(head) = &head {
+                            if head.end == store.end {
+                                if head.index != index || head.tip != store.records[index].tip {
+                                    return damaged("head does not match its log boundary");
+                                }
+                                matched = true;
+                                confirmed = index + 1usize;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched { return damaged("head points beyond the log"); }
+        let start = match &head {
+            Some(head) => head.end,
+            None => 0usize,
+        };
+        let behind = store.end != start;
+        if let Some(file) = &mut log {
+            if behind {
+                // After a failed sync these bytes may exist only in clean cached pages,
+                // which a later sync does not write. Write them again before adopting.
+                let mut bytes: Vec<u8> = Vec::new();
+                for index in confirmed..store.records.len() {
+                    let record = &store.records[index];
+                    let (encoded, _) = encode(index, &record.prev, &record.reference, &record.name, &record.event);
+                    bytes.extend_from_slice(&encoded);
+                }
+                uncertain(file.truncate(start), "truncate unconfirmed history")?;
+                uncertain(file.write_all(&bytes), "rewrite unconfirmed history")?;
+            } else if incomplete {
+                uncertain(file.truncate(store.end), "truncate incomplete history tail")?;
+            }
+            if incomplete || behind { uncertain(file.sync(), "sync recovered history log")?; }
+        }
+        store.log = log;
+        match store.root.remove(".head-next") {
+            Ok(()) | Err(2i64) => {},
+            Err(errno) => return Err(Fault::Uncertain(format!("remove abandoned history head: errno {errno}"))),
+        }
+        if behind { store.publish_head()?; }
+        Ok(store)
+    }
+    fn publish_head(&mut self) -> Result<(), Fault> {
+        let index = self.records.len() - 1usize;
+        let bytes = head_bytes(index, self.end, &self.records[index].tip);
+        let mut file = uncertain(self.root.create_new(".head-next"), "create history head")?;
+        uncertain(file.write_all(&bytes), "write history head")?;
+        uncertain(file.sync(), "sync history head")?;
+        drop(file);
+        uncertain(self.root.rename(".head-next", "head"), "replace history head")?;
+        uncertain(self.root.sync(), "sync history directory")
+    }
+    /// Borrow the granted directory while this Store still owns its writer lock.
+    pub fn directory(&mut self) -> &mut Directory { &mut self.root }
+    pub fn records(&self) -> &[Record] { &self.records }
+    /// The index of the record that carries this action, if any.
+    pub fn find(&self, action: &[u8]) -> Option<usize> {
+        match self.actions.get(action) {
+            Some(index) => Some(*index),
+            None => None,
+        }
+    }
+    /// The bytes and tip the next record would have.
+    pub fn draft(&self, reference: &[u8; 32], name: &[u8], event: &[u8]) -> (Vec<u8>, [u8; 32]) {
+        let index = self.records.len();
+        let prev = if index == 0usize { [0u8; 32] } else { self.records[index - 1usize].tip };
+        encode(index, &prev, reference, name, event)
+    }
+    /// Append the next record. Record 0 creates the history; later records advance it.
+    pub fn append(&mut self, reference: [u8; 32], name: Vec<u8>, event: Vec<u8>) -> Result<(), Fault> {
+        let index = self.records.len();
+        let prev = if index == 0usize { [0u8; 32] } else { self.records[index - 1usize].tip };
+        let (bytes, tip) = encode(index, &prev, &reference, &name, &event);
+        if self.log.is_none() {
+            let file = uncertain(self.root.open_append("log"), "create history log")?;
+            uncertain(self.root.sync(), "sync new history log")?;
+            self.log = Some(file);
+        }
+        match &mut self.log {
+            Some(log) => {
+                uncertain(log.write_all(&bytes), "append history record")?;
+                uncertain(log.sync(), "sync history record")?;
+            }
+            None => return Err(Fault::Uncertain("history log is not open".to_string())),
+        }
+        if index != 0usize { self.actions.insert(name.clone(), index); }
+        self.end += bytes.len();
+        self.records.push(Record { prev, reference, name, event, tip });
+        self.publish_head()
+    }
+}
+
+#[test]
+fn records_link_and_head_round_trips() {
+    let first = std::sha256::digest(b"first");
+    let (root, root_tip) = encode(0usize, &[0u8; 32], &first, b"demo", b"");
+    assert!(root.len() == 96usize + 4usize + 32usize);
+    assert!(std::sha256::digest(&root[..100]) == root_tip);
+    let (next, _) = encode(1usize, &root_tip, &first, b"A", b"event");
+    assert!(&next[16..48] == &root_tip[..]);
+    assert!(word(&next, 8usize) == 1u64 && word(&next, 88usize) == 5u64);
+    let encoded = head_bytes(1usize, 401usize, &root_tip);
+    let decoded = match parse_head(&encoded) {
+        Ok(head) => head,
+        Err(_) => panic!("valid head refused"),
+    };
+    assert!(decoded.index == 1usize && decoded.end == 401usize && decoded.tip == root_tip);
+    assert!(parse_head(&encoded[..87]).is_err());
+    let mut changed = encoded;
+    changed[16] ^= 1u8;
+    assert!(parse_head(&changed).is_err());
+}

@@ -1,0 +1,318 @@
+//! Evaluate the closed data expressions admitted by immutable static declarations.
+use super::{Builder, Compiler, Result, a, err, floats, integers, ir, library_file};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn word(data: &mut Vec<u8>, value: u64) {
+    for shift in 0usize..8usize { data.push((value >> (shift * 8usize)) as u8); }
+}
+
+fn expression_boundary(span: a::Span) -> a::Diagnostic {
+    err(span, "E_UNSUPPORTED", "static initializer requires a closed const data expression")
+}
+
+impl Compiler<'_> {
+    pub(super) fn check_image_statics(&mut self, all_library: bool) -> Result<()> {
+        for index in 0usize..self.source.constants.len() {
+            let selected = {
+                let constant = &self.source.constants[index];
+                constant.image_storage && (all_library || !library_file(self.source, constant.span.file))
+            };
+            if selected {
+                self.image_constant(index, &mut BTreeSet::new())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_image_type(&mut self, ty: usize, span: a::Span) -> Result<()> {
+        if !self.const_drop_trivial(ty) {
+            return Err(err(span, "E_UNSUPPORTED", "static type requires storage outside immutable image data"));
+        }
+        let mut pending = vec![ty];
+        let mut seen = BTreeSet::new();
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) { continue; }
+            match &self.types[ty].kind {
+                ir::TypeKind::Unit | ir::TypeKind::Bool | ir::TypeKind::Char | ir::TypeKind::Int { .. }
+                | ir::TypeKind::F32 | ir::TypeKind::F64 => {}
+                ir::TypeKind::Struct { fields, .. } => {
+                    for field in fields { pending.push(field.ty); }
+                }
+                ir::TypeKind::Array { inner, .. } => pending.push(*inner),
+                ir::TypeKind::Ref { inner, mutable: false } => match self.types[*inner].kind {
+                    ir::TypeKind::Str => {}
+                    ir::TypeKind::Array { inner, .. } if inner == ir::U8 => {}
+                    ir::TypeKind::Slice { inner, mutable: false } if inner == ir::U8
+                        || matches!(self.types[inner].kind, ir::TypeKind::Ref { inner, mutable: false }
+                            if matches!(self.types[inner].kind, ir::TypeKind::Str)) => {}
+                    _ => return Err(err(span, "E_UNSUPPORTED", "static reference type requires a checked relocation")),
+                },
+                _ => return Err(err(span, "E_UNSUPPORTED", "static type requires storage outside immutable image data")),
+            }
+        }
+        Ok(())
+    }
+
+    fn image_constant(&mut self, index: usize, pending: &mut BTreeSet<usize>) -> Result<(usize, Vec<u8>)> {
+        if let Some(value) = self.image_values.get(&index) { return Ok(value.clone()); }
+        let declaration = self.source.constants[index].clone();
+        if !pending.insert(index) { return Err(err(declaration.span, "E_TYPE", "recursive constant definition")); }
+        let ty = self.resolve(declaration.ty, &BTreeMap::new())?;
+        let type_span = self.source.types[declaration.ty].span;
+        self.check_image_type(ty, type_span)?;
+        let mut data = Vec::new();
+        self.image_expression(declaration.value, ty, pending, &mut data)?;
+        pending.remove(&index);
+        self.image_values.insert(index, (ty, data.clone()));
+        Ok((ty, data))
+    }
+
+    fn image_expression(&mut self, id: a::ExprId, ty: usize, pending: &mut BTreeSet<usize>,
+        data: &mut Vec<u8>) -> Result<()> {
+        let node = self.source.exprs[id].clone();
+        let span = node.span;
+        let kind = self.types[ty].kind.clone();
+        match node.kind {
+            a::Expr::Int(text) => self.image_integer(&text, ty, false, span, data)?,
+            a::Expr::Unary { op, value } => {
+                if op == "-" {
+                    if let a::Expr::Int(text) = self.source.exprs[value].kind.clone() {
+                        return self.image_integer(&text, ty, true, span, data);
+                    }
+                }
+                let mut bytes = Vec::new();
+                self.image_expression(value, ty, pending, &mut bytes)?;
+                let Some(op) = ir::UnaryOp::parse(&op) else { return Err(expression_boundary(span)); };
+                let mut at = 0usize;
+                let Some(low) = ir::image_word(&bytes, &mut at) else { return Err(expression_boundary(span)); };
+                let high = ir::image_word(&bytes, &mut at);
+                let Some((low, high)) = crate::interpreter::const_scalar_unary(&kind, op, low, high) else {
+                    return Err(err(span, "E_CONST", "invalid or overflowing static initializer operation"));
+                };
+                word(data, low);
+                if let Some(high) = high { word(data, high); }
+            }
+            a::Expr::Binary { op, left, right } => {
+                if !matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^") {
+                    return Err(expression_boundary(span));
+                }
+                let left = self.image_scalar_operand(left, ty, pending)?;
+                let right = self.image_scalar_operand(right, ty, pending)?;
+                let op = ir::BinaryOp::parse(&op).unwrap();
+                let Some((low, high)) = crate::interpreter::const_scalar_binary(&kind, op, left, right) else {
+                    return Err(err(span, "E_CONST", "invalid or overflowing static initializer operation"));
+                };
+                word(data, low);
+                if let Some(high) = high { word(data, high); }
+            }
+            a::Expr::Bool(value) if ty == ir::BOOL => word(data, value as u64),
+            a::Expr::Char(value) if matches!(kind, ir::TypeKind::Char) => word(data, value as u64),
+            a::Expr::Float(text) if matches!(kind, ir::TypeKind::F32 | ir::TypeKind::F64) => {
+                let single = matches!(kind, ir::TypeKind::F32);
+                let mut end = text.len();
+                if text.ends_with("f32") {
+                    if !single { return Err(self.image_type_mismatch(span)); }
+                    end -= 3usize;
+                } else if text.ends_with("f64") {
+                    if single { return Err(self.image_type_mismatch(span)); }
+                    end -= 3usize;
+                }
+                let floats::Parsed::Finite(bits) = floats::decimal_bits(&text[..end].replace('_', ""), single) else {
+                    return Err(err(span, "E_TYPE", "invalid or overflowing float literal"));
+                };
+                word(data, bits);
+            }
+            a::Expr::String(text) if matches!(kind, ir::TypeKind::Ref { inner, mutable: false }
+                if matches!(self.types[inner].kind, ir::TypeKind::Str)) => {
+                word(data, text.len() as u64);
+                data.extend_from_slice(text.as_bytes());
+            }
+            a::Expr::Bytes(bytes) => {
+                let ir::TypeKind::Ref { inner, mutable: false } = kind else { return Err(self.image_type_mismatch(span)); };
+                match self.types[inner].kind {
+                    ir::TypeKind::Array { inner, len } if inner == ir::U8 && len == bytes.len() => data.push(0u8),
+                    ir::TypeKind::Slice { inner, mutable: false } if inner == ir::U8 => word(data, bytes.len() as u64),
+                    _ => return Err(self.image_type_mismatch(span)),
+                }
+                for byte in bytes { word(data, byte as u64); }
+            }
+            a::Expr::Borrow { mutable: false, value } => {
+                let ir::TypeKind::Ref { inner, mutable: false } = kind else { return Err(self.image_type_mismatch(span)); };
+                let expression = self.source.exprs[value].clone();
+                match self.types[inner].kind {
+                    ir::TypeKind::Slice { inner, mutable: false } => {
+                        let elements = match expression.kind {
+                            a::Expr::Array(elements) => elements,
+                            a::Expr::Repeat { value, count } => {
+                                let (count, _) = self.image_scalar_operand(count, ir::U64, pending)?;
+                                vec![value; count as usize]
+                            }
+                            _ => return Err(err(expression.span, "E_UNSUPPORTED", "static reference initializer requires a checked relocation")),
+                        };
+                        word(data, elements.len() as u64);
+                        for element in elements { self.image_expression(element, inner, pending, data)?; }
+                    }
+                    ir::TypeKind::Array { .. }
+                        if matches!(expression.kind, a::Expr::Array(_) | a::Expr::Repeat { .. }) =>
+                        self.image_expression(value, inner, pending, data)?,
+                    _ => return Err(err(expression.span, "E_UNSUPPORTED", "static reference initializer requires a checked relocation")),
+                }
+            }
+            a::Expr::Array(elements) => {
+                let ir::TypeKind::Array { inner, len } = kind else { return Err(self.image_type_mismatch(span)); };
+                if elements.len() != len { return Err(self.image_type_mismatch(span)); }
+                data.push(0u8);
+                for element in elements { self.image_expression(element, inner, pending, data)?; }
+            }
+            a::Expr::Repeat { value, count } => {
+                let ir::TypeKind::Array { inner, len } = kind else { return Err(self.image_type_mismatch(span)); };
+                let (count, _) = self.image_scalar_operand(count, ir::U64, pending)?;
+                if count as usize != len { return Err(self.image_type_mismatch(span)); }
+                let mut element = Vec::new();
+                self.image_expression(value, inner, pending, &mut element)?;
+                data.push(0u8);
+                for _ in 0usize..len { data.extend_from_slice(&element); }
+            }
+            a::Expr::Tuple(values) => {
+                if ty == ir::UNIT && values.is_empty() { data.push(0u8); }
+                else {
+                    if self.nominal_declaration(ty).is_some() { return Err(self.image_type_mismatch(span)); }
+                    self.image_fields(ty, &values, span, pending, data)?;
+                }
+            }
+            a::Expr::Struct { path, fields, base: None } => {
+                self.image_constructor(&path, ty, node.scope, a::VariantStyle::Named, span)?;
+                let ir::TypeKind::Struct { fields: expected, .. } = kind else { return Err(self.image_type_mismatch(span)); };
+                if fields.len() != expected.len() { return Err(self.image_type_mismatch(span)); }
+                let mut provided: BTreeMap<String, a::ExprId> = BTreeMap::new();
+                for (name, value) in fields {
+                    if provided.insert(name, value).is_some() {
+                        return Err(err(span, "E_TYPE", "duplicated field in static initializer"));
+                    }
+                }
+                data.push(0u8);
+                for field in expected {
+                    let Some(value) = provided.get(&field.name) else {
+                        return Err(err(span, "E_TYPE", "missing field in static initializer"));
+                    };
+                    self.field_access(ty, &field.name, node.scope, span)?;
+                    self.image_expression(*value, field.ty, pending, data)?;
+                }
+            }
+            a::Expr::Call { callee, args } => {
+                let a::Expr::Path(path) = self.source.exprs[callee].kind.clone() else { return Err(expression_boundary(span)); };
+                self.image_constructor(&path, ty, node.scope, a::VariantStyle::Tuple, span)?;
+                self.image_fields(ty, &args, span, pending, data)?;
+            }
+            a::Expr::Path(path) => {
+                let path = self.names.value_path(node.scope, &path, span)?;
+                if let Some(a::Item::Constant(index)) = self.declaration_item(&path) {
+                    if self.source.constants[index].owner.is_some() { return Err(expression_boundary(span)); }
+                    if self.source.constants[index].image_storage && self.has_view(ty) {
+                        return Err(err(span, "E_UNSUPPORTED", "static reference initializer requires a checked relocation"));
+                    }
+                    let (actual, bytes) = self.image_constant(index, pending)?;
+                    if actual != ty { return Err(self.image_type_mismatch(span)); }
+                    data.extend_from_slice(&bytes);
+                } else {
+                    self.image_constructor(&path, ty, node.scope, a::VariantStyle::Unit, span)?;
+                    self.image_fields(ty, &[0usize; 0], span, pending, data)?;
+                }
+            }
+            a::Expr::Block(block) => {
+                let (empty, tail) = {
+                    let body = &self.source.blocks[block];
+                    (body.statements.is_empty(), body.tail)
+                };
+                if !empty { return Err(expression_boundary(span)); }
+                if let Some(value) = tail { self.image_expression(value, ty, pending, data)?; }
+                else if ty == ir::UNIT { data.push(0u8); }
+                else { return Err(self.image_type_mismatch(span)); }
+            }
+            _ => return Err(expression_boundary(span)),
+        }
+        Ok(())
+    }
+
+    fn image_integer(&self, text: &str, ty: usize, negative: bool, span: a::Span,
+        data: &mut Vec<u8>) -> Result<()> {
+        let ((high, low), actual) = integers::literal_bits(&self.types, &self.type_names, text, Some(ty), negative, span)?;
+        if actual != ty { return Err(self.image_type_mismatch(span)); }
+        word(data, low);
+        if matches!(self.types[ty].kind, ir::TypeKind::Int { bits: 128, .. }) { word(data, high); }
+        Ok(())
+    }
+
+    fn image_scalar_operand(&mut self, id: a::ExprId, ty: usize, pending: &mut BTreeSet<usize>)
+        -> Result<(u64, Option<u64>)> {
+        let mut bytes = Vec::new();
+        self.image_expression(id, ty, pending, &mut bytes)?;
+        let mut at = 0usize;
+        let Some(low) = ir::image_word(&bytes, &mut at) else {
+            return Err(expression_boundary(self.source.exprs[id].span));
+        };
+        let high = ir::image_word(&bytes, &mut at);
+        Ok((low, high))
+    }
+
+    fn image_constructor(&self, path: &a::Path, ty: usize, scope: a::ModuleId, style: a::VariantStyle,
+        span: a::Span) -> Result<()> {
+        let path = self.names.value_path(scope, path, span)?;
+        let Some(a::Item::Struct(index)) = self.declaration_item(&path) else { return Err(expression_boundary(span)); };
+        let owner = self.nominal_declaration(ty);
+        let definition = &self.source.structs[index];
+        let actual = if definition.unit { a::VariantStyle::Unit }
+            else if definition.tuple { a::VariantStyle::Tuple } else { a::VariantStyle::Named };
+        if owner.is_none() || path.declaration != owner || !path.args.is_empty() || style != actual {
+            return Err(self.image_type_mismatch(span));
+        }
+        Ok(())
+    }
+
+    fn image_fields(&mut self, ty: usize, values: &[a::ExprId], span: a::Span,
+        pending: &mut BTreeSet<usize>, data: &mut Vec<u8>) -> Result<()> {
+        let ir::TypeKind::Struct { fields, .. } = self.types[ty].kind.clone() else { return Err(self.image_type_mismatch(span)); };
+        if fields.len() != values.len() { return Err(self.image_type_mismatch(span)); }
+        data.push(0u8);
+        for (index, field) in fields.iter().enumerate() {
+            self.field_access(ty, &field.name, self.source.exprs[values[index]].scope, span)?;
+            self.image_expression(values[index], field.ty, pending, data)?;
+        }
+        Ok(())
+    }
+
+    fn image_type_mismatch(&self, span: a::Span) -> a::Diagnostic {
+        err(span, "E_TYPE", "static initializer type differs from its declaration")
+    }
+
+}
+
+impl Builder<'_, '_> {
+    pub(super) fn image_place(&mut self, id: a::ExprId, mutable: bool) -> Result<Option<ir::Place>> {
+        if !self.compiler.has_image_storage { return Ok(None); }
+        let node = self.compiler.source.exprs[id].clone();
+        let a::Expr::Path(path) = node.kind else { return Ok(None); };
+        if self.capture_aliases.contains_key(&id) || self.binding(&path.name).is_some()
+            || self.guard_binding(&path.name).is_some() { return Ok(None); }
+        let Ok(path) = self.compiler.names.value_path(node.scope, &path, node.span) else { return Ok(None); };
+        let Some(a::Item::Constant(index)) = self.compiler.declaration_item(&path) else { return Ok(None); };
+        if !self.compiler.source.constants[index].image_storage { return Ok(None); }
+        Ok(Some(self.load_image_place(index, mutable, node.span)?))
+    }
+
+    pub(super) fn load_image_place(&mut self, index: usize, mutable: bool, span: a::Span) -> Result<ir::Place> {
+        if mutable { return Err(err(span, "E_BORROW", "immutable static storage cannot be borrowed mutably")); }
+        if self.compiler.diagnostic_functions.is_some() {
+            return Err(err(span, "E_BLOCKED", "constant initializer requires its complete dependency checks"));
+        }
+        let (ty, bytes) = self.compiler.image_constant(index, &mut BTreeSet::new())?;
+        let declaration = &self.compiler.source.constants[index];
+        let name = format!("{}::{}", declaration.module, declaration.name);
+        let reference = self.compiler.reference(ty, false);
+        let dst = self.temp(reference);
+        self.emit(ir::Op::ImageRef { dst, name, bytes }, span.line);
+        let mut place = ir::Place::local(dst);
+        place.projections.push(ir::Projection::Deref);
+        Ok(place)
+    }
+}

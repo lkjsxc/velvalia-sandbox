@@ -1,0 +1,322 @@
+//! Require the live predicate before owner observations and on normal exits.
+use super::super::*;
+use super::access::Access;
+use super::{Declaration, GuardSite, Observation, Predicate, failure, flow};
+use crate::facts::scalar;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Owner {
+    origin: Origin,
+    ty: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Incoming {
+    numbers: scalar::State,
+    dirty: BTreeSet<Owner>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Bound { Index, Increment }
+
+fn prefixes(program: &Program, function: &Function, origin: &Origin, declarations: &BTreeMap<usize, Declaration>)
+    -> Vec<Owner> {
+    let types = &program.types;
+    let (mut ty, start) = match origin.root {
+        Root::Local(local) => (function.locals[local].ty, 0usize),
+        Root::Parameter(index) => {
+            let Some((_, ty, start)) = mutations::parameter_path(function, types, index, &origin.projections)
+                else { return Vec::new(); };
+            (ty, start)
+        }
+        Root::Static => return Vec::new(),
+    };
+    let mut owners = Vec::new();
+    let mut next = start;
+    loop {
+        if declarations.contains_key(&ty) {
+            let owner = Origin { root: origin.root.clone(), projections: origin.projections[..next].to_vec() };
+            owners.push(Owner { origin: owner, ty });
+        }
+        if next >= origin.projections.len() { break; }
+        let Some(projected) = place_step(types, function, ty, &origin.projections[next]) else { break; };
+        ty = projected;
+        next += 1usize;
+    }
+    owners
+}
+
+fn contains(outer: &Origin, inner: &Origin) -> bool {
+    outer.root == inner.root && is_prefix(&outer.projections, &inner.projections)
+}
+
+fn contains_invariant(types: &[Type], ty: usize, declarations: &BTreeMap<usize, Declaration>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) { continue; }
+        if declarations.contains_key(&ty) { return true; }
+        let kind = &types[ty].kind;
+        pending.extend_from_slice(&direct_children(kind));
+        match kind {
+            TypeKind::Ref { inner, mutable: true } | TypeKind::Slice { inner, mutable: true }
+            | TypeKind::Vec { inner } | TypeKind::Box { inner } => pending.push(*inner),
+            TypeKind::Guard { reference, mutable: true } => {
+                if let TypeKind::Ref { inner, .. } = types[*reference].kind { pending.push(inner); }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn origin_type(program: &Program, function: &Function, origin: &Origin) -> Option<usize> {
+    let types = &program.types;
+    let (mut ty, start) = match origin.root {
+        Root::Local(local) => (function.locals[local].ty, 0usize),
+        Root::Parameter(index) => {
+            let (_, ty, start) = mutations::parameter_path(function, types, index, &origin.projections)?;
+            (ty, start)
+        }
+        Root::Static => return None,
+    };
+    for step in &origin.projections[start..] { ty = place_step(types, function, ty, step)?; }
+    Some(ty)
+}
+
+fn visible(declarations: &BTreeMap<usize, Declaration>, owner: &Owner, target: &Origin) -> bool {
+    contains(target, &owner.origin) || declarations.get(&owner.ty).unwrap().predicate.overlaps(&owner.origin, target)
+}
+
+fn failed_escape(function: &Function, site: usize) -> Diagnostic {
+    let mut problem = failure(function, site, "a mutable invariant owner or dependency may not escape");
+    problem.code = "E_SEAL".to_string();
+    problem
+}
+
+fn owner_place(owner: &Origin, access: &Access) -> Option<Place> {
+    if owner.projections.iter().any(|step| matches!(step, Projection::Index(_))) { return None; }
+    if let Some(place) = access.anchors.get(owner) { return Some(place.clone()); }
+    if let Root::Local(local) = owner.root {
+        return Some(Place { local, projections: owner.projections.clone() });
+    }
+    None
+}
+
+fn guard_argument(function: &Function, program: &Program, site: usize, value: usize) -> bool {
+    let Some(Instruction { op: Op::Call { function: called, args, .. }, .. }) = function.body.get(site) else { return false; };
+    let callee = &program.functions[*called];
+    args.len() == 1usize && args[0usize] == value && callee.locals[0usize].ty == BOOL
+        && callee.requires.iter().any(|clause| matches!(clause.nodes.as_slice(), [SpecOp::Param(0usize)]))
+}
+
+fn predicate_guard(program: &Program, function: &Function, site: usize, methods: &BTreeMap<usize, Predicate>) -> bool {
+    let Some(Instruction { op: Op::Call { dst, function: called, .. }, .. }) = function.body.get(site) else { return false; };
+    methods.contains_key(called) && guard_argument(function, program, site + 1usize, *dst)
+}
+
+fn construction_guard(program: &Program, function: &Function, trace: &Observation<'_>, site: usize,
+    owner: &Origin, method: usize) -> bool {
+    if trace.rows.get(&site).and_then(|row| row.borrowed.as_ref()) != Some(owner) { return false; }
+    let Some(Instruction { op: Op::Borrow { dst: loan, .. }, .. }) = function.body.get(site) else { return false; };
+    let Some(Instruction { op: Op::Call { dst, function: called, args }, .. }) = function.body.get(site + 1usize)
+        else { return false; };
+    *called == method && args.len() == 1usize && args[0usize] == *loan
+        && guard_argument(function, program, site + 2usize, *dst)
+}
+
+struct Placement<'a> {
+    program: &'a Program,
+    function: &'a Function,
+    index: usize,
+    declarations: &'a BTreeMap<usize, Declaration>,
+    trace: Observation<'a>,
+    methods: &'a BTreeMap<usize, Predicate>,
+    guards: Option<&'a mut BTreeSet<GuardSite>>,
+}
+
+impl Placement<'_> {
+    fn require(&mut self, state: &mut Incoming, owner: &Owner, place: Option<Place>, at: usize, before: usize)
+        -> Result<(), Diagnostic> {
+        let declaration = self.declarations.get(&owner.ty).unwrap();
+        match declaration.predicate.truth(self.program, &state.numbers, &owner.origin) {
+            Some(true) => {}
+            Some(false) => return Err(failure(self.function, at, "sealed invariant is false at an owner boundary")),
+            None => {
+                let Some(guards) = self.guards.as_mut() else {
+                    return Err(failure(self.function, at, "sealed invariant requires a live guard on this edge"));
+                };
+                let Some(place) = place else {
+                    return Err(failure(self.function, at, "sealed invariant owner has no exact accessible guard place"));
+                };
+                let Some(method) = declaration.method else {
+                    return Err(failure(self.function, at, "an imported invariant has no local definition for this guard"));
+                };
+                guards.insert(GuardSite { function: self.index, before, at, owner: place, method });
+            }
+        }
+        declaration.predicate.assume(self.program, &mut state.numbers, &owner.origin);
+        state.dirty.remove(owner);
+        Ok(())
+    }
+
+    fn transformed(&mut self, state: &mut Incoming, site: usize, eligible: &[bool]) -> Result<(), Diagnostic> {
+        let operation = self.function.body[site].op.clone();
+        let op = &operation;
+        let access = self.trace.rows.get(&site).cloned().unwrap_or_else(|| Access::default());
+        let mut required: Vec<(Owner, Option<Place>)> = Vec::new();
+        let guard_call = predicate_guard(self.program, self.function, site, self.methods);
+        for owner in &state.dirty {
+            let receiver_guard = guard_call && access.receiver.as_ref() == Some(&owner.origin);
+            let observed = !receiver_guard && access.observed.iter().any(|target| visible(self.declarations, owner, target));
+            let ending = access.ending.iter().any(|target| contains(target, &owner.origin))
+                || (matches!(op, Op::Return { .. }) && matches!(owner.origin.root, Root::Parameter(_)));
+            let removing = matches!(op, Op::Drop { .. } | Op::DropIf { .. } | Op::Read { moving: true, .. }
+                | Op::Intrinsic { name: IntrinsicOp::Replace, .. })
+                && access.effects.iter().any(|effect| contains(&effect.origin, &owner.origin));
+            if observed || ending || removing { required.push((owner.clone(), owner_place(&owner.origin, &access))); }
+        }
+        let mut invalidated = BTreeSet::new();
+        for effect in &access.effects {
+            if effect.kind == mutations::Kind::Escape && effect.mutable {
+                // A checked callee with the complete typed input checks every
+                // escape itself. Its coarse cleanup summary may also list the
+                // footprints of shared views of that input.
+                if access.full_inputs.iter().any(|(origin, ty): &(Origin, usize)| {
+                    self.declarations.contains_key(ty) && contains(origin, &effect.origin)
+                }) { continue; }
+                if let Some(ty) = origin_type(self.program, self.function, &effect.origin) {
+                    if contains_invariant(&self.program.types, ty, self.declarations) {
+                        return Err(failed_escape(self.function, site));
+                    }
+                }
+            }
+            for owner in prefixes(self.program, self.function, &effect.origin, self.declarations) {
+                if !visible(self.declarations, &owner, &effect.origin) { continue; }
+                if effect.kind == mutations::Kind::Escape && effect.mutable { return Err(failed_escape(self.function, site)); }
+                // Replacing or transferring a complete checked value does not
+                // leave a partially written owner at the original place.
+                let whole_transfer = effect.origin == owner.origin && (matches!(op, Op::Drop { .. }
+                    | Op::DropIf { .. } | Op::Read { moving: true, .. }) || access.write.as_ref() == Some(&owner.origin));
+                if effect.kind != mutations::Kind::Escape && !whole_transfer { invalidated.insert(owner); }
+            }
+        }
+        for owner in &invalidated {
+            if owner.origin.projections.iter().any(|step| matches!(step, Projection::Index(_))) {
+                return Err(failure(self.function, site, "an invariant update requires an exact owner projection"));
+            }
+        }
+        // Observation and the guard premise use the incoming state. Mutation
+        // effects take hold only after the observing call has run.
+        for (owner, place) in required {
+            self.require(state, &owner, place, site, site)?;
+        }
+        flow::transfer(self.program, self.function, &mut state.numbers, op, &access, eligible, self.methods);
+        if let Some(written) = &access.write {
+            let mut remaining = BTreeSet::new();
+            for owner in &state.dirty {
+                if !contains(written, &owner.origin) { remaining.insert(owner.clone()); }
+            }
+            state.dirty = remaining;
+        }
+        for owner in invalidated {
+            if access.full_inputs.contains(&(owner.origin.clone(), owner.ty)) {
+                self.declarations.get(&owner.ty).unwrap().predicate.assume(self.program, &mut state.numbers, &owner.origin);
+            } else {
+                state.dirty.insert(owner);
+            }
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, state: &mut Incoming, site: usize) -> Result<(), Diagnostic> {
+        let dst = match self.function.body[site].op {
+            Op::Struct { dst, .. } | Op::Variant { dst, .. } => dst,
+            _ => return Ok(()),
+        };
+        let ty = self.function.locals[dst].ty;
+        if !self.declarations.contains_key(&ty) { return Ok(()); }
+        let owner = Owner { origin: Origin::local(dst), ty };
+        let declaration = self.declarations.get(&ty).unwrap();
+        let guarded = self.guards.is_none() && declaration.predicate.truth(self.program, &state.numbers, &owner.origin).is_none()
+            && declaration.method.is_some_and(|method| construction_guard(self.program, self.function,
+                &self.trace, site + 1usize, &owner.origin, method));
+        if guarded {
+            state.dirty.insert(owner);
+            return Ok(());
+        }
+        self.require(state, &owner, Some(Place::local(dst)), site, site + 1usize)
+    }
+}
+
+fn forward(inputs: &mut BTreeMap<usize, Incoming>, queued: &mut BTreeSet<usize>, target: usize, state: Incoming) {
+    if inputs.contains_key(&target) {
+        let previous = inputs.get_mut(&target).unwrap();
+        let before = previous.clone();
+        previous.numbers.join(&state.numbers);
+        for owner in state.dirty { previous.dirty.insert(owner); }
+        if *previous == before { return; }
+    } else {
+        inputs.insert(target, state);
+    }
+    queued.insert(target);
+}
+
+pub(super) fn check(program: &Program, index: usize, declarations: &BTreeMap<usize, Declaration>,
+    trace: Observation<'_>, methods: &BTreeMap<usize, Predicate>, guards: Option<&mut BTreeSet<GuardSite>>)
+    -> Result<Vec<(usize, Bound)>, Diagnostic> {
+    let function = &program.functions[index];
+    let mut placement = Placement { program, function, index, declarations, trace, methods, guards };
+    let edges = spec_flow::edges(function);
+    let eligible = vec![true; function.locals.len()];
+    let mut inputs = BTreeMap::new();
+    let mut queued = BTreeSet::new();
+    let mut numbers = scalar::State::new();
+    flow::assume_entry(program, function, declarations, &mut numbers);
+    forward(&mut inputs, &mut queued, 0usize, Incoming { numbers, dirty: BTreeSet::new() });
+    while let Some(site) = queued.pop_first() {
+        let Some(row) = function.body.get(site) else { continue; };
+        let mut state = inputs.get(&site).unwrap().clone();
+        if !flow::guard(program, &mut state.numbers, &row.op) { continue; }
+        let mut otherwise = None;
+        if let Op::If { condition } = row.op {
+            let mut alternate = state.clone();
+            if flow::condition(&mut alternate.numbers, condition, false) { otherwise = Some(alternate); }
+            if !flow::condition(&mut state.numbers, condition, true) {
+                if let (Some(mut otherwise), spec_flow::Edge::Branch(target)) = (otherwise, edges[site]) {
+                    otherwise.numbers.kill(&eligible, condition);
+                    forward(&mut inputs, &mut queued, target, otherwise);
+                }
+                continue;
+            }
+        }
+        placement.transformed(&mut state, site, &eligible)?;
+        placement.complete(&mut state, site)?;
+        match edges[site] {
+            spec_flow::Edge::Next => forward(&mut inputs, &mut queued, site + 1usize, state),
+            spec_flow::Edge::Jump(target) => forward(&mut inputs, &mut queued, target, state),
+            spec_flow::Edge::Branch(target) => {
+                forward(&mut inputs, &mut queued, site + 1usize, state);
+                if let Some(mut otherwise) = otherwise {
+                    let Op::If { condition } = row.op else { unreachable!(); };
+                    otherwise.numbers.kill(&eligible, condition);
+                    forward(&mut inputs, &mut queued, target, otherwise);
+                }
+            }
+            spec_flow::Edge::Reset(target) => {
+                state.numbers.clear();
+                forward(&mut inputs, &mut queued, target, state);
+            }
+            spec_flow::Edge::Stop => {}
+        }
+    }
+    let mut bounds = Vec::new();
+    // Record evidence on the joined incoming state, before the operation consumes operands.
+    for (site, incoming) in inputs {
+        let Some(row) = function.body.get(site) else { continue; };
+        let Some(access) = placement.trace.rows.get(&site) else { continue; };
+        if flow::index_proved(program, function, &incoming.numbers, access) { bounds.push((site, Bound::Index)); }
+        if flow::increment_proved(program, function, &incoming.numbers, &row.op) { bounds.push((site, Bound::Increment)); }
+    }
+    Ok(bounds)
+}

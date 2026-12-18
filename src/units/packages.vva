@@ -1,0 +1,225 @@
+//! Source-produced package requests. Every map and emitted row is rechecked by the unit kernel.
+use super::*;
+use crate::check::units::Import;
+
+fn operation(name: &str, key: &str) -> bool {
+    name == key || (name.starts_with(key) && name[key.len()..].starts_with('<'))
+}
+
+fn representation(program: &ir::Program, function: &ir::Function, family: &str) -> Option<usize> {
+    let prefix = format!("{family}<");
+    let mut selected = None;
+    for local in &function.locals {
+        let ty = match program.types[local.ty].kind {
+            ir::TypeKind::Ref { inner, .. } => inner, _ => local.ty,
+        };
+        if program.types[ty].name.starts_with(&prefix) {
+            if selected.is_some_and(|prior| prior != ty) { return None; }
+            selected = Some(ty);
+        }
+    }
+    if program.types[function.result].name.starts_with(&prefix) {
+        if selected.is_some_and(|prior| prior != function.result) { return None; }
+        selected = Some(function.result);
+    }
+    selected
+}
+
+fn argument(program: &ir::Program, representation: usize, template: &ir::PackageTemplate,
+    parameter: usize) -> Option<usize> {
+    let ir::TypeKind::Struct { fields: abstract_fields, .. } =
+        &template.program.types[template.representation].kind else { return None; };
+    let ir::TypeKind::Struct { fields, .. } = &program.types[representation].kind else { return None; };
+    if fields.len() != abstract_fields.len() { return None; }
+    for (index, field) in abstract_fields.iter().enumerate() {
+        let concrete = fields[index].ty;
+        if field.ty == parameter { return Some(concrete); }
+        let abstract_type = &template.program.types[field.ty];
+        if matches!(abstract_type.kind, ir::TypeKind::Vec { inner } if inner == parameter) {
+            if let ir::TypeKind::Vec { inner } = program.types[concrete].kind { return Some(inner); }
+        }
+        if ir::package_option(abstract_type) == Some(parameter) {
+            return ir::package_option(&program.types[concrete]);
+        }
+    }
+    None
+}
+
+fn type_map(program: &ir::Program, template: &ir::PackageTemplate, arguments: &[usize],
+    representation: usize) -> Result<Vec<usize>, String> {
+    let mut mapping = vec![None; template.program.types.len()];
+    for (position, parameter) in template.parameters.iter().enumerate() {
+        mapping[*parameter] = Some(arguments[position]);
+    }
+    mapping[template.representation] = Some(representation);
+    for index in 0usize..ir::primitives().len() { mapping[index] = Some(index); }
+    for (index, value) in template.program.types.iter().enumerate() {
+        if mapping[index].is_some() { continue; }
+        let mut expected = crate::check::units::mapped_type(value, &mapping)
+            .map_err(|problem| error(&problem.message))?;
+        let pair = ir::tuple_fields(value).is_some_and(|fields: &[ir::Field]|
+            fields.len() == 2usize && fields.iter().all(|field| template.parameters.contains(&field.ty)));
+        if pair {
+            if let ir::TypeKind::Struct { copy, fields, .. } = &mut expected.kind {
+                *copy = fields.iter().all(|field| crate::check::is_copy(&program.types, field.ty));
+            }
+        }
+        let target = if ir::package_ordering(value) {
+            program.types.iter().position(|ty| ir::package_ordering(ty))
+        } else if let Some(payload) = ir::package_option(value) {
+            let actual = mapping[payload];
+            program.types.iter().position(|ty| ir::package_option(ty).is_some_and(|inner| Some(inner) == actual))
+        } else {
+            program.types.iter().position(|ty| ty.kind == expected.kind && (!pair || ir::tuple_fields(ty).is_some()))
+        };
+        mapping[index] = Some(target.ok_or_else(|| error(&format!(
+            "package auxiliary type {} is absent from the concrete program for {}", value.name, template.operation)))?);
+    }
+    Ok(mapping.into_iter().map(|value| value.unwrap()).collect())
+}
+
+fn specialize_function(function: &mut ir::Function, abstract_body: &ir::Function,
+    types: &[usize], files: &[Option<usize>], helper: Option<usize>) -> Result<(), String> {
+    if function.params != abstract_body.params
+        || function.result != types[abstract_body.result] {
+        return Err(error("package specialization changed its declared signature"));
+    }
+    for index in 0usize..function.params {
+        if function.locals[index].ty != types[abstract_body.locals[index].ty]
+            || function.locals[index].mutable != abstract_body.locals[index].mutable {
+            return Err(error("package specialization changed its declared parameter"));
+        }
+    }
+    let mut locals = abstract_body.locals.clone();
+    for at in 0usize..locals.len() { locals[at].ty = types[locals[at].ty]; }
+    let mut body = abstract_body.body.clone();
+    for at in 0usize..body.len() {
+        let row = &mut body[at];
+        if let Some(file) = row.file {
+            let mapped = match files.get(file) {
+                Some(Some(mapped)) => *mapped,
+                _ => return Err(error("package row source is absent from the concrete source map")),
+            };
+            row.file = Some(mapped);
+        }
+        if let ir::Op::Call { function, .. } = &mut row.op {
+            *function = helper.ok_or_else(|| error("package helper has no concrete target"))?;
+        }
+    }
+    // Monomorphization uses the abstract transfer schedule even for a Copy
+    // actual. Its move reads and cleanup rows remain exact correspondence
+    // inputs; this code producer has no authority to admit its output.
+    function.return_source = abstract_body.return_source.clone();
+    function.locals = locals;
+    function.body = body;
+    Ok(())
+}
+
+fn concrete_helper(function: &ir::Function) -> Option<usize> {
+    for row in &function.body {
+        if let ir::Op::Call { function, .. } = row.op { return Some(function); }
+    }
+    None
+}
+
+fn specialize(program: &mut ir::Program, instance: &ir::PackageInstance,
+    template: &ir::PackageTemplate) -> Result<(), String> {
+    let mut files = Vec::new();
+    for path in &template.program.sources {
+        files.push(program.sources.iter().position(|candidate| candidate == path));
+    }
+    let mut helper = None;
+    if template.program.functions.len() >= 2usize {
+        let target = concrete_helper(&program.functions[instance.function])
+            .ok_or_else(|| error("package helper has no concrete target"))?;
+        if target == instance.function { return Err(error("package helper selects its caller")); }
+        let witness = if template.program.functions.len() == 3usize {
+            Some(concrete_helper(&program.functions[target])
+                .ok_or_else(|| error("package helper has no concrete Ord target"))?)
+        } else { None };
+        specialize_function(&mut program.functions[target], &template.program.functions[1usize],
+            &instance.types, &files, witness)?;
+        helper = Some(target);
+    }
+    specialize_function(&mut program.functions[instance.function], &template.program.functions[template.function],
+        &instance.types, &files, helper)
+}
+
+pub(crate) fn instances(name: &str, program: &mut ir::Program, local: &[ir::PackageTemplate],
+    imports: &[Import]) -> Result<Vec<ir::PackageInstance>, String> {
+    let mut result = Vec::new();
+    if local.is_empty() && !imports.iter().any(|import| !import.interface.packages().is_empty()) {
+        return Ok(result);
+    }
+    for index in 0usize..program.functions.len() {
+        let function = &program.functions[index];
+        if function.body.is_empty() { continue; }
+        let mut selected: Option<(usize, usize)> = None;
+        for (imported, import) in imports.iter().enumerate() {
+            let interface = &import.interface;
+            for (at, package) in interface.packages().iter().enumerate() {
+                if !operation(&function.name, &package.template.operation) { continue; }
+                if selected.is_none() || interface.name() == package.owner.as_str() {
+                    selected = Some((imported, at));
+                }
+            }
+        }
+        let (provider, template) = if let Some(template) =
+            local.iter().find(|template| operation(&function.name, &template.operation)) {
+            (name, template)
+        } else if let Some((imported, at)) = selected {
+            let interface = &imports[imported].interface;
+            (interface.name(), &interface.packages()[at].template)
+        } else { continue; };
+        let representation = representation(program, function, &template.family)
+            .ok_or_else(|| error("package operation lacks one concrete family representation"))?;
+        let mut arguments = Vec::new();
+        for parameter in &template.parameters {
+            arguments.push(argument(program, representation, template, *parameter)
+                .ok_or_else(|| error("package operation lacks its concrete owned argument"))?);
+        }
+        let types = type_map(program, template, &arguments, representation)?;
+        let instance = ir::PackageInstance { provider: provider.to_string(), family: template.family.clone(),
+            operation: template.operation.clone(), arguments, representation, function: index, types };
+        specialize(program, &instance, template)?;
+        result.push(instance);
+    }
+    Ok(result)
+}
+
+/// Public use aliases resolve back to the original declaration. Neither alias
+/// spelling nor the facade unit name replaces the admitted original owner.
+pub(crate) fn exports(name: &str, source: &ast::Program, templates: &[ir::PackageTemplate],
+    imports: &[Import]) -> Result<Vec<String>, String> {
+    let mut selected = BTreeSet::new();
+    for template in templates { selected.insert(template.operation.clone()); }
+    if !imports.iter().any(|import| !import.interface.packages().is_empty()) {
+        return Ok(selected.into_iter().collect());
+    }
+    let resolver = crate::resolve::Resolver::new(source)
+        .map_err(|problem: ast::Diagnostic| error(&problem.message))?;
+    let prefix = virtual_prefix(name);
+    for imported in &source.uses {
+        if imported.public == ast::Visibility::Private || imported.type_only
+            || !source.files[imported.span.file].path.starts_with(&prefix) { continue; }
+        for import in imports {
+            for package in import.interface.packages() {
+                let leaf = match package.template.operation.rfind("::") {
+                    Some(at) => &package.template.operation[at + 2usize..],
+                    None => package.template.operation.as_str(),
+                };
+                let written = if imported.glob { leaf } else { imported.alias.as_str() };
+                let path = ast::Path { qualification: None, bindings: Vec::new(), declaration: None,
+                    name: written.to_string(), args: Vec::new() };
+                let resolved = match resolver.value_path(resolver.scope(&imported.module), &path, imported.span) {
+                    Ok(value) => value, Err(_) => continue,
+                };
+                let Some(declaration) = resolved.declaration else { continue; };
+                let ast::Item::Function(function) = source.declarations[declaration].item else { continue; };
+                let original = crate::elaborate::semantic::function_origin(source, function);
+                if original == package.template.operation { selected.insert(original); }
+            }
+        }
+    }
+    Ok(selected.into_iter().collect())
+}

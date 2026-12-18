@@ -1,0 +1,112 @@
+//! Observations of an admitted first-order call with a finite, flat receiver.
+//! Execute normal interpreter work, retaining the borrowed place on both exits.
+use super::*;
+
+pub(crate) enum Argument {
+    Scalar(u64),
+    Receiver(Vec<u64>),
+}
+
+pub(crate) struct Outcome {
+    pub result: Vec<u64>,
+    pub receiver: Vec<u64>,
+    pub failure: Option<RunError>,
+    pub wrote: bool,
+}
+
+fn flat<H: Host>(vm: &Interpreter<'_, H>, cell: Location) -> Result<Vec<u64>, RunError> {
+    match vm.value(cell)? {
+        Value::Bits(word) => Ok(vec![*word]),
+        Value::Unit => Ok(Vec::new()),
+        Value::Aggregate { variant: None, fields } => {
+            let mut words = Vec::new();
+            for field in fields {
+                let Value::Bits(word) = vm.value(*field)? else { return Err(vm.invalid("non-scalar product field")); };
+                words.push(*word);
+            }
+            Ok(words)
+        }
+        _ => Err(vm.invalid("unsupported finite result")),
+    }
+}
+
+// The admission fragment excludes effects, indirect calls, custom destruction
+// and interior mutation. Its only writes through a loan are assign and replace.
+// A move or destruction through the loan is excluded at admission as well.
+// Call results go to frame locals. Storing a result through a loan uses Assign,
+// and stores made inside callees are observed in their own frames.
+fn writes<H: Host>(vm: &Interpreter<'_, H>, frame: &Frame, receiver: Location) -> Result<bool, RunError> {
+    let instruction = &vm.program.functions[frame.function].body[frame.pc];
+    let target = match &instruction.op {
+        Op::Assign { place, .. } => vm.resolve(frame, place)?.cell,
+        Op::Intrinsic { name: ir::IntrinsicOp::Replace, args, .. } => {
+            let arg = vm.local(frame, args[0usize])?;
+            let Value::Reference(reference) = vm.value(arg.cell)? else { return Err(vm.invalid("replace needs a reference")); };
+            vm.reference_access(reference)?.cell
+        }
+        _ => return Ok(false),
+    };
+    Ok(vm.ancestor(receiver, target))
+}
+
+pub(crate) fn invoke(program: &Program, entry: usize, argument: Argument, trace_writes: bool) -> Result<Outcome, RunError> {
+    let mut host: Vec<u8> = Vec::new();
+    let mut flow: Vec<Option<Flow>> = Vec::new();
+    for _ in &program.functions { flow.push(None); }
+    let mut vm = Interpreter {
+        origins: None, program, host: &mut host, runtime: None, cells: Vec::new(), free: Vec::new(),
+        live_cells: 0usize, peak_cells: 0usize, loans: BTreeMap::new(), loans_below: Vec::new(), loan_targets: Vec::new(), next_tag: 0usize,
+        arena_incarnation: 0u64, free_tags: Vec::new(), work: Vec::new(), frames: 0usize, peak_frames: 0usize, flow,
+        texts: BTreeMap::new(), images: BTreeMap::new(), has_seals: program.types.iter().any(|ty| ty.sealed()),
+        authority_operations: Vec::new(),
+        site: Site { function: entry, file: program.functions[entry].file, line: 1usize }, result: None,
+    };
+    let function = &program.functions[entry];
+    let param = function.locals[0usize].ty;
+    let mut receiver = None;
+    let value = match argument {
+        Argument::Scalar(word) => Value::Bits(word),
+        Argument::Receiver(words) => {
+            let (inner, mutable) = vm.reference_type(param)?;
+            let TypeKind::Struct { fields, .. } = &program.types[inner].kind else { return Err(vm.invalid("expected finite product")); };
+            if fields.len() != words.len() { return Err(vm.invalid("wrong finite product arity")); }
+            let mut cells = Vec::new();
+            for (field, word) in fields.iter().zip(words) {
+                let cell = vm.allocate(field.ty, None, false)?;
+                vm.put(cell, Value::Bits(word))?;
+                cells.push(cell);
+            }
+            let cell = vm.allocate(inner, Some(Value::Aggregate { variant: None, fields: cells }), false)?;
+            receiver = Some(cell);
+            let access = Access { callable: Slot::none(), witness: Slot::none(), extent: Span::none(), cell, ty: inner,
+                permissions: Vec::new(), writable: mutable };
+            vm.borrow(&access, inner, mutable)?
+        }
+    };
+    let destination = vm.allocate(function.result, None, false)?;
+    vm.push_frame(entry, vec![(param, value)], ReturnTo::Cell(destination))?;
+    let mut wrote = false;
+    let mut failure = None;
+    while let Some(work) = vm.work.pop() {
+        let outcome = match work {
+            Work::Frame(frame) => {
+                if trace_writes {
+                    if let Some(cell) = receiver { wrote = wrote || writes(&vm, &frame, cell)?; }
+                }
+                vm.step(frame, &mut None)
+            }
+            Work::Drop(drop) => vm.drop_work(drop),
+            Work::Release(cell) => vm.release(cell),
+        };
+        if let Err(problem) = outcome {
+            if matches!(problem.kind, ErrorKind::Trap(code) if code >= 16u64) {
+                failure = Some(problem);
+                break;
+            }
+            return Err(problem);
+        }
+    }
+    let result = if failure.is_none() { flat(&vm, destination)? } else { Vec::new() };
+    let post = match receiver { Some(cell) => flat(&vm, cell)?, None => Vec::new() };
+    Ok(Outcome { result, receiver: post, failure, wrote })
+}

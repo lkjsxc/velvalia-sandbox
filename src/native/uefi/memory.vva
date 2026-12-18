@@ -1,0 +1,545 @@
+//! The M1 page tables and CPL3 transition. Only this unit writes their records.
+use super::{leaves::{out, phase, pic_setup, serial_setup, set_phase, token}, machine::Leaf, platform::Platform, user};
+use crate::diagnostic::Span;
+use crate::x86::*;
+
+const PAGE: i64 = 4096;
+const PML4: i64 = 0x4000;
+const LOW_PDPT: i64 = 0x5000;
+const HIGH_PDPT: i64 = 0x6000;
+const LOW_PD: i64 = 0x7000;
+const HIGH_PD: i64 = 0x8000;
+const KERNEL_PT: i64 = 0x9000; // two adjacent tables
+const USER_PD: i64 = 0xb000;
+const USER_PT: i64 = 0xc000;
+const PROBE_PT: i64 = 0xd000;
+pub(super) const STATE_BYTES: usize = 0xe000;
+pub(super) const POOL_BYTES: usize = 8192;
+const POOL: i64 = (STATE_BYTES + super::STACK_BYTES) as i64;
+
+const IDT: i64 = 0x1000;
+const GDT: i64 = 0x2200;
+const TSS: i64 = 0x2300;
+const GDTR: i64 = 0x2400;
+const IDTR: i64 = 0x2410;
+const RESULT: i64 = 0x2500;
+const KERNEL_SP: i64 = 0x2508;
+const FRAME_STATE: i64 = 0x2510;
+const PAGE_OWNER: i64 = 0x2520;
+const CHILD_OPEN: i64 = 0x2530;
+const PROVIDER_OPEN: i64 = 0x2538;
+const IRQ_STACK_TOP: i64 = 0x4000;
+const KCODE: u64 = 8;
+const KDATA: u64 = 16;
+const UDATA: u64 = 27;
+const UCODE: u64 = 35;
+const TSS_SELECTOR: u64 = 40;
+const NX: u64 = 1u64 << 63;
+const TIMER: u8 = 32;
+
+fn store(a: &mut Assembler, offset: i64, value: u64) {
+    a.immediate(A, value);
+    a.store(CONTEXT, offset, A);
+}
+
+fn require(a: &mut Assembler, reg: u8, expected: u64, fail: usize) {
+    a.immediate(A, expected);
+    a.compare(reg, A);
+    a.condition(5, fail);
+}
+
+fn table(a: &mut Assembler, at: i64, target: i64, flags: i64) {
+    a.lea(A, CONTEXT, target + flags);
+    a.store(CONTEXT, at, A);
+}
+
+fn setup_pages(a: &mut Assembler, text: usize, user_image: usize, fail: usize) {
+    // OVMF loads the complete image contiguously, at identity addresses below
+    // 1 GiB. The two consecutive kernel PTs cover a span of less than 2 MiB.
+    a.address(R8, text);
+    a.immediate(A, 0x20_0000);
+    a.compare(R8, A);
+    a.condition(2, fail);
+    a.lea(R9, CONTEXT, POOL + POOL_BYTES as i64);
+    a.immediate(A, 0x4000_0000);
+    a.compare(R9, A);
+    a.condition(3, fail);
+    a.mov(A, R8);
+    a.immediate(R11, 4095);
+    a.rr(0x21, A, R11, true);
+    a.condition(5, fail);
+
+    a.address(R10, user_image);
+    a.mov(SI, R10);
+    a.lea(DI, CONTEXT, POOL);
+    a.immediate(C, 512);
+    a.raw(&[0xf3, 0x48, 0xa5]); // rep movsq; image is one immutable padded page
+
+    table(a, PML4, LOW_PDPT, 7);
+    table(a, PML4 + 256 * 8, HIGH_PDPT, 3);
+    table(a, LOW_PDPT, LOW_PD, 3);
+    table(a, LOW_PDPT + 8, USER_PD, 7);
+    table(a, HIGH_PDPT, HIGH_PD, 3);
+    table(a, USER_PD, USER_PT, 7);
+    table(a, HIGH_PD, PROBE_PT, 3);
+    a.lea(A, CONTEXT, PML4 + 1);
+    a.immediate(R11, NX);
+    a.rr(0x09, A, R11, true);
+    a.store(CONTEXT, PROBE_PT, A);
+
+    a.lea(R9, CONTEXT, POOL); // the pool has no kernel PTE in either half
+    a.mov(C, R8);
+    a.shift(C, 5, 21);
+    a.shift(C, 4, 3);
+    a.lea(D, CONTEXT, LOW_PD);
+    a.rr(0x01, D, C, true);
+    a.lea(SI, CONTEXT, HIGH_PD);
+    a.rr(0x01, SI, C, true);
+    a.lea(A, CONTEXT, KERNEL_PT + 3);
+    a.store(D, 0, A);
+    a.store(SI, 0, A);
+    a.lea(A, A, PAGE);
+    a.store(D, 8, A);
+    a.store(SI, 8, A);
+
+    a.mov(C, R8);
+    a.shift(C, 5, 21);
+    a.shift(C, 4, 21);
+    a.lea(D, CONTEXT, KERNEL_PT);
+    let page = a.label();
+    let store_pte = a.label();
+    let nonexec = a.label();
+    a.bind(page);
+    a.lea(A, R8, 1);
+    a.compare(R8, R10);
+    a.condition(2, store_pte);
+    a.compare(R8, CONTEXT);
+    a.condition(2, nonexec);
+    a.lea(A, A, 2); // writable data, including stack
+    a.bind(nonexec);
+    a.immediate(R11, NX); // embedded read-only image and writable data are NX
+    a.rr(0x09, A, R11, true);
+    a.bind(store_pte);
+    a.mov(SI, R8);
+    a.rr(0x29, SI, C, true);
+    a.shift(SI, 5, 9); // one eight-byte PTE per 4096 bytes
+    a.rr(0x01, SI, D, true);
+    a.store(SI, 0, A);
+    a.lea(R8, R8, PAGE);
+    a.compare(R8, R9);
+    a.condition(2, page);
+
+    a.immediate(C, 0xc000_0080);
+    a.raw(&[0x0f, 0x32]); // rdmsr EFER
+    a.immediate(R11, 1 << 11);
+    a.rr(0x09, A, R11, false);
+    a.raw(&[0x0f, 0x30]); // wrmsr EFER.NXE
+    a.raw(&[0x0f, 0x20, 0xc0]); // mov rax, cr0
+    a.immediate(R11, 1 << 16);
+    a.rr(0x09, A, R11, true);
+    a.raw(&[0x0f, 0x22, 0xc0]); // mov cr0, rax (WP)
+    a.raw(&[0x0f, 0x20, 0xe0]); // mov rax, cr4
+    a.immediate(R11, 1 << 12);
+    a.rr(0x85, A, R11, true);
+    a.condition(5, fail); // four-level paging
+    a.immediate(R11, !(1u64 << 7));
+    a.rr(0x21, A, R11, true);
+    a.raw(&[0x0f, 0x22, 0xe0]); // clear PGE, retiring firmware global translations
+    a.lea(A, CONTEXT, PML4);
+    a.raw(&[0x0f, 0x22, 0xd8]); // mov cr3, rax
+}
+
+fn descriptor_register(a: &mut Assembler, at: i64, record: i64, limit: u64, opcode: u8) {
+    a.immediate(A, limit);
+    a.store_width(CONTEXT, at, A, 2);
+    a.lea(A, CONTEXT, record);
+    a.store(CONTEXT, at + 2, A);
+    a.system_memory(opcode, CONTEXT, at);
+}
+
+fn setup_segments(a: &mut Assembler) {
+    store(a, GDT + 8, 0x00af_9a00_0000_ffff);
+    store(a, GDT + 16, 0x00cf_9200_0000_ffff);
+    store(a, GDT + 24, 0x00cf_f200_0000_ffff);
+    store(a, GDT + 32, 0x00af_fa00_0000_ffff);
+    a.lea(A, CONTEXT, TSS);
+    a.mov(R11, A);
+    a.immediate(D, 0xff_ffff);
+    a.rr(0x21, A, D, true);
+    a.shift(A, 4, 16);
+    a.shift(R11, 5, 24);
+    a.shift(R11, 4, 56);
+    a.rr(0x09, A, R11, true);
+    a.immediate(R11, (0x89u64 << 40) | 103);
+    a.rr(0x09, A, R11, true);
+    a.store(CONTEXT, GDT + 40, A);
+    // The TSS is below 1 GiB, so the high base word stays zero-filled.
+    a.lea(A, CONTEXT, IRQ_STACK_TOP);
+    a.store(CONTEXT, TSS + 4, A);
+    a.immediate(A, 104);
+    a.store_width(CONTEXT, TSS + 102, A, 2); // no user I/O bitmap
+    descriptor_register(a, GDTR, GDT, 55, 2);
+    let ready = a.label();
+    a.immediate(A, KCODE);
+    a.veneer_push(A);
+    a.address(A, ready);
+    a.veneer_push(A);
+    a.raw(&[0x48, 0xcb]); // retfq
+    a.bind(ready);
+    a.immediate(A, KDATA);
+    a.raw(&[0x8e, 0xd0, 0x8e, 0xd8, 0x8e, 0xc0]); // SS, DS, ES = AX
+    a.immediate(A, TSS_SELECTOR);
+    a.raw(&[0x0f, 0x00, 0xd8]); // ltr ax
+}
+
+fn gate(a: &mut Assembler, vector: u8, target: usize, user: bool) {
+    let offset = IDT + 16 * vector as i64;
+    a.address(R11, target);
+    a.store_width(CONTEXT, offset, R11, 2);
+    a.immediate(A, KCODE);
+    a.store_width(CONTEXT, offset + 2, A, 2);
+    a.immediate(A, if user { 0xee00 } else { 0x8e00 });
+    a.store_width(CONTEXT, offset + 4, A, 2);
+    a.shift(R11, 5, 16);
+    a.store_width(CONTEXT, offset + 6, R11, 2);
+    a.shift(R11, 5, 16);
+    a.store_width(CONTEXT, offset + 8, R11, 4);
+}
+
+fn init(a: &mut Assembler, p: Platform, site: Span, text: usize, user_image: usize, fail: usize) -> usize {
+    phase(a, 3, fail);
+    token(a, SI, 2, fail);
+    crate::native::stack_available(a, p, 16, site);
+    a.store(CONTEXT, RESULT, DI);
+    setup_pages(a, text, user_image, fail);
+    setup_segments(a);
+    let exit = a.label();
+    let trap = a.label();
+    let page_fault = a.label();
+    let deadline = a.label();
+    for (vector, handler) in [(user::EXIT, exit), (user::TRAP, trap), (14, page_fault), (TIMER, deadline)] {
+        gate(a, vector, handler, vector == user::EXIT || vector == user::TRAP);
+    }
+    descriptor_register(a, IDTR, IDT, 4095, 3);
+    serial_setup(a);
+    pic_setup(a);
+    set_phase(a, 4);
+    store(a, CHILD_OPEN, 1);
+    store(a, PROVIDER_OPEN, 1);
+    a.load(DI, CONTEXT, RESULT);
+    for (offset, value) in [(0, 3), (8, 5), (16, 6), (24, 7)] {
+        a.immediate(A, value);
+        a.store(DI, offset, A);
+    }
+    a.ret();
+
+    let veneer_start = a.bytes.len();
+    let event = a.label();
+    a.bind(exit);
+    a.immediate(R8, 0);
+    a.immediate(FILE, 0);
+    a.immediate(LINE, 0);
+    a.jump(event);
+    a.bind(trap);
+    a.immediate(R8, 2);
+    a.jump(event);
+    a.bind(page_fault);
+    // Do not mistake a kernel-mode page fault for an event from the child.
+    a.load(R11, SP, 16);
+    a.immediate(D, 3);
+    a.rr(0x21, R11, D, true);
+    let child_fault = a.label();
+    a.condition(5, child_fault);
+    a.address(CONTEXT, p.context);
+    a.immediate(A, 14);
+    a.immediate(FILE, site.file as u64);
+    a.immediate(LINE, site.line as u64);
+    a.jump(p.trap);
+    a.bind(child_fault);
+    a.load(A, SP, 0); // hardware error word precedes RIP and CS
+    a.immediate(R8, 1);
+    a.jump(event);
+    a.bind(deadline);
+    out(a, 0x20, 0x20);
+    a.immediate(R8, 3);
+    a.immediate(A, 0);
+    a.immediate(FILE, 0);
+    a.immediate(LINE, 0);
+    a.bind(event);
+    a.raw(&[0xfc]); // CLD before returning to checked code
+    a.address(CONTEXT, p.context);
+    a.load(DI, CONTEXT, RESULT);
+    a.store(DI, 0, R8);
+    a.store(DI, 8, A);
+    a.store(DI, 16, FILE);
+    a.store(DI, 24, LINE);
+    out(a, 0x21, 0xff);
+    a.veneer_load_sp(KERNEL_SP);
+    for reg in [R15, R14, R13, R12, BP, B] { a.veneer_pop(reg); }
+    a.ret();
+    a.bytes.len() - veneer_start
+}
+
+fn live(a: &mut Assembler, reg: u8, value: u64, flag: i64, fail: usize) {
+    phase(a, 4, fail);
+    token(a, reg, value, fail);
+    a.load(R11, CONTEXT, flag);
+    require(a, R11, 1, fail);
+}
+
+fn frame_state(a: &mut Assembler, frame: u8, fail: usize) {
+    // R10 = &frame_state[frame - 1]. Only indexes 1 and 2 are minted.
+    a.lea(R10, frame, -1);
+    a.immediate(A, 1);
+    a.compare(R10, A);
+    a.condition(7, fail);
+    a.shift(R10, 4, 3);
+    a.lea(R10, R10, FRAME_STATE);
+    a.rr(0x01, R10, CONTEXT, true);
+    a.load(R11, R10, 0);
+    require(a, R11, 1, fail);
+}
+
+fn page(a: &mut Assembler, refused: usize) {
+    // D is the checked user address. R8 points at the PTE and SI at its owner.
+    a.immediate(A, user::CODE);
+    a.compare(D, A);
+    let first = a.label();
+    let found = a.label();
+    a.condition(4, first);
+    a.immediate(A, user::STACK);
+    a.compare(D, A);
+    a.condition(5, refused);
+    a.lea(R8, CONTEXT, USER_PT + 8);
+    a.lea(SI, CONTEXT, PAGE_OWNER + 8);
+    a.jump(found);
+    a.bind(first);
+    a.lea(R8, CONTEXT, USER_PT);
+    a.lea(SI, CONTEXT, PAGE_OWNER);
+    a.bind(found);
+}
+
+fn take(a: &mut Assembler, fail: usize) {
+    live(a, SI, 5, PROVIDER_OPEN, fail);
+    let take = a.label();
+    a.lea(R10, CONTEXT, FRAME_STATE);
+    a.immediate(R8, 1);
+    a.load(A, R10, 0);
+    a.test(A, true);
+    a.condition(4, take);
+    a.lea(R10, R10, 8);
+    a.immediate(R8, 2);
+    a.load(A, R10, 0);
+    a.test(A, true);
+    a.condition(4, take);
+    a.immediate(A, 0);
+    a.store(DI, 0, A);
+    a.ret();
+    a.bind(take);
+    a.immediate(A, 1);
+    a.store(R10, 0, A);
+    a.store(DI, 0, A); // Some
+    a.store(DI, 8, R8);
+    a.ret();
+}
+
+fn map(a: &mut Assembler, fail: usize) {
+    live(a, SI, 6, CHILD_OPEN, fail);
+    a.load(R9, R8, 0);
+    frame_state(a, R9, fail);
+    let refused = a.label();
+    page(a, refused);
+    a.load(A, SI, 0);
+    a.test(A, true);
+    a.condition(5, refused);
+    // The image frame is RX and the data frame is RW/NX, in either user slot.
+    a.compare(C, R9);
+    a.condition(5, refused);
+    a.lea(A, CONTEXT, POOL + 5);
+    let commit = a.label();
+    a.immediate(R11, 1);
+    a.compare(R9, R11);
+    a.condition(4, commit);
+    a.lea(A, A, PAGE + 2);
+    a.immediate(R11, NX);
+    a.rr(0x09, A, R11, true);
+    a.bind(commit);
+    a.store(R8, 0, A);
+    a.store(SI, 0, R9);
+    a.immediate(A, 2);
+    a.store(R10, 0, A);
+    a.immediate(A, 0);
+    a.store(DI, 0, A); // Ok(())
+    a.ret();
+    a.bind(refused);
+    a.immediate(A, 1);
+    a.store(DI, 0, A); // Err(input_frame); no PTE or ownership mutation
+    a.store(DI, 8, R9);
+    a.ret();
+}
+
+fn unmap(a: &mut Assembler, fail: usize) {
+    live(a, SI, 6, CHILD_OPEN, fail);
+    let absent = a.label();
+    page(a, absent);
+    a.load(R9, SI, 0);
+    a.test(R9, true);
+    a.condition(4, absent);
+    let retire = a.label();
+    a.immediate(A, 2);
+    a.compare(R9, A);
+    a.condition(5, retire);
+    a.mov(R11, DI);
+    a.mov(DI, D);
+    a.immediate(C, 512);
+    a.immediate(A, 0);
+    a.raw(&[0xf3, 0x48, 0xab]); // clear the mapped RW frame, before retiring it
+    a.mov(DI, R11);
+    a.bind(retire);
+    a.immediate(A, 0);
+    a.store(R8, 0, A);
+    a.system_memory(7, D, 0); // invlpg [rdx]
+    a.store(SI, 0, A);
+    a.lea(R10, R9, -1);
+    a.shift(R10, 4, 3);
+    a.rr(0x01, R10, CONTEXT, true);
+    a.immediate(A, 1);
+    a.store(R10, FRAME_STATE, A);
+    a.store(DI, 0, A);
+    a.store(DI, 8, R9);
+    a.ret();
+    a.bind(absent);
+    a.immediate(A, 0);
+    a.store(DI, 0, A);
+    a.ret();
+}
+
+fn run(a: &mut Assembler, p: Platform, site: Span, fail: usize) {
+    live(a, SI, 7, CHILD_OPEN, fail);
+    token(a, D, 6, fail);
+    a.immediate(A, 0);
+    for offset in [8, 16, 24] { a.store(DI, offset, A); }
+    let unmapped = a.label();
+    let immediate = a.label();
+    a.load(R11, CONTEXT, PAGE_OWNER);
+    require(a, R11, 1, unmapped);
+    a.load(R11, CONTEXT, PAGE_OWNER + 8);
+    require(a, R11, 2, unmapped);
+    a.test(C, true);
+    a.condition(4, immediate);
+
+    crate::native::stack_available(a, p, 88, site);
+    for reg in [B, BP, R12, R13, R14, R15] { a.veneer_push(reg); }
+    a.store(CONTEXT, KERNEL_SP, SP);
+    a.store(CONTEXT, RESULT, DI);
+    pic_setup(a); // retire a pending edge from the preceding invocation
+    out(a, 0x43, 0x30); // PIT single-shot deadline in PIT ticks
+    a.immediate(D, 0x40);
+    a.mov(A, C);
+    a.raw(&[0xee]);
+    a.shift(A, 5, 8);
+    a.raw(&[0xee]);
+    out(a, 0x21, 0xfe);
+    for value in [UDATA, user::STACK_TOP, 0x202, UCODE, user::CODE] {
+        a.immediate(A, value);
+        a.veneer_push(A);
+    }
+    a.immediate(A, UDATA);
+    a.raw(&[0x8e, 0xd8, 0x8e, 0xc0]); // user DS and ES
+    for reg in [A, B, C, D, SI, DI, BP, R8, R9, R10, R11, R12, R13, R14, R15] {
+        a.veneer_clear(reg);
+    }
+    a.raw(&[0x48, 0xcf]); // iretq enables IF only on the user side
+
+    a.bind(immediate);
+    a.immediate(A, 3);
+    a.store(DI, 0, A);
+    a.ret();
+    a.bind(unmapped);
+    a.immediate(A, 4);
+    a.store(DI, 0, A);
+    a.ret();
+}
+
+pub(super) fn emit(a: &mut Assembler, p: Platform, label: usize, leaf: Leaf, site: Span, text: usize, user: usize) -> usize {
+    a.bind(label);
+    let fail = a.label();
+    let veneers = if leaf == Leaf::Memory {
+        init(a, p, site, text, user, fail)
+    } else {
+        match leaf {
+            Leaf::TakeFrame => take(a, fail),
+            Leaf::ReleaseFrame => {
+                live(a, DI, 5, PROVIDER_OPEN, fail);
+                a.load(R9, SI, 0);
+                frame_state(a, R9, fail);
+                a.immediate(A, 0);
+                a.store(R10, 0, A);
+                a.ret();
+            }
+            Leaf::Map => map(a, fail),
+            Leaf::Unmap => unmap(a, fail),
+            Leaf::Run => run(a, p, site, fail),
+            Leaf::CloseChild => {
+                live(a, DI, 6, CHILD_OPEN, fail);
+                for field in [PAGE_OWNER, PAGE_OWNER + 8] {
+                    a.load(R11, CONTEXT, field);
+                    require(a, R11, 0, fail);
+                }
+                store(a, CHILD_OPEN, 0);
+                a.ret();
+            }
+            Leaf::FinishFrames => {
+                live(a, DI, 5, PROVIDER_OPEN, fail);
+                for field in [CHILD_OPEN, FRAME_STATE, FRAME_STATE + 8] {
+                    a.load(R11, CONTEXT, field);
+                    require(a, R11, 0, fail);
+                }
+                store(a, PROVIDER_OPEN, 0);
+                a.ret();
+            }
+            _ => unreachable!(),
+        }
+        0
+    };
+    a.bind(fail);
+    a.immediate(A, 0);
+    a.immediate(FILE, site.file as u64);
+    a.immediate(LINE, site.line as u64);
+    a.jump(p.trap);
+    veneers
+}
+
+pub(super) fn serial_trap(a: &mut Assembler) {
+    a.veneer_lea_sp(CONTEXT, IRQ_STACK_TOP);
+    a.mov(R8, A);
+    serial_setup(a);
+    a.immediate(SI, b'K' as u64);
+    let send = a.label();
+    let after_marker = a.label();
+    a.call(send);
+    a.jump(after_marker);
+    a.bind(send);
+    let poll = a.label();
+    a.bind(poll);
+    a.immediate(D, 0x3fd);
+    a.raw(&[0xec, 0xa8, 0x20]);
+    a.condition(4, poll);
+    a.immediate(D, 0x3f8);
+    a.mov(A, SI);
+    a.raw(&[0xee]);
+    a.ret();
+    a.bind(after_marker);
+    for reg in [R8, FILE, LINE] {
+        a.mov(SI, reg);
+        a.immediate(C, 8);
+        let byte = a.label();
+        a.bind(byte);
+        a.call(send);
+        a.shift(SI, 5, 8);
+        a.lea(C, C, -1);
+        a.test(C, true);
+        a.condition(5, byte);
+    }
+    a.mov(A, R8);
+}

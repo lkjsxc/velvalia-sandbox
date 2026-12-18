@@ -1,0 +1,3800 @@
+//! Global source rules for coherence and finite generic instantiation.
+//! The executable IR checker still checks concrete function and witness types.
+mod bound_solver;
+mod signature_bounds;
+mod operator_domains;
+mod associated_bindings;
+mod type_families;
+pub(crate) mod defaults;
+mod const_functions;
+pub(crate) use const_functions::const_data_constructor;
+pub(crate) mod const_arguments;
+pub(crate) mod dimensions;
+mod sized_bounds;
+pub(crate) mod dyn_traits;
+pub(crate) use sized_bounds::{parameter_requires_sized, parameter_may_be_linear, associated_requires_sized};
+mod lifetime_predicates;
+pub(crate) mod trait_regions;
+pub(crate) mod type_outlives;
+pub(crate) mod phantom;
+use crate::ast::*;
+use crate::ast::walk::type_children;
+use crate::names::qualified;
+pub(crate) use bound_solver::{BoundContext, BoundSolver, BoundStep};
+pub(crate) use associated_bindings::associated_binding_owner;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Term {
+    Unknown,
+    Variable(usize),
+    ConstantVariable(usize),
+    Constant(usize),
+    Named(String, Vec<usize>),
+    DeclaredTrait(usize, Vec<usize>),
+}
+
+fn push(terms: &mut Vec<Term>, term: Term) -> usize {
+    let n = terms.len();
+    terms.push(term);
+    n
+}
+fn projection_name(member: &str) -> String {
+    format!("$projection:{member}")
+}
+
+fn qualified_trait_index(source: &Program, qualification: &QualifiedPath) -> Option<usize> {
+    let Type::Path(path) = &source.types[qualification.trait_ty?].kind else { return None; };
+    match bound_identity(source, path) {
+        TraitIdentity::Declared(index) => Some(index),
+        _ => None,
+    }
+}
+
+fn self_projection_key(source: &Program, path: &Path) -> Option<String> {
+    let qualification = path.qualification.as_ref()?;
+    let Type::Path(receiver) = &source.types[qualification.receiver].kind else { return None; };
+    if receiver.qualification.is_some() || receiver.declaration.is_some()
+        || !receiver.args.is_empty() || receiver.name != "Self" || !path.args.is_empty() {
+        return None;
+    }
+    let index = qualified_trait_index(source, qualification)?;
+    Some(format!("$self-projection:{index}:{}", path.name))
+}
+
+fn complete_trait_terms(source: &Program, owner: usize, receiver: usize,
+    arguments: &mut Vec<usize>, terms: &mut Vec<Term>) {
+    let parameters = &source.traits[owner].generics;
+    if arguments.len() >= parameters.len() { return; }
+    let mut environment = BTreeMap::new();
+    environment.insert("Self".to_string(), receiver);
+    let written = arguments.len();
+    for (position, parameter) in parameters.iter().enumerate() {
+        let value = if position < written { arguments[position] }
+        else if let Some(default) = parameter.default {
+            let value = type_term(source, default, &environment, terms);
+            arguments.push(value);
+            value
+        } else { return; };
+        environment.insert(parameter.name.clone(), value);
+    }
+}
+
+fn bound_type(source: &Program, id: TypeId, receiver: usize, env: &BTreeMap<String, usize>,
+    terms: &mut Vec<Term>) -> Result<usize, Diagnostic> {
+    let mut environment = env.clone();
+    environment.insert("$bound-self".to_string(), receiver);
+    signature_type(source, id, &environment, terms)
+}
+
+fn type_term(
+    source: &Program,
+    id: TypeId,
+    env: &BTreeMap<String, usize>,
+    terms: &mut Vec<Term>,
+) -> usize {
+    let mut done: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut work = vec![(id, false)];
+    while let Some((ty, ready)) = work.pop() {
+        if done.contains_key(&ty) {
+            continue;
+        }
+        if !ready {
+            if let Some(text) = source.constant_arguments.get(&ty) {
+                let value = match crate::generics::const_arguments::literal(text) {
+                    Some(value) => push(terms, Term::Constant(value)),
+                    None => 0usize,
+                };
+                done.insert(ty, value);
+                continue;
+            }
+            if source.impl_traits.get(&ty).is_some_and(|form| form.result.is_some()) {
+                let mut captures = Vec::new();
+                for value in env.values() { captures.push(*value); }
+                let value = push(terms, Term::Named(format!("$opaque:{ty}"), captures));
+                done.insert(ty, value);
+                continue;
+            }
+            if let Type::Path(p) = &source.types[ty].kind {
+                if p.qualification.is_none() && p.declaration.is_none() && p.args.is_empty() && p.bindings.is_empty() {
+                    if let Some(value) = env.get(&p.name) {
+                        done.insert(ty, *value);
+                        continue;
+                    }
+                }
+            }
+            work.push((ty, true));
+            let kids = type_children(source, ty);
+            let mut i = kids.len();
+            while i > 0 {
+                i -= 1;
+                work.push((kids[i], false));
+            }
+            continue;
+        }
+        let kids = type_children(source, ty);
+        let mut values = Vec::new();
+        for child in kids {
+            values.push(*done.get(&child).unwrap());
+        }
+        if let Type::Path(path) = &source.types[ty].kind {
+            if let Some(value) = type_families::apply(source, path, &values, env, terms) {
+                done.insert(ty, value); continue;
+            }
+        }
+        if let Type::Path(path) = &source.types[ty].kind {
+            if path.qualification.is_some() && values.len() >= 2usize {
+                if let Term::DeclaredTrait(owner, mut arguments) = terms[values[1]].clone() {
+                    let written = arguments.len();
+                    complete_trait_terms(source, owner, values[0], &mut arguments, terms);
+                    if arguments.len() != written {
+                        values[1] = push(terms, Term::DeclaredTrait(owner, arguments));
+                    }
+                }
+            }
+        }
+        // A concrete spelling of the current receiver uses the same recorded
+        // implementation equation as Self. Only structural receiver equality
+        // and the exact declared trait/member key permit this substitution.
+        if let Type::Path(path) = &source.types[ty].kind {
+            if let (Some(qualification), Some(self_ty)) = (&path.qualification, env.get(&"Self".to_string())) {
+                if path.args.is_empty() && equivalent(terms, values[0], *self_ty) {
+                    if let Some(owner) = qualified_trait_index(source, qualification) {
+                        let key = format!("$self-projection:{owner}:{}", path.name);
+                        let selected = env.get(&format!("$self-trait:{owner}"));
+                        if selected.is_some_and(|selected| values.len() >= 2usize && equivalent(terms, values[1], *selected)) {
+                            if let Some(value) = env.get(&key) {
+                                done.insert(ty, *value);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let term = match &source.types[ty].kind {
+            Type::Infer => Term::Unknown,
+            Type::Never => Term::Named("!".to_string(), values),
+            Type::Path(p) => {
+                if p.qualification.is_some() {
+                    Term::Named(projection_name(&p.name), values)
+                } else if !p.bindings.is_empty() {
+                    let mut args = values[..p.args.len()].to_vec();
+                    let base = match bound_identity(source, p) {
+                        TraitIdentity::Declared(index) => {
+                            if let Some(receiver) = env.get(&"$bound-self".to_string()).or_else(|| env.get(&"Self".to_string())) {
+                                complete_trait_terms(source, index, *receiver, &mut args, terms);
+                            }
+                            Term::DeclaredTrait(index, args)
+                        }
+                        _ => Term::Named(p.name.clone(), args),
+                    };
+                    let base = push(terms, base);
+                    let mut constraints = vec![base];
+                    for (index, binding) in p.bindings.iter().enumerate() {
+                        let self_ty = env.get(&"$bound-self".to_string()).copied()
+                            .or_else(|| env.get(&"Self".to_string()).copied())
+                            .unwrap_or_else(|| push(terms, Term::Unknown));
+                        let trait_term = member_owner_term(source, base, self_ty, &binding.name, terms)
+                            .unwrap_or_else(|| push(terms, Term::Unknown));
+                        let member = push(terms, Term::Named(format!("$associated-member:{}", binding.name), Vec::new()));
+                        constraints.push(push(terms, Term::Named("$associated-equality".to_string(),
+                            vec![trait_term, member, values[p.args.len() + index]])));
+                    }
+                    Term::Named("$associated-bound".to_string(), constraints)
+                } else if source.resolved && p.declaration.is_none() && p.name == "str" && p.args.is_empty() {
+                    // A resolved primitive and a user nominal named str are distinct.
+                    Term::Named("$primitive:str".to_string(), values)
+                } else if p.name.starts_with('\'') {
+                    Term::Named("lifetime".to_string(), values)
+                } else if let TraitIdentity::Declared(declaration) = bound_identity(source, p) {
+                    if let Some(regional) = trait_regions::argument(source, p) {
+                        let argument = values[regional.position];
+                        values[regional.position] = push(terms, Term::Named(trait_regions::key(&regional.region), vec![argument]));
+                    }
+                    if ty == id {
+                        if let Some(receiver) = env.get(&"$bound-self".to_string()).or_else(|| env.get(&"Self".to_string())) {
+                            complete_trait_terms(source, declaration, *receiver, &mut values, terms);
+                        }
+                    }
+                    Term::DeclaredTrait(declaration, values)
+                } else {
+                    Term::Named(p.name.clone(), values)
+                }
+            }
+            Type::Ref { mutable, .. } => {
+                Term::Named(if *mutable { "&mut" } else { "&" }.to_string(), values)
+            }
+            Type::Dyn(_) => Term::Named("$dyn".to_string(), values),
+            Type::Slice(_) => Term::Named("[]".to_string(), values),
+            Type::Array { len, .. } => {
+                let length = dimensions::term(len, env, terms);
+                values.push(length);
+                Term::Named("$array".to_string(), values)
+            }
+            Type::Tuple(_) => Term::Named("tuple".to_string(), values),
+            Type::Function { authority, .. } => Term::Named(callable_term_name(authority), values),
+        };
+        let value = push(terms, term);
+        done.insert(ty, value);
+    }
+    *done.get(&id).unwrap()
+}
+
+fn callable_term_name(operations: &[String]) -> String {
+    let mut names = BTreeSet::<String>::new();
+    for operation in operations { names.insert(operation.clone()); }
+    let mut name = "fn[".to_string();
+    let mut first = true;
+    for operation in names {
+        if !first { name.push(','); }
+        first = false;
+        name.push_str(&operation);
+    }
+    name.push(']');
+    name
+}
+
+fn plain_trait_term(terms: &[Term], bound: usize) -> usize {
+    if let Term::Named(name, children) = &terms[bound] {
+        if name == "$associated-bound" && !children.is_empty() { return children[0]; }
+    }
+    bound
+}
+
+fn member_owner_term(source: &Program, first: usize, receiver: usize, member: &str,
+    terms: &mut Vec<Term>) -> Option<usize> {
+    let mut pending = vec![first];
+    let mut seen: Vec<usize> = Vec::new();
+    let mut selected = None;
+    while let Some(bound) = pending.pop() {
+        let bound = plain_trait_term(terms, bound);
+        if seen.iter().any(|previous| equivalent(terms, *previous, bound)) { continue; }
+        seen.push(bound);
+        let Term::DeclaredTrait(index, arguments) = terms[bound].clone() else { continue; };
+        let declaration = &source.traits[index];
+        if declaration.generics.len() != arguments.len() { continue; }
+        if declaration.associated.iter().any(|item| item.name == member) {
+            if selected.is_some() { return None; }
+            selected = Some(bound);
+        }
+        let mut environment = BTreeMap::new();
+        environment.insert("Self".to_string(), receiver);
+        for position in 0..arguments.len() { environment.insert(declaration.generics[position].name.clone(), arguments[position]); }
+        for parent in &declaration.bounds { pending.push(type_term(source, *parent, &environment, terms)); }
+    }
+    selected
+}
+
+// Both declaration spellings introduce a supertrait of this exact Self.
+pub(crate) fn self_supertraits(source: &Program, index: usize) -> Vec<TypeId> {
+    let declaration = &source.traits[index];
+    let mut bounds = declaration.bounds.clone();
+    for predicate in &declaration.predicates {
+        let Type::Path(path) = &source.types[predicate.target].kind else { continue; };
+        if path.qualification.is_none() && path.declaration.is_none()
+            && path.name == "Self" && path.args.is_empty() && path.bindings.is_empty() {
+            bounds.extend_from_slice(&predicate.bounds);
+        }
+    }
+    bounds
+}
+
+// Resolve declaration reachability before evaluating parent arguments. Otherwise
+// B<Self::T> can recursively search B while T is declared only by another parent.
+pub(crate) fn self_member_reachable(source: &Program, first: usize, member: &str) -> bool {
+    let mut pending = vec![first];
+    let mut seen = BTreeSet::new();
+    while let Some(owner) = pending.pop() {
+        if !seen.insert(owner) { continue; }
+        for item in &source.traits[owner].associated { if item.name.as_str() == member { return true; } }
+        for bound in self_supertraits(source, owner) {
+            let Type::Path(path) = &source.types[bound].kind else { continue; };
+            if let Some(parent) = bound_identity(source, path).declaration() { pending.push(parent); }
+        }
+    }
+    false
+}
+
+fn self_trait_terms(source: &Program, first: usize, receiver: usize, member: &str,
+    base: &BTreeMap<String, usize>, terms: &mut Vec<Term>) -> Result<Vec<usize>, Diagnostic> {
+    let ancestors: Vec<usize> = Vec::new();
+    let mut pending = vec![(first, ancestors)];
+    let mut seen: Vec<usize> = Vec::new();
+    while let Some((bound, mut ancestors)) = pending.pop() {
+        let bound = plain_trait_term(terms, bound);
+        if seen.iter().any(|previous| equivalent(terms, *previous, bound)) { continue; }
+        seen.push(bound);
+        let Term::DeclaredTrait(index, arguments) = terms[bound].clone() else { continue; };
+        let declaration = &source.traits[index];
+        if declaration.generics.len() != arguments.len() { continue; }
+        // A recursive where predicate adds no new declaring trait after this
+        // branch revisits it. Retain the distinct application for ambiguity.
+        if ancestors.contains(&index) { continue; }
+        ancestors.push(index);
+        let mut environment = BTreeMap::new();
+        environment.insert("Self".to_string(), receiver);
+        environment.insert("$self-owner".to_string(), bound);
+        for (key, value) in base {
+            if key.as_str().starts_with("$self-trait:") || key.as_str().starts_with("$self-projection:")
+                || key.as_str().starts_with("$self-lookup:") { environment.insert(key.clone(), *value); }
+        }
+        for position in 0..arguments.len() { environment.insert(declaration.generics[position].name.clone(), arguments[position]); }
+        // Parent arguments use this declaration's lexical Self, not a child's
+        // unqualified aliases. Reuse only an equation for this exact application.
+        for item in &declaration.associated {
+            let mut value = None;
+            if base.get(&format!("$self-trait:{index}")).is_some_and(|previous| equivalent(terms, *previous, bound)) {
+                value = base.get(&format!("$self-projection:{index}:{}", item.name)).copied();
+            }
+            let value = value.unwrap_or_else(|| push(terms, Term::Named(projection_name(item.name.as_str()), vec![receiver, bound])));
+            environment.insert(format!("Self::{}", item.name), value);
+        }
+        for parent in self_supertraits(source, index) {
+            if !member.is_empty() {
+                let Type::Path(path) = &source.types[parent].kind else { continue; };
+                let Some(owner) = bound_identity(source, path).declaration() else { continue; };
+                if !self_member_reachable(source, owner, member) { continue; }
+            }
+            let bound = signature_type(source, parent, &environment, terms)?;
+            pending.push((bound, ancestors.clone()));
+        }
+    }
+    Ok(seen)
+}
+
+// Self uses its enclosing trait's own declaration first. An inherited shorthand
+// keeps the exact applied owner; equal result types never settle ambiguity.
+fn self_projection_environment(source: &Program, id: TypeId,
+    env: &BTreeMap<String, usize>, terms: &mut Vec<Term>) -> Result<BTreeMap<String, usize>, Diagnostic> {
+    let mut environment = env.clone();
+    let Some(first) = env.get(&"$self-owner".to_string()).copied() else { return Ok(environment); };
+    let Some(receiver) = env.get(&"Self".to_string()).copied() else { return Ok(environment); };
+    let Term::DeclaredTrait(owner, _) = terms[plain_trait_term(terms, first)] else { return Ok(environment); };
+    let mut pending = vec![id];
+    while let Some(ty) = pending.pop() {
+        pending.extend_from_slice(&type_children(source, ty));
+        let Type::Path(path) = &source.types[ty].kind else { continue; };
+        if path.qualification.is_some() || path.declaration.is_some() { continue; }
+        let Some(member) = path.name.as_str().strip_prefix("Self::") else { continue; };
+        if member.contains("::") || source.traits[owner].associated.iter().any(|item: &AssociatedType| item.name.as_str() == member) { continue; }
+        let lookup = format!("$self-lookup:{owner}:{member}");
+        if env.get(&lookup).is_some_and(|previous| equivalent(terms, *previous, receiver)) {
+            return Err(Diagnostic::new(source.types[ty].span, "E_RECURSION", "associated type owner depends on itself"));
+        }
+        let mut active = env.clone();
+        active.insert(lookup, receiver);
+        let mut owners = Vec::new();
+        for bound in self_trait_terms(source, first, receiver, member, &active, terms)? {
+            let Term::DeclaredTrait(index, _) = terms[bound] else { continue; };
+            if source.traits[index].associated.iter().any(|item: &AssociatedType| item.name.as_str() == member) { owners.push(bound); }
+        }
+        if owners.len() > 1usize {
+            return Err(Diagnostic::new(source.types[ty].span, "E_TRAIT",
+                "associated type name is ambiguous between supertraits"));
+        }
+        let Some(selected) = owners.first().copied() else {
+            return Err(Diagnostic::new(source.types[ty].span, "E_TRAIT",
+                "associated type is not declared by the enclosing trait or its supertraits"));
+        };
+        let Term::DeclaredTrait(declaration, _) = terms[selected] else { continue; };
+        let mut value = None;
+        if env.get(&format!("$self-trait:{declaration}")).is_some_and(|bound| equivalent(terms, *bound, selected)) {
+            value = env.get(&format!("$self-projection:{declaration}:{member}")).copied();
+        }
+        let value = value.unwrap_or_else(|| push(terms, Term::Named(projection_name(member), vec![receiver, selected])));
+        environment.insert(path.name.clone(), value);
+    }
+    Ok(environment)
+}
+
+// Shorthand T::Item and <T as Trait>::Item have one symbolic identity when the
+// parameter has exactly one declared owner for that member. Ambiguous members
+// remain unresolved; spelling never chooses between unrelated trait contracts.
+fn parameter_projection_terms(
+    source: &Program,
+    params: &[GenericParam],
+    env: &mut BTreeMap<String, usize>,
+    terms: &mut Vec<Term>,
+) {
+    for parameter in params {
+        if parameter.lifetime { continue; }
+        let receiver = match env.get(&parameter.name) { Some(receiver) => Some(*receiver), None => None };
+        let Some(receiver) = receiver else { continue; };
+        let mut pending = Vec::new();
+        if !parameter.bounds.is_empty() {
+            let mut bound_environment = env.clone();
+            bound_environment.insert("$bound-self".to_string(), receiver);
+            for bound in &parameter.bounds {
+                pending.push(type_term(source, *bound, &bound_environment, terms));
+            }
+        }
+        let mut seen: Vec<usize> = Vec::new();
+        let mut owners: BTreeMap<String, Option<usize>> = BTreeMap::new();
+        while let Some(bound) = pending.pop() {
+            let bound = plain_trait_term(terms, bound);
+            if seen.iter().any(|previous| equivalent(terms, *previous, bound)) { continue; }
+            seen.push(bound);
+            let Term::DeclaredTrait(index, arguments) = terms[bound].clone() else { continue; };
+            let declaration = &source.traits[index];
+            if declaration.generics.len() != arguments.len() { continue; }
+            let mut declared = BTreeMap::new();
+            declared.insert("Self".to_string(), receiver);
+            for position in 0..arguments.len() { declared.insert(declaration.generics[position].name.clone(), arguments[position]); }
+            for parent in &declaration.bounds { pending.push(type_term(source, *parent, &declared, terms)); }
+            for member in &declaration.associated {
+                let previous = owners.get(&member.name).copied();
+                if let Some(previous) = previous {
+                    let different = previous.is_none_or(|previous: usize| !equivalent(terms, previous, bound));
+                    if different { owners.insert(member.name.clone(), None); }
+                } else { owners.insert(member.name.clone(), Some(bound)); }
+            }
+        }
+        for (member, owner) in owners {
+            let key = format!("{}::{member}", parameter.name);
+            if let Some(owner) = owner {
+                let projection = push(terms, Term::Named(projection_name(&member), vec![receiver, owner]));
+                env.insert(key, projection);
+            } else {
+                env.remove(&key);
+            }
+        }
+    }
+}
+
+fn variables(
+    source: &Program,
+    params: &[GenericParam],
+    terms: &mut Vec<Term>,
+    next: &mut usize,
+) -> BTreeMap<String, usize> {
+    let mut env = BTreeMap::new();
+    for p in params {
+        if !p.lifetime {
+            let term = push(terms, if p.constant { Term::ConstantVariable(*next) }
+                else { Term::Variable(*next) });
+            *next += 1;
+            env.insert(p.name.clone(), term);
+        }
+    }
+    let _ = source;
+    env
+}
+fn deref(terms: &[Term], bindings: &BTreeMap<usize, usize>, mut term: usize) -> usize {
+    loop {
+        match terms[term] {
+            Term::Variable(v) | Term::ConstantVariable(v) => match bindings.get(&v) {
+                Some(next) => term = *next,
+                None => return term,
+            },
+            _ => return term,
+        }
+    }
+}
+fn occurs(terms: &[Term], bindings: &BTreeMap<usize, usize>, variable: usize, term: usize) -> bool {
+    let mut stack = vec![term];
+    while let Some(t) = stack.pop() {
+        let t = deref(terms, bindings, t);
+        match &terms[t] {
+            Term::Variable(v) | Term::ConstantVariable(v) => {
+                if *v == variable {
+                    return true;
+                }
+            }
+            Term::Named(_, kids) | Term::DeclaredTrait(_, kids) => {
+                for child in kids {
+                    stack.push(*child);
+                }
+            }
+            Term::Unknown | Term::Constant(_) => {}
+        }
+    }
+    false
+}
+fn unify(source: &Program, terms: &[Term], pairs: Vec<(usize, usize)>, sized: &[usize]) -> bool {
+    let mut bindings = BTreeMap::new();
+    let mut stack = pairs;
+    while let Some((a, b)) = stack.pop() {
+        let a = deref(terms, &bindings, a);
+        let b = deref(terms, &bindings, b);
+        if a == b {
+            continue;
+        }
+        match (&terms[a], &terms[b]) {
+            (Term::Variable(x), Term::Variable(y)) if x == y => {}
+            (Term::Constant(x), Term::Constant(y)) if x == y => {}
+            (Term::ConstantVariable(x), Term::ConstantVariable(y)) if x == y => {}
+            (Term::ConstantVariable(v), Term::Constant(_) | Term::ConstantVariable(_)) => {
+                bindings.insert(*v, b);
+            }
+            (Term::Constant(_), Term::ConstantVariable(v)) => {
+                bindings.insert(*v, a);
+            }
+            (Term::Constant(_) | Term::ConstantVariable(_), _)
+                | (_, Term::Constant(_) | Term::ConstantVariable(_)) => return false,
+            (Term::Variable(v), _) => {
+                if occurs(terms, &bindings, *v, b) {
+                    return false;
+                }
+                bindings.insert(*v, b);
+            }
+            (_, Term::Variable(v)) => {
+                if occurs(terms, &bindings, *v, a) {
+                    return false;
+                }
+                bindings.insert(*v, a);
+            }
+            (Term::Named(an, ak), Term::Named(bn, bk)) => {
+                // An independently quantified implementation region overlaps
+                // the static instance. Coherence compares the referents.
+                let regional = an.starts_with("$trait-region:") && bn.starts_with("$trait-region:");
+                if (an != bn && !regional) || ak.len() != bk.len() {
+                    return false;
+                }
+                for i in 0..ak.len() {
+                    stack.push((ak[i], bk[i]));
+                }
+            }
+            (Term::DeclaredTrait(a, ak), Term::DeclaredTrait(b, bk))
+                if a == b && ak.len() == bk.len() =>
+            {
+                for (a, b) in ak.iter().zip(bk) {
+                    stack.push((*a, *b));
+                }
+            }
+            (Term::Unknown, _) | (_, Term::Unknown) => {}
+            _ => return false,
+        }
+    }
+    // An implicit Sized parameter cannot unify with an unsized primitive.
+    // Unknown projections and arbitrary trait prerequisites remain conservative.
+    // Resolved primitive identity distinguishes a shadowing source nominal.
+    for required in sized {
+        let actual = deref(terms, &bindings, *required);
+        if sized_bounds::definitely_unsized(source, terms, actual) { return false; }
+    }
+    true
+}
+#[derive(Default)]
+struct Candidates {
+    heads: BTreeMap<String, Vec<usize>>,
+    generic: Vec<usize>,
+    all: Vec<usize>,
+}
+impl Candidates {
+    fn insert(&mut self, head: Option<String>, value: usize) {
+        self.all.push(value);
+        if let Some(head) = head {
+            if self.heads.contains_key(&head) {
+                self.heads.get_mut(&head).unwrap().push(value);
+            } else {
+                self.heads.insert(head, vec![value]);
+            }
+        } else {
+            self.generic.push(value);
+        }
+    }
+    fn matching(&self, head: Option<&str>) -> Vec<usize> {
+        let Some(head) = head else {
+            return self.all.clone();
+        };
+        let mut values = self.generic.clone();
+        if let Some(specific) = self.heads.get(&head.to_string()) {
+            values.extend_from_slice(specific);
+        }
+        values
+    }
+}
+fn optional_name(value: &Option<String>) -> Option<&str> {
+    match value {
+        Some(name) => Some(name.as_str()),
+        None => None,
+    }
+}
+fn term_head(terms: &[Term], term: usize) -> Option<String> {
+    match &terms[term] {
+        Term::Named(name, _) => Some(if name == "$primitive:str" { "str".to_string() } else { name.clone() }),
+        Term::DeclaredTrait(id, _) => Some(format!("trait#{id}")),
+        Term::Variable(_) | Term::ConstantVariable(_) | Term::Constant(_) | Term::Unknown => None,
+    }
+}
+
+// Constant-bearing implementations have already established direct nongeneric
+// receivers. Their nominal/primitive distinction survives approximate name keys.
+fn constant_receiver_nominal(source: &Program, target: TypeId) -> Option<bool> {
+    let Type::Path(path) = &source.types[target].kind else { return None; };
+    if path.qualification.is_some() || !path.args.is_empty() || !path.bindings.is_empty() { return None; }
+    if let Some(declaration) = path.declaration {
+        let declaration = &source.declarations[declaration];
+        if path.name == declaration.name && matches!(declaration.item, Item::Struct(_) | Item::Enum(_)) {
+            return Some(true);
+        }
+    } else if matches!(path.name.as_str(), "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "bool" | "char" | "f32" | "f64") {
+        return Some(false);
+    }
+    None
+}
+
+fn inherent_member_overlap(source: &Program, left: &Impl, right: &Impl) -> Result<bool, Diagnostic> {
+    if let (Some(a), Some(b)) = (constant_receiver_nominal(source, left.target), constant_receiver_nominal(source, right.target)) {
+        if a != b { return Ok(false); }
+    }
+    let mut terms = Vec::new();
+    let mut next = 0usize;
+    let left_env = variables(source, &left.generics, &mut terms, &mut next);
+    let right_env = variables(source, &right.generics, &mut terms, &mut next);
+    let a = signature_type(source, left.target, &left_env, &mut terms)?;
+    let b = signature_type(source, right.target, &right_env, &mut terms)?;
+    let mut sized = Vec::new();
+    for parameter in &left.generics {
+        if parameter_requires_sized(source, parameter) { sized.push(*left_env.get(&parameter.name).unwrap()); }
+    }
+    for parameter in &right.generics {
+        if parameter_requires_sized(source, parameter) { sized.push(*right_env.get(&parameter.name).unwrap()); }
+    }
+    Ok(!unknown(&terms, a) && !unknown(&terms, b) && unify(source, &terms, vec![(a, b)], &sized))
+}
+
+fn expanded_inherent_members(source: &Program) -> Result<(), Diagnostic> {
+    let mut generated_methods = BTreeSet::new();
+    let mut generated_constants = BTreeSet::new();
+    for origin in &source.macro_expansions {
+        if source.macro_invocations[origin.invocation].position != MacroPosition::ImplMember { continue; }
+        for item in &origin.items {
+            match item {
+                Item::Function(id) => { generated_methods.insert(*id); }
+                Item::Constant(id) => { generated_constants.insert(*id); }
+                _ => (),
+            }
+        }
+    }
+    if generated_methods.is_empty() && generated_constants.is_empty() { return Ok(()); }
+    let mut members: BTreeMap<String, Vec<(usize, Span, bool)>> = BTreeMap::new();
+    for (owner, implementation) in source.impls.iter().enumerate() {
+        if implementation.trait_ty.is_some() { continue; }
+        let mut entries: Vec<(String, Span, bool)> = Vec::new();
+        for id in &implementation.methods {
+            let method = &source.functions[*id];
+            entries.push((method.name.clone(), method.span, generated_methods.contains(id)));
+        }
+        for id in &implementation.constants {
+            let constant = &source.constants[*id];
+            entries.push((constant.name.clone(), constant.span, generated_constants.contains(id)));
+        }
+        for (name, span, generated) in entries {
+            if !members.contains_key(&name) { members.insert(name.clone(), Vec::new()); }
+            members.get_mut(&name).unwrap().push((owner, span, generated));
+        }
+    }
+    // Earlier source could contain authored duplicates even with no member
+    // macro. Check collisions involving a newly transcribed declaration here.
+    for entries in members.values() {
+        for (index, (left, span, generated)) in entries.iter().enumerate() {
+            if !*generated { continue; }
+            for (other, (right, _, _)) in entries.iter().enumerate() {
+                if index == other { continue; }
+                if left == right || inherent_member_overlap(source, &source.impls[*left], &source.impls[*right])? {
+                    return Err(Diagnostic::new(*span, "E_NAME", "duplicate inherent implementation member"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn coherence(source: &Program) -> Result<(), Diagnostic> {
+    for declaration in &source.traits {
+        let mut members = BTreeSet::<String>::new();
+        for method in &declaration.methods { members.insert(source.functions[*method].name.clone()); }
+        for constant in &declaration.constants {
+            if !members.insert(constant.name.clone()) {
+                return Err(Diagnostic::new(constant.span, "E_NAME", "trait function and constant names must be unique"));
+            }
+        }
+    }
+    let mut by_trait: BTreeMap<TraitIdentity, Candidates> = BTreeMap::new();
+    let mut terms = Vec::new();
+    let mut next = 0;
+    let mut normalized = Vec::<(usize, usize, usize)>::new();
+    let mut sized_parameters = Vec::<Vec<usize>>::new();
+    for i in 0..source.impls.len() {
+        let implementation = &source.impls[i];
+        let trait_ty = match implementation.trait_ty {
+            Some(ty) => ty,
+            None => continue,
+        };
+        let identity = match &source.types[trait_ty].kind {
+            Type::Path(path) => bound_identity(source, path),
+            _ => continue,
+        };
+        operator_domains::validate(source, implementation, &identity)?;
+        let environment = variables(source, &implementation.generics, &mut terms, &mut next);
+        let a = signature_type(source, implementation.target, &environment, &mut terms)?;
+        let at = bound_type(source, trait_ty, a, &environment, &mut terms)?;
+        let at = operator_domains::coherence_bound(source, &identity, at, &mut terms);
+        let mut sized = Vec::new();
+        for parameter in &implementation.generics {
+            if parameter_requires_sized(source, parameter) {
+                sized.push(*environment.get(&parameter.name).unwrap());
+            }
+        }
+        let head = term_head(&terms, a);
+        if let Some(previous) = by_trait.get(&identity) {
+            for j in previous.matching(optional_name(&head)) {
+                let (b, bt, previous_index) = normalized[j];
+                let previous = &source.impls[previous_index];
+                if operator_domains::disjoint(source, implementation, previous, &identity) { continue; }
+                if !implementation.constants.is_empty() && !previous.constants.is_empty() {
+                    if let (Some(left), Some(right)) = (constant_receiver_nominal(source, implementation.target),
+                        constant_receiver_nominal(source, previous.target)) {
+                        if left != right { continue; }
+                    }
+                }
+                let mut required = sized.clone();
+                required.extend_from_slice(&sized_parameters[j]);
+                if unify(source, &terms, vec![(a, b), (at, bt)], &required) {
+                    return Err(Diagnostic::new(
+                        implementation.span,
+                        "E_TRAIT",
+                        &format!("overlapping trait implementations; previous implementation at {}:{}:{}",
+                            source.files.get(previous.span.file).map(|file| file.path.as_str()).unwrap_or("<source>"),
+                            previous.span.line, previous.span.column),
+                    ));
+                }
+            }
+        }
+        let index = normalized.len();
+        normalized.push((a, at, i));
+        sized_parameters.push(sized);
+        if !by_trait.contains_key(&identity) {
+            by_trait.insert(identity.clone(), Candidates::default());
+        }
+        by_trait.get_mut(&identity).unwrap().insert(head, index);
+        if let TraitIdentity::Declared(t) = identity {
+            let trait_def = &source.traits[t];
+            let mut constants = BTreeSet::<String>::new();
+            for constant in &implementation.constants {
+                let constant = &source.constants[*constant];
+                if !constants.insert(constant.name.clone()) {
+                    return Err(Diagnostic::new(constant.span, "E_NAME", "duplicate implementation constant"));
+                }
+                if !trait_def.constants.iter().any(|member| member.name == constant.name) {
+                    return Err(Diagnostic::new(constant.span, "E_TRAIT", "implementation constant is not declared by trait"));
+                }
+            }
+            for member in &trait_def.constants {
+                if !constants.contains(&member.name) {
+                    return Err(Diagnostic::new(implementation.span, "E_TRAIT", "implementation is missing a required constant"));
+                }
+            }
+            let mut names = BTreeMap::new();
+            for method in &implementation.methods {
+                let f = &source.functions[*method];
+                if names.insert(f.name.clone(), *method).is_some() {
+                    return Err(Diagnostic::new(
+                        f.span,
+                        "E_TRAIT",
+                        "duplicate implementation method",
+                    ));
+                }
+                let mut declaration = None;
+                for m in &trait_def.methods {
+                    if source.functions[*m].name == f.name {
+                        declaration = Some(*m);
+                        break;
+                    }
+                }
+                match declaration {
+                    Some(m) => {
+                        let expected = &source.functions[m];
+                        if expected.params.len() != f.params.len()
+                            || expected.generics.len() != f.generics.len()
+                        {
+                            return Err(Diagnostic::new(
+                                f.span,
+                                "E_TRAIT",
+                                "implementation method parameter count differs from trait",
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(Diagnostic::new(
+                            f.span,
+                            "E_TRAIT",
+                            "implementation method is not declared by trait",
+                        ));
+                    }
+                }
+            }
+            for m in &trait_def.methods {
+                let f = &source.functions[*m];
+                if f.body.is_none() && !names.contains_key(&f.name) {
+                    return Err(Diagnostic::new(
+                        implementation.span,
+                        "E_TRAIT",
+                        "implementation is missing a required method",
+                    ));
+                }
+            }
+            let mut associated = BTreeMap::new();
+            for a in &implementation.associated {
+                if associated.insert(a.name.clone(), ()).is_some() {
+                    return Err(Diagnostic::new(
+                        a.span,
+                        "E_TRAIT",
+                        "duplicate associated type",
+                    ));
+                }
+                let mut found = false;
+                for expected in &trait_def.associated {
+                    if expected.name == a.name {
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err(Diagnostic::new(
+                        a.span,
+                        "E_TRAIT",
+                        "associated type is not declared by trait",
+                    ));
+                }
+            }
+            for a in &trait_def.associated {
+                if a.value.is_none() && !associated.contains_key(&a.name) {
+                    return Err(Diagnostic::new(
+                        implementation.span,
+                        "E_TRAIT",
+                        "implementation is missing an associated type",
+                    ));
+                }
+            }
+        }
+    }
+    expanded_inherent_members(source)
+}
+
+#[derive(Clone)]
+struct Edge {
+    from: usize,
+    to: usize,
+    expanding: bool,
+    unknown: bool,
+    span: Span,
+}
+fn components(count: usize, edges: &[Edge]) -> Vec<usize> {
+    let mut forward = vec![Vec::new(); count];
+    let mut reverse = vec![Vec::new(); count];
+    for edge in edges {
+        forward[edge.from].push(edge.to);
+        reverse[edge.to].push(edge.from);
+    }
+    let mut seen = vec![false; count];
+    let mut order = Vec::new();
+    for start in 0..count {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut stack = vec![(start, 0)];
+        while let Some((vertex, next)) = stack.pop() {
+            if next < forward[vertex].len() {
+                stack.push((vertex, next + 1));
+                let child = forward[vertex][next];
+                if !seen[child] {
+                    seen[child] = true;
+                    stack.push((child, 0));
+                }
+            } else {
+                order.push(vertex);
+            }
+        }
+    }
+    let mut result = vec![count; count];
+    let mut group = 0;
+    while let Some(start) = order.pop() {
+        if result[start] != count {
+            continue;
+        }
+        result[start] = group;
+        let mut stack = vec![start];
+        while let Some(v) = stack.pop() {
+            for next in &reverse[v] {
+                if result[*next] == count {
+                    result[*next] = group;
+                    stack.push(*next);
+                }
+            }
+        }
+        group += 1;
+    }
+    result
+}
+fn flow(terms: &[Term], term: usize, to: usize, span: Span, edges: &mut Vec<Edge>) {
+    let mut stack = vec![(term, false)];
+    while let Some((t, expanding)) = stack.pop() {
+        match &terms[t] {
+            Term::Variable(from) | Term::ConstantVariable(from) => edges.push(Edge {
+                from: *from,
+                to,
+                expanding,
+                unknown: false,
+                span,
+            }),
+            Term::Named(_, kids) | Term::DeclaredTrait(_, kids) => {
+                for child in kids {
+                    stack.push((*child, true));
+                }
+            }
+            Term::Unknown | Term::Constant(_) => {}
+        }
+    }
+}
+fn unknown(terms: &[Term], term: usize) -> bool {
+    let mut stack = vec![term];
+    while let Some(t) = stack.pop() {
+        match &terms[t] {
+            Term::Unknown => return true,
+            Term::Named(_, kids) | Term::DeclaredTrait(_, kids) => {
+                for ir in kids {
+                    stack.push(*ir);
+                }
+            }
+            Term::Variable(_) | Term::ConstantVariable(_) | Term::Constant(_) => {}
+        }
+    }
+    false
+}
+fn infer(
+    source: &Program,
+    pattern: TypeId,
+    actual: usize,
+    parameters: &[GenericParam],
+    terms: &[Term],
+    env: &mut BTreeMap<String, usize>,
+) {
+    let mut stack = vec![(pattern, actual)];
+    while let Some((p, a)) = stack.pop() {
+        if let Type::Path(path) = &source.types[p].kind {
+            if path.qualification.is_none() && path.declaration.is_none() && path.args.is_empty() {
+                let mut parameter = false;
+                for g in parameters {
+                    if !g.lifetime && g.name == path.name {
+                        parameter = true;
+                        break;
+                    }
+                }
+                if parameter {
+                    if !env.contains_key(&path.name) {
+                        env.insert(path.name.clone(), a);
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Type::Array { inner, len } = &source.types[p].kind {
+            if let Term::Named(name, values) = &terms[a] {
+                if name == "$array" && values.len() == 2usize {
+                    let parameter = dimensions::parameter(len);
+                    if parameters.iter().any(|item| item.constant && parameter.as_ref() == Some(&item.name)) {
+                        env.insert(parameter.unwrap(), values[1]);
+                        stack.push((*inner, values[0]));
+                    } else if dimensions::known(len).is_some_and(|length|
+                        matches!(terms[values[1]], Term::Constant(value) if value == length)) {
+                        stack.push((*inner, values[0]));
+                    }
+                }
+            }
+            continue;
+        }
+        let expected = match &source.types[p].kind {
+            Type::Path(path) => {
+                if path.qualification.is_some() { projection_name(&path.name) }
+                else { path.name.as_str().to_string() }
+            }
+            Type::Ref { mutable, .. } => if *mutable { "&mut" } else { "&" }.to_string(),
+            Type::Tuple(_) => "tuple".to_string(),
+            Type::Dyn(_) => "$dyn".to_string(),
+            Type::Slice(_) => "[]".to_string(),
+            Type::Array { .. } => continue,
+            Type::Function { authority, .. } => callable_term_name(authority),
+            _ => continue,
+        };
+        if let Term::Named(name, kids) = &terms[a] {
+            let pattern_kids = type_children(source, p);
+            if *name == expected && kids.len() == pattern_kids.len() {
+                for i in 0..kids.len() {
+                    stack.push((pattern_kids[i], kids[i]));
+                }
+            }
+        }
+    }
+}
+#[derive(Clone)]
+enum Task {
+    Expr(ExprId),
+    Done(ExprId),
+    Block(BlockId),
+    BlockDone(BlockId, usize),
+    Bind(PatternId, Option<TypeId>, Option<ExprId>),
+}
+struct Analysis<'a> {
+    source: &'a Program,
+    resolution: crate::resolve::Resolver<'a>,
+    terms: Vec<Term>,
+    generics: Vec<BTreeMap<String, usize>>,
+    nodes: Vec<Vec<usize>>,
+    edges: Vec<Edge>,
+    count: usize,
+}
+impl Analysis<'_> {
+    fn term(&mut self, kind: Term) -> usize {
+        push(&mut self.terms, kind)
+    }
+    fn lookup(&self, module: &str, path: &Path, span: Span) -> Option<FunctionId> {
+        let path = self
+            .resolution
+            .value_path(self.resolution.scope(module), path, span)
+            .ok()?;
+        match self.source.declarations.get(path.declaration?)?.item {
+            Item::Function(index) => Some(FunctionId { index }),
+            _ => None,
+        }
+    }
+    fn call(
+        &mut self,
+        caller: usize,
+        callee: usize,
+        types: &[TypeId],
+        args: &[usize],
+        span: Span,
+    ) -> usize {
+        let f = &self.source.functions[callee];
+        let mut substitutions = BTreeMap::new();
+        let mut index = 0;
+        for g in &f.generics {
+            if g.lifetime {
+                continue;
+            }
+            if index < types.len() {
+                let t = type_term(
+                    self.source,
+                    types[index],
+                    &self.generics[caller],
+                    &mut self.terms,
+                );
+                substitutions.insert(g.name.clone(), t);
+            }
+            index += 1;
+        }
+        for i in 0..args.len().min(f.params.len()) {
+            infer(
+                self.source,
+                f.params[i].ty,
+                args[i],
+                &f.generics,
+                &self.terms,
+                &mut substitutions,
+            );
+        }
+        for g in &f.generics {
+            if g.lifetime {
+                continue;
+            }
+            let target = match self.generics[callee].get(&g.name) {
+                Some(t) => match self.terms[*t] {
+                    Term::Variable(v) | Term::ConstantVariable(v) => v,
+                    _ => continue,
+                },
+                None => continue,
+            };
+            let concrete = match substitutions.get(&g.name).copied() {
+                Some(t) => normalize(self.source, t, &mut self.terms).ok(),
+                None => None,
+            };
+            match concrete {
+                Some(t) if !unknown(&self.terms, t) => {
+                    substitutions.insert(g.name.clone(), t);
+                    flow(&self.terms, t, target, span, &mut self.edges)
+                }
+                _ => {
+                    for from in &self.nodes[caller] {
+                        self.edges.push(Edge {
+                            from: *from,
+                            to: target,
+                            expanding: false,
+                            unknown: true,
+                            span,
+                        });
+                    }
+                }
+            }
+        }
+        type_term(self.source, f.result, &substitutions, &mut self.terms)
+    }
+    fn bind(&mut self, pattern: PatternId, term: usize, bindings: &mut Vec<(String, usize)>) {
+        let mut stack: Vec<(PatternId, usize, Option<bool>)> = vec![(pattern, term, None)];
+        while let Some((p, mut t, mut mode)) = stack.pop() {
+            let kind = self.source.patterns[p].kind.clone();
+            // Structural patterns follow references and inherit their binding
+            // mode, just as definition inference and ordinary lowering do.
+            if matches!(kind, Pattern::Tuple(_) | Pattern::Slice(_)) {
+                while let Term::Named(name, kids) = &self.terms[t] {
+                    if (name != "&" && name != "&mut") || kids.len() != 1 { break; }
+                    mode = Some(mode.unwrap_or(true) && name == "&mut");
+                    t = kids[0];
+                }
+            }
+            match kind {
+                Pattern::Bind { name, by_ref, ref_mut, .. } => {
+                    let reference = if by_ref { Some(ref_mut) } else { mode };
+                    if let Some(mutable) = reference {
+                        t = self.term(Term::Named(if mutable { "&mut" } else { "&" }.to_string(), vec![t]));
+                    }
+                    bindings.push((name, t));
+                }
+                Pattern::At { binding, inner } => {
+                    stack.push((inner, t, mode)); stack.push((binding, t, mode));
+                }
+                Pattern::Tuple(items) => {
+                    if let Term::Named(name, kids) = &self.terms[t] {
+                        if name == "tuple" && kids.len() == items.len() {
+                            for i in 0..items.len() {
+                                stack.push((items[i], kids[i], mode));
+                            }
+                        }
+                    }
+                }
+                Pattern::Slice(items) => {
+                    if let Term::Named(name, kids) = &self.terms[t] {
+                        if (name == "$array" || name == "[]") && !kids.is_empty() {
+                            for item in items {
+                                if !matches!(self.source.patterns[item].kind, Pattern::Rest) {
+                                    stack.push((item, kids[0], mode));
+                                }
+                            }
+                        }
+                    }
+                }
+                Pattern::Ref { inner, .. } => {
+                    if let Term::Named(name, kids) = &self.terms[t] {
+                        if (name == "&" || name == "&mut") && kids.len() == 1 {
+                            stack.push((inner, kids[0], None));
+                        }
+                    }
+                }
+                Pattern::MacroInvocation(_) | Pattern::Wild | Pattern::Rest | Pattern::Path(_)
+                | Pattern::Literal(_) | Pattern::Range { .. } | Pattern::Variant { .. }
+                | Pattern::Struct { .. } | Pattern::Or(_) => {}
+            }
+        }
+    }
+    fn function(&mut self, caller: usize) {
+        let function = self.source.functions[caller].clone();
+        let body = match function.body {
+            Some(body) => body,
+            None => return,
+        };
+        let env = self.generics[caller].clone();
+        let mut bindings = Vec::new();
+        let patterns = self.source.function_patterns.get(&caller).cloned().unwrap_or(Vec::new());
+        for (index, param) in function.params.iter().enumerate() {
+            let t = type_term(self.source, param.ty, &env, &mut self.terms);
+            if let Some((_, pattern)) = patterns.iter().find(|(position, _)| *position == index) {
+                self.bind(*pattern, t, &mut bindings);
+            } else {
+                bindings.push((param.name.clone(), t));
+            }
+        }
+        let mut exprs: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut blocks: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut tasks = vec![Task::Block(body)];
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Block(id) => {
+                    let block = &self.source.blocks[id];
+                    tasks.push(Task::BlockDone(id, bindings.len()));
+                    if let Some(tail) = block.tail {
+                        tasks.push(Task::Expr(tail));
+                    }
+                    let mut i = block.statements.len();
+                    while i > 0 {
+                        i -= 1;
+                        match &block.statements[i] {
+                            Stmt::Let {
+                                pattern, ty, value, ..
+                            } => {
+                                tasks.push(Task::Bind(*pattern, *ty, *value));
+                                if let Some(value) = value {
+                                    tasks.push(Task::Expr(*value));
+                                }
+                            }
+                            Stmt::Expr { value, .. } => tasks.push(Task::Expr(*value)),
+                            Stmt::Item(_) | Stmt::MacroInvocation(_) => {}
+                        }
+                    }
+                }
+                Task::BlockDone(id, base) => {
+                    let t = match self.source.blocks[id].tail {
+                        Some(e) => *exprs.get(&e).unwrap_or(&0),
+                        None => self.term(Term::Named("tuple".to_string(), Vec::new())),
+                    };
+                    blocks.insert(id, t);
+                    bindings.truncate(base);
+                }
+                Task::Bind(pattern, ty, value) => {
+                    let t = match ty {
+                        Some(t) => type_term(self.source, t, &env, &mut self.terms),
+                        None => match value {
+                            Some(e) => *exprs.get(&e).unwrap_or(&0),
+                            None => 0,
+                        },
+                    };
+                    self.bind(pattern, t, &mut bindings);
+                }
+                Task::Expr(id) => {
+                    tasks.push(Task::Done(id));
+                    let kind = &self.source.exprs[id].kind;
+                    let mut kids = Vec::new();
+                    let mut child_blocks = Vec::new();
+                    match kind {
+                        Expr::Unary { value, .. }
+                        | Expr::Borrow { value, .. }
+                        | Expr::Cast { value, .. }
+                        | Expr::Field { value, .. }
+                        | Expr::Try(value)
+                        | Expr::Diverge(value) => kids.push(*value),
+                        Expr::Binary { left, right, .. } => {
+                            kids.push(*left);
+                            kids.push(*right);
+                        }
+                        Expr::Assign { place, value, .. } => {
+                            kids.push(*place);
+                            kids.push(*value);
+                        }
+                        Expr::Call { callee, args } => {
+                            kids.push(*callee);
+                            kids.extend_from_slice(args);
+                        }
+                        Expr::Method { receiver, args, .. } => {
+                            kids.push(*receiver);
+                            kids.extend_from_slice(args);
+                        }
+                        Expr::Index { value, index } => {
+                            kids.push(*value);
+                            kids.push(*index);
+                        }
+                        Expr::Tuple(v) | Expr::Array(v) | Expr::Macro { args: v, .. } => {
+                            kids.extend_from_slice(v)
+                        }
+                        Expr::Repeat { value, count } => {
+                            kids.push(*value);
+                            kids.push(*count);
+                        }
+                        Expr::Struct { fields, base, .. } => {
+                            for (_, e) in fields {
+                                kids.push(*e);
+                            }
+                            if let Some(e) = base {
+                                kids.push(*e);
+                            }
+                        }
+                        Expr::Block(b) => child_blocks.push(*b),
+                        Expr::If {
+                            condition,
+                            then_block,
+                            otherwise,
+                        } => {
+                            kids.push(*condition);
+                            child_blocks.push(*then_block);
+                            if let Some(e) = otherwise {
+                                kids.push(*e);
+                            }
+                        }
+                        Expr::IfLet {
+                            value,
+                            then_block,
+                            otherwise,
+                            ..
+                        } => {
+                            kids.push(*value);
+                            child_blocks.push(*then_block);
+                            if let Some(e) = otherwise {
+                                kids.push(*e);
+                            }
+                        }
+                        Expr::While { condition, body }
+                        | Expr::WhileLet {
+                            value: condition,
+                            body,
+                            ..
+                        } => {
+                            kids.push(*condition);
+                            child_blocks.push(*body);
+                        }
+                        Expr::Loop { body } => child_blocks.push(*body),
+                        Expr::For { iterator, body, .. } => {
+                            kids.push(*iterator);
+                            child_blocks.push(*body);
+                        }
+                        Expr::Match { value, arms } => {
+                            kids.push(*value);
+                            for arm in arms {
+                                if let Some(g) = arm.guard {
+                                    kids.push(g);
+                                }
+                                kids.push(arm.value);
+                            }
+                        }
+                        Expr::Closure { body, .. } => kids.push(*body),
+                        Expr::Return(value) | Expr::Break(value) => {
+                            if let Some(value) = value {
+                                kids.push(*value);
+                            }
+                        }
+                        Expr::Range { start, end, .. } => {
+                            if let Some(e) = start {
+                                kids.push(*e);
+                            }
+                            if let Some(e) = end {
+                                kids.push(*e);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let mut i = child_blocks.len();
+                    while i > 0 {
+                        i -= 1;
+                        tasks.push(Task::Block(child_blocks[i]));
+                    }
+                    i = kids.len();
+                    while i > 0 {
+                        i -= 1;
+                        tasks.push(Task::Expr(kids[i]));
+                    }
+                }
+                Task::Done(id) => {
+                    let expression = self.source.exprs[id].clone();
+                    let value = match &expression.kind {
+                        Expr::Path(p) => {
+                            let mut t = 0;
+                            let mut i = bindings.len();
+                            while i > 0 {
+                                i -= 1;
+                                if p.qualification.is_none() && bindings[i].0 == p.name {
+                                    t = bindings[i].1;
+                                    break;
+                                }
+                            }
+                            t
+                        }
+                        Expr::Int(text) => {
+                            let name = if text.ends_with("i64") {
+                                "i64"
+                            } else if text.ends_with("u64") {
+                                "u64"
+                            } else if text.ends_with("usize") {
+                                "usize"
+                            } else {
+                                "i32"
+                            };
+                            self.term(Term::Named(name.to_string(), Vec::new()))
+                        }
+                        Expr::Bool(_) => self.term(Term::Named("bool".to_string(), Vec::new())),
+                        Expr::Float(text) => self.term(Term::Named(if text.ends_with("f32") { "f32" } else { "f64" }.to_string(), Vec::new())),
+                        Expr::Borrow { mutable, value } => self.term(Term::Named(
+                            if *mutable { "&mut" } else { "&" }.to_string(),
+                            vec![*exprs.get(value).unwrap()],
+                        )),
+                        Expr::Cast { ty, .. } => type_term(self.source, *ty, &env, &mut self.terms),
+                        Expr::Unary { op, value } => {
+                            let t = *exprs.get(value).unwrap();
+                            if op == "*" {
+                                match &self.terms[t] {
+                                    Term::Named(name, kids)
+                                        if (name == "&" || name == "&mut" || name == "Box")
+                                            && !kids.is_empty() =>
+                                    {
+                                        kids[0]
+                                    }
+                                    _ => 0,
+                                }
+                            } else {
+                                t
+                            }
+                        }
+                        Expr::Try(value) => match &self.terms[*exprs.get(value).unwrap()] {
+                            Term::Named(name, children)
+                                if (name == "$std::prelude::Result"
+                                    || name == "$std::prelude::Option")
+                                    && !children.is_empty() =>
+                            {
+                                children[0]
+                            }
+                            _ => 0,
+                        },
+                        Expr::Diverge(_) => self.term(Term::Named("!".to_string(), Vec::new())),
+                        Expr::Tuple(items) => {
+                            let mut ts = Vec::new();
+                            for e in items {
+                                ts.push(*exprs.get(e).unwrap());
+                            }
+                            self.term(Term::Named("tuple".to_string(), ts))
+                        }
+                        Expr::Array(items) => {
+                            let first = if items.is_empty() {
+                                0
+                            } else {
+                                *exprs.get(&items[0]).unwrap()
+                            };
+                            let count = self.term(Term::Constant(items.len()));
+                            self.term(Term::Named("$array".to_string(), vec![first, count]))
+                        }
+                        Expr::Repeat { value, count } => {
+                            let count_kind = self.source.exprs[*count].kind.clone();
+                            let length = match count_kind {
+                                Expr::Int(text) => match crate::generics::const_arguments::literal(&text) {
+                                    Some(value) => self.term(Term::Constant(value)),
+                                    None => 0usize,
+                                },
+                                Expr::Path(path) if path.qualification.is_none() && path.args.is_empty() =>
+                                    env.get(&path.name).copied().unwrap_or(0usize),
+                                _ => 0usize,
+                            };
+                            self.term(Term::Named("$array".to_string(), vec![*exprs.get(value).unwrap(), length]))
+                        }
+                        Expr::Macro { name, args, .. } if name == "vec" => {
+                            let first = if args.is_empty() {
+                                0
+                            } else {
+                                *exprs.get(&args[0]).unwrap()
+                            };
+                            self.term(Term::Named("Vec".to_string(), vec![first]))
+                        }
+                        Expr::Call { callee, args } => {
+                            if let Expr::Path(path) = self.source.exprs[*callee].kind.clone() {
+                                let mut ts = Vec::new();
+                                for e in args {
+                                    ts.push(*exprs.get(e).unwrap());
+                                }
+                                if let Some(target) =
+                                    self.lookup(&function.module, &path, expression.span)
+                                {
+                                    self.call(
+                                        caller,
+                                        target.index,
+                                        &path.args,
+                                        &ts,
+                                        expression.span,
+                                    )
+                                } else if path.qualification.is_none() && path.name == "Box::new" && ts.len() == 1 {
+                                    self.term(Term::Named("Box".to_string(), ts))
+                                } else if path.qualification.is_none() && (path.name == "Vec::new"
+                                    || path.name == "Vec::with_capacity")
+                                {
+                                    let inner = if path.args.is_empty() {
+                                        0
+                                    } else {
+                                        type_term(self.source, path.args[0], &env, &mut self.terms)
+                                    };
+                                    self.term(Term::Named("Vec".to_string(), vec![inner]))
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            }
+                        }
+                        Expr::Method {
+                            receiver,
+                            name,
+                            args,
+                            ..
+                        } => {
+                            if name == "clone" && args.is_empty() {
+                                *exprs.get(receiver).unwrap()
+                            } else {
+                                // Method syntax never denotes a same-spelled free
+                                // function. Its selected witness belongs to typing.
+                                0
+                            }
+                        }
+                        Expr::Index { value, .. } => {
+                            match &self.terms[*exprs.get(value).unwrap()] {
+                                Term::Named(name, kids)
+                                    if (name == "Vec"
+                                        || name == "[]"
+                                        || name == "$array")
+                                        && !kids.is_empty() =>
+                                {
+                                    kids[0]
+                                }
+                                _ => 0,
+                            }
+                        }
+                        Expr::Block(b) => *blocks.get(b).unwrap_or(&0),
+                        Expr::If { then_block, .. } | Expr::IfLet { then_block, .. } => {
+                            *blocks.get(then_block).unwrap_or(&0)
+                        }
+                        Expr::Binary { left, .. } => *exprs.get(left).unwrap(),
+                        Expr::Return(Some(e)) | Expr::Break(Some(e)) => *exprs.get(e).unwrap(),
+                        Expr::Struct { path, .. } => {
+                            let mut ts = Vec::new();
+                            for t in &path.args {
+                                ts.push(type_term(self.source, *t, &env, &mut self.terms));
+                            }
+                            self.term(Term::Named(path.name.as_str().to_string(), ts))
+                        }
+                        _ => 0,
+                    };
+                    exprs.insert(id, value);
+                }
+            }
+        }
+    }
+}
+fn finite(source: &Program) -> Result<(), Diagnostic> {
+    let mut analysis = Analysis {
+        source,
+        resolution: crate::resolve::Resolver::new(source)?,
+        terms: vec![Term::Unknown],
+        generics: Vec::new(),
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        count: 0,
+    };
+    for i in 0..source.functions.len() {
+        let f = &source.functions[i];
+        let env = variables(
+            source,
+            &f.generics,
+            &mut analysis.terms,
+            &mut analysis.count,
+        );
+        let mut nodes = Vec::new();
+        for t in env.values() {
+            if let Term::Variable(v) | Term::ConstantVariable(v) = analysis.terms[*t] {
+                nodes.push(v);
+            }
+        }
+        analysis.generics.push(env);
+        analysis.nodes.push(nodes);
+    }
+    for i in 0..source.functions.len() {
+        if !analysis.nodes[i].is_empty() {
+            analysis.function(i);
+        }
+    }
+    let groups = components(analysis.count, &analysis.edges);
+    for edge in &analysis.edges {
+        if groups[edge.from] == groups[edge.to] && edge.expanding {
+            return Err(Diagnostic::new(
+                edge.span,
+                "E_RECURSION",
+                "generic parameter flow expands a type inside a recursive component",
+            ));
+        }
+    }
+    for edge in &analysis.edges {
+        if groups[edge.from] == groups[edge.to] && edge.unknown {
+            return Err(Diagnostic::new(
+                edge.span,
+                "E_GENERIC_ARGS",
+                "recursive generic call needs explicit type arguments to determine finite instantiation",
+            ));
+        }
+    }
+    Ok(())
+}
+fn trait_applications(source: &Program) -> Result<(), Diagnostic> {
+    let mut edges = Vec::new();
+    for (index, declaration) in source.traits.iter().enumerate() {
+        for parameter in &declaration.generics {
+            if parameter.lifetime || parameter.constant {
+                return Err(Diagnostic::new(parameter.span, "E_UNSUPPORTED", "trait lifetime and const arguments require a separate source contract"));
+            }
+        }
+        for bound in &declaration.bounds {
+            if let Type::Path(path) = &source.types[*bound].kind {
+                if let TraitIdentity::Declared(parent) = bound_identity(source, path) {
+                    edges.push(Edge { from: index, to: parent, expanding: false, unknown: false, span: source.types[*bound].span });
+                }
+            }
+        }
+    }
+    let groups = components(source.traits.len(), &edges);
+    for edge in edges {
+        if groups[edge.from] == groups[edge.to] {
+            return Err(Diagnostic::new(edge.span, "E_TRAIT", "supertrait declarations form a cycle"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate(source: &Program) -> Result<(), Diagnostic> {
+    if !source.resolved {
+        // Direct callers use the same recorded identities as compilation.
+        return validate(&crate::resolve::resolve(source)?);
+    }
+    declarations(source)?;
+    dyn_traits::validate(source)?;
+    trait_applications(source)?;
+    type_families::validate(source)?;
+    const_functions::validate(source)?;
+    alias_cycles(source)?;
+    defaults::validate(source)?;
+    crate::generics::const_arguments::validate(source)?;
+    associated_bindings::validate(source)?;
+    lifetime_predicates::validate(source)?;
+    type_outlives::validate(source)?;
+    sized_bounds::validate(source)?;
+    phantom::validate(source)?;
+    constant_cycles(source)?;
+    finite_data(source)?;
+    coherence(source)?;
+    signatures(source)?;
+    finite(source)
+}
+
+// Trait selection uses concrete IR types. Prerequisites form a work graph rather
+// than a recursive search with a depth limit. Structural traits are coinductive;
+// a cycle made solely of user implementation prerequisites proves nothing.
+fn impl_arguments(
+    source: &Program,
+    types: &[crate::ir::Type],
+    applications: &BTreeMap<usize, (String, Vec<usize>)>,
+    implementation: &Impl,
+    mut work: Vec<(TypeId, usize)>,
+) -> Option<BTreeMap<String, usize>> {
+    use crate::ir::TypeKind;
+    for (pattern, _) in &work {
+        if defaults::application(source, *pattern) {
+            return defaults::impl_arguments(source, types, applications, implementation, &work, None);
+        }
+    }
+    let mut env = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    while let Some((pattern, actual)) = work.pop() {
+        let actual_type = types.get(actual)?;
+        if let Some(text) = source.constant_arguments.get(&pattern) {
+            if const_arguments::value(types, actual) != Some(const_arguments::Value::Known(const_arguments::literal(text)?)) { return None; }
+            continue;
+        }
+        match &source.types[pattern].kind {
+            Type::Path(path) => {
+                if path.qualification.is_some() { return None; }
+                let name: &str = path.name.as_str();
+                let mut generic = false;
+                for param in &implementation.generics {
+                    if path.declaration.is_none()
+                        && !param.lifetime
+                        && param.name == path.name
+                        && path.args.is_empty()
+                    {
+                        if param.constant != const_arguments::value(types, actual).is_some() { return None; }
+                        generic = true;
+                    }
+                }
+                if generic {
+                    if let Some(previous) = env.insert(path.name.clone(), actual) {
+                        if previous != actual {
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+                if source.resolved && path.declaration.is_none() && name == "str" {
+                    if !path.args.is_empty() || !matches!(actual_type.kind, TypeKind::Str) { return None; }
+                    continue;
+                }
+                let mut args = Vec::new();
+                for arg in &path.args {
+                    let lifetime = match &source.types[*arg].kind {
+                        Type::Path(p) => p.name.starts_with('\''),
+                        _ => false,
+                    };
+                    if !lifetime {
+                        args.push(*arg);
+                    }
+                }
+                let mut expanded = false;
+                for alias in &source.aliases {
+                    if qualified(&alias.module, &alias.name) == name
+                        && alias.generics.is_empty()
+                        && args.is_empty()
+                    {
+                        if aliases.insert((pattern, actual), ()).is_some() {
+                            return None;
+                        }
+                        work.push((alias.ty, actual));
+                        expanded = true;
+                        break;
+                    }
+                }
+                if expanded {
+                    continue;
+                }
+                if let Some((concrete_name, concrete_args)) = applications.get(&actual) {
+                    if concrete_name.as_str() != name || args.len() != concrete_args.len() {
+                        return None;
+                    }
+                    for i in 0..args.len() {
+                        work.push((args[i], concrete_args[i]));
+                    }
+                } else {
+                    match (&actual_type.kind, name) {
+                        (TypeKind::Vec { inner }, "Vec") | (TypeKind::Box { inner }, "Box") => {
+                            if args.len() != 1 {
+                                return None;
+                            }
+                            work.push((args[0], *inner));
+                        }
+                        (TypeKind::Unit, "()") => {
+                            if !args.is_empty() {
+                                return None;
+                            }
+                        }
+                        _ => {
+                            if !args.is_empty() || actual_type.name.as_str() != name {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            Type::Dyn(_) => {
+                let owner = dyn_traits::owner(source, pattern).ok()?;
+                if !matches!(actual_type.kind, TypeKind::Dyn { .. })
+                    || actual_type.name != dyn_traits::interface_name(source, owner) { return None; }
+            }
+            Type::Ref { mutable, inner, .. } => {
+                if let TypeKind::Ref {
+                    mutable: actual_mutable,
+                    inner: actual_inner,
+                } = actual_type.kind
+                {
+                    if *mutable != actual_mutable {
+                        return None;
+                    }
+                    work.push((*inner, actual_inner));
+                } else {
+                    return None;
+                }
+            }
+            Type::Slice(inner) => {
+                if let TypeKind::Slice {
+                    inner: actual_inner,
+                    ..
+                } = actual_type.kind
+                {
+                    work.push((*inner, actual_inner));
+                } else {
+                    return None;
+                }
+            }
+            Type::Array { inner, len } => {
+                if applications.contains_key(&actual) { return None; }
+                let TypeKind::Array { inner: actual_inner, .. } = actual_type.kind else { return None; };
+                let actual_length = crate::generics::const_arguments::array_length(types, actual)?;
+                let parameter = dimensions::parameter(len);
+                if implementation.generics.iter().any(|item| item.constant && parameter.as_ref() == Some(&item.name)) {
+                    let argument = crate::generics::const_arguments::handle(types, actual_length)?;
+                    if let Some(previous) = env.insert(parameter.unwrap(), argument) {
+                        if previous != argument { return None; }
+                    }
+                } else if Some(actual_length) != dimensions::known(len).map(|value| crate::generics::const_arguments::Value::Known(value)) {
+                    return None;
+                }
+                work.push((*inner, actual_inner));
+            }
+            Type::Tuple(parts) => match &actual_type.kind {
+                TypeKind::Unit if parts.is_empty() => {}
+                TypeKind::Struct { fields, .. }
+                    if parts.len() == fields.len() && !applications.contains_key(&actual)
+                        && actual_type.name.starts_with('(') && actual_type.name.ends_with(')') =>
+                {
+                    // Nominal tuple structs and rigid placeholders are not source tuples.
+                    for i in 0..parts.len() {
+                        if fields[i].name != format!("{i}") {
+                            return None;
+                        }
+                        work.push((parts[i], fields[i].ty));
+                    }
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(env)
+}
+
+/// Builtin predicates and source trait declarations have distinct identities,
+/// even when a declaration uses a builtin's short spelling.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TraitIdentity {
+    Builtin(String),
+    Declared(usize),
+    Applied(usize, Vec<usize>, Option<trait_regions::Argument>),
+    Unknown(String),
+}
+impl TraitIdentity {
+    pub(crate) fn declaration(&self) -> Option<usize> {
+        match self {
+            Self::Declared(index) | Self::Applied(index, _, _) => Some(*index),
+            _ => None,
+        }
+    }
+    pub(crate) fn arguments(&self) -> Vec<usize> {
+        match self { Self::Applied(_, arguments, _) => arguments.clone(), _ => Vec::new() }
+    }
+    pub(crate) fn region(&self) -> Option<&trait_regions::Argument> {
+        match self { Self::Applied(_, _, region) => region.as_ref(), _ => None }
+    }
+    pub(crate) fn implies(&self, required: &Self) -> bool {
+        if self == required { return true; }
+        let (Self::Applied(owner, arguments, Some(given)),
+            Self::Applied(other, values, Some(requested))) = (self, required) else { return false; };
+        owner == other && arguments == values && given.position == requested.position
+            && given.region == TraitRegion::Fresh
+    }
+    pub(crate) fn application(index: usize, arguments: Vec<usize>) -> Self {
+        if arguments.is_empty() { Self::Declared(index) } else { Self::Applied(index, arguments, None) }
+    }
+    pub(crate) fn head(&self) -> Self {
+        match self { Self::Applied(index, _, _) => Self::Declared(*index), _ => self.clone() }
+    }
+}
+/// Builtin supertrait contracts shared by assumptions and derive validation.
+pub(crate) fn builtin_parents(name: &str) -> Vec<String> {
+    match name {
+        "Copy" => vec!["Clone".to_string(), "Sized".to_string()],
+        "Clone" => vec!["Sized".to_string()],
+        "Ord" => vec![
+            "Eq".to_string(),
+            "PartialOrd".to_string(),
+            "PartialEq".to_string(),
+        ],
+        "Eq" | "PartialOrd" => vec!["PartialEq".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn builtin_trait(name: &str) -> bool {
+    matches!(name, "Copy" | "Clone" | "Data" | "Send" | "Sync" | "Ord" | "Eq"
+        | "PartialEq" | "PartialOrd" | "Drop" | "Sized")
+}
+
+pub(crate) fn bound_identity(source: &Program, path: &Path) -> TraitIdentity {
+    if path.qualification.is_some() {
+        return TraitIdentity::Unknown(format!("qualified associated type {}", path.name));
+    }
+    if let Some(declaration) = path.declaration {
+        return match source.declarations.get(declaration).map(|item| item.item) {
+            Some(Item::Trait(index)) => TraitIdentity::Declared(index),
+            _ => TraitIdentity::Unknown(path.name.clone()),
+        };
+    }
+    if !source.resolved {
+        if let Some(index) = source
+            .traits
+            .iter()
+            .position(|item| qualified(&item.module, &item.name) == path.name)
+        {
+            return TraitIdentity::Declared(index);
+        }
+    }
+    if builtin_trait(&path.name) {
+        TraitIdentity::Builtin(path.name.clone())
+    } else {
+        TraitIdentity::Unknown(path.name.clone())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Goal {
+    pub(crate) ty: usize,
+    pub(crate) bound: TraitIdentity,
+}
+struct Requirements {
+    children: Vec<Goal>,
+    structural: bool,
+    witness: Option<ImplementationWitness>,
+    infer: bool,
+    parameterized: Vec<(TypeId, usize, Option<BTreeMap<String, usize>>)>,
+    where_predicates: bool,
+}
+impl Requirements {
+    fn structural(children: Vec<Goal>) -> Self {
+        Self {
+            children,
+            structural: true,
+            witness: None,
+            infer: false,
+            parameterized: Vec::new(),
+            where_predicates: false,
+        }
+    }
+}
+
+/// A derived implementation covers its nominal constructor. Reuse the same
+/// normalized terms as ordinary coherence, without looking up a short spelling.
+pub(crate) fn derived_coherence(
+    source: &Program,
+    declaration: DeclarationId,
+    bound: &str,
+) -> Result<(), Diagnostic> {
+    let owner = &source.declarations[declaration];
+    for implementation in &source.impls {
+        let Some(trait_ty) = implementation.trait_ty else {
+            continue;
+        };
+        let Type::Path(path) = &source.types[trait_ty].kind else {
+            continue;
+        };
+        if bound_identity(source, path) != TraitIdentity::Builtin(bound.to_string()) {
+            continue;
+        }
+        let mut terms = Vec::new();
+        let mut next = 0;
+        let environment = variables(source, &implementation.generics, &mut terms, &mut next);
+        let target = signature_type(source, implementation.target, &environment, &mut terms)?;
+        let overlaps = match &terms[target] {
+            Term::Named(name, _) => *name == owner.name,
+            Term::Variable(_) | Term::Unknown => true,
+            Term::DeclaredTrait(_, _) | Term::ConstantVariable(_) | Term::Constant(_) => false,
+        };
+        if overlaps {
+            return Err(Diagnostic::new(
+                implementation.span,
+                "E_TRAIT",
+                &format!(
+                    "explicit {bound} implementation overlaps derive for {}",
+                    owner.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn add_bound(source: &Program, id: TypeId, ty: usize, children: &mut Vec<Goal>) -> bool {
+    if source.relaxed_bounds.contains(&id) { return true; }
+    if let Type::Path(path) = &source.types[id].kind {
+        if path.name.starts_with('\'') {
+            return true;
+        }
+        if !path.args.is_empty() {
+            return false;
+        }
+        children.push(Goal {
+            ty,
+            bound: bound_identity(source, path),
+        });
+        path.bindings.is_empty()
+    } else {
+        false
+    }
+}
+#[derive(Clone)]
+pub(crate) struct ImplementationWitness {
+    pub(crate) implementation: usize,
+    pub(crate) substitutions: BTreeMap<String, usize>,
+}
+/// Candidate filtering never proves a bound: the original structural matcher
+/// and prerequisite solver still validate each selected implementation.
+/// A generic or non-nominal target stays in the fallback set.
+pub(crate) struct ImplementationIndex {
+    by_trait: BTreeMap<TraitIdentity, Candidates>,
+    by_method: BTreeMap<String, Candidates>,
+    derived_bounds: BTreeMap<String, BTreeSet<String>>,
+}
+impl ImplementationIndex {
+    fn empty(source: &Program) -> Self {
+        let mut index = Self {
+            by_trait: BTreeMap::new(),
+            by_method: BTreeMap::new(),
+            derived_bounds: BTreeMap::new(),
+        };
+        for item in &source.structs {
+            index.derive_attributes(qualified(&item.module, &item.name), &item.attrs);
+        }
+        for item in &source.enums {
+            index.derive_attributes(qualified(&item.module, &item.name), &item.attrs);
+        }
+        index
+    }
+    fn derive_attributes(&mut self, name: String, attrs: &[Attribute]) {
+        for attr in attrs {
+            if attr.name == "derive" {
+                if !self.derived_bounds.contains_key(&name) {
+                    self.derived_bounds.insert(name.clone(), BTreeSet::new());
+                }
+                let bounds = self.derived_bounds.get_mut(&name).unwrap();
+                for arg in &attr.args {
+                    bounds.insert(arg.clone());
+                }
+            }
+        }
+    }
+    pub(crate) fn derived(
+        &self,
+        types: &[crate::ir::Type],
+        applications: &BTreeMap<usize, (String, Vec<usize>)>,
+        ty: usize,
+        bound: &str,
+    ) -> bool {
+        let name = match applications.get(&ty) {
+            Some((name, _)) => name,
+            None => &types[ty].name,
+        };
+        match self.derived_bounds.get(name) {
+            Some(bounds) => bounds.contains(&bound.to_string()),
+            None => false,
+        }
+    }
+    pub(crate) fn new(source: &Program) -> Result<Self, Diagnostic> {
+        phantom::validate(source)?;
+        let mut index = Self::empty(source);
+        for id in 0..source.impls.len() {
+            index.insert(source, id)?;
+        }
+        Ok(index)
+    }
+    fn insert(&mut self, source: &Program, id: usize) -> Result<(), Diagnostic> {
+        let implementation = &source.impls[id];
+        let mut terms = Vec::new();
+        let mut next = 0;
+        let environment = variables(source, &implementation.generics, &mut terms, &mut next);
+        let target = signature_type(source, implementation.target, &environment, &mut terms)?;
+        let head = match &terms[target] {
+            Term::Named(name, _)
+                if !matches!(name.as_str(), "&" | "&mut" | "[]" | "tuple" | "fn" | "!")
+                    && name != "$array" =>
+            {
+                term_head(&terms, target)
+            }
+            _ => None,
+        };
+        if let Some(trait_type) = implementation.trait_ty {
+            if let Type::Path(path) = &source.types[trait_type].kind {
+                let identity = bound_identity(source, path);
+                if !self.by_trait.contains_key(&identity) {
+                    self.by_trait
+                        .insert(identity.clone(), Candidates::default());
+                }
+                self.by_trait
+                    .get_mut(&identity)
+                    .unwrap()
+                    .insert(head.clone(), id);
+            }
+        }
+        let mut methods: BTreeSet<String> = BTreeSet::new();
+        for method in &implementation.methods {
+            let name = &source.functions[*method].name;
+            if methods.insert(name.clone()) {
+                if !self.by_method.contains_key(name) {
+                    self.by_method.insert(name.clone(), Candidates::default());
+                }
+                self.by_method
+                    .get_mut(name)
+                    .unwrap()
+                    .insert(head.clone(), id);
+            }
+        }
+
+        Ok(())
+    }
+    fn receiver_head<'a>(
+        types: &'a [crate::ir::Type],
+        applications: &'a BTreeMap<usize, (String, Vec<usize>)>,
+        ty: usize,
+    ) -> Option<&'a str> {
+        if let Some((name, _)) = applications.get(&ty) {
+            Some(name.as_str())
+        } else {
+            match &types[ty].kind {
+                crate::ir::TypeKind::Vec { .. } => Some("Vec"),
+                crate::ir::TypeKind::Box { .. } => Some("Box"),
+                _ if !types[ty].name.is_empty() => Some(types[ty].name.as_str()),
+                _ => None,
+            }
+        }
+    }
+    pub(crate) fn candidates(
+        &self,
+        types: &[crate::ir::Type],
+        applications: &BTreeMap<usize, (String, Vec<usize>)>,
+        ty: usize,
+        bound: &TraitIdentity,
+    ) -> Vec<usize> {
+        match self.by_trait.get(&bound.head()) {
+            Some(candidates) => candidates.matching(Self::receiver_head(types, applications, ty)),
+            None => Vec::new(),
+        }
+    }
+    /// Source inference uses this filter only to add conditional type equations.
+    /// Final implementation selection and prerequisite proofs remain separate.
+    pub(crate) fn trait_candidates_by_head(
+        &self,
+        trait_index: usize,
+        head: Option<&str>,
+    ) -> Vec<usize> {
+        match self.by_trait.get(&TraitIdentity::Declared(trait_index)) {
+            Some(candidates) => candidates.matching(head),
+            None => Vec::new(),
+        }
+    }
+    /// A method name and nominal receiver exclude unrelated implementations;
+    /// generic and structural targets still require the complete matcher.
+    pub(crate) fn method_candidates(
+        &self,
+        types: &[crate::ir::Type],
+        applications: &BTreeMap<usize, (String, Vec<usize>)>,
+        ty: usize,
+        name: &str,
+    ) -> Vec<usize> {
+        self.method_candidates_by_head(Self::receiver_head(types, applications, ty), name)
+    }
+    /// Definition inference uses the same canonical candidate filter before IR
+    /// types exist. This query supplies no implementation or bound authority.
+    pub(crate) fn method_candidates_by_head(&self, head: Option<&str>, name: &str) -> Vec<usize> {
+        let mut values = match self.by_method.get(&name.to_string()) {
+            Some(candidates) => candidates.matching(head),
+            None => Vec::new(),
+        };
+        // Preserve source-order diagnostics when fallback and nominal entries mix.
+        values.sort();
+        values
+    }
+
+    /// A provided associated function belongs to each implementation that does
+    /// not override it. This only supplies candidates; callers still prove the
+    /// implementation and enforce trait scope before selecting a function.
+    pub(crate) fn associated_method_candidates_by_head(
+        &self, source: &Program, head: Option<&str>, name: &str,
+    ) -> Vec<usize> {
+        let mut candidates = BTreeSet::new();
+        for candidate in self.method_candidates_by_head(head, name) {
+            candidates.insert(candidate);
+        }
+        for (owner, declaration) in source.traits.iter().enumerate() {
+            let provided = declaration.methods.iter().any(|method| {
+                let function = &source.functions[*method];
+                function.name == name && function.body.is_some()
+                    && function.params.first().is_none_or(|parameter| parameter.name != "self")
+            });
+            if !provided { continue; }
+            for candidate in self.trait_candidates_by_head(owner, head) {
+                candidates.insert(candidate);
+            }
+        }
+        let mut values = Vec::new();
+        for candidate in candidates { values.push(candidate); }
+        values
+    }
+
+    pub(crate) fn associated_method_candidates(
+        &self, source: &Program, types: &[crate::ir::Type],
+        applications: &BTreeMap<usize, (String, Vec<usize>)>, ty: usize, name: &str,
+    ) -> Vec<usize> {
+        self.associated_method_candidates_by_head(source, Self::receiver_head(types, applications, ty), name)
+    }
+}
+
+pub(crate) fn implementation_method(source: &Program, implementation: usize, name: &str) -> Option<usize> {
+    let implementation = &source.impls[implementation];
+    for method in &implementation.methods {
+        if source.functions[*method].name == name { return Some(*method); }
+    }
+    let trait_type = implementation.trait_ty?;
+    let Type::Path(path) = &source.types[trait_type].kind else { return None; };
+    let TraitIdentity::Declared(owner) = bound_identity(source, path) else { return None; };
+    for method in &source.traits[owner].methods {
+        let function = &source.functions[*method];
+        if function.name == name && function.body.is_some() { return Some(*method); }
+    }
+    None
+}
+
+pub(crate) fn select_implementation(
+    source: &Program,
+    index: &ImplementationIndex,
+    types: &[crate::ir::Type],
+    applications: &BTreeMap<usize, (String, Vec<usize>)>,
+    ty: usize,
+    bound: &TraitIdentity,
+) -> Option<ImplementationWitness> {
+    let mut selected = None;
+    for candidate in index.candidates(types, applications, ty, bound) {
+        let implementation = &source.impls[candidate];
+        let trait_type = match implementation.trait_ty {
+            Some(ty) => ty,
+            None => continue,
+        };
+        let path = match &source.types[trait_type].kind {
+            Type::Path(path) => path,
+            _ => continue,
+        };
+        if bound_identity(source, path) != bound.head() {
+            continue;
+        }
+        let region = trait_regions::argument(source, path);
+        if !trait_regions::matches(region.as_ref(), bound.region())
+            && !bound.region().is_some_and(|requested: &trait_regions::Argument| {
+                region.is_none() && trait_regions::independent_type_argument(source, implementation, path, requested.position)
+            }) { continue; }
+        let arguments = bound.arguments();
+        let mut written: Vec<TypeId> = Vec::new();
+        for argument in &path.args {
+            if !matches!(&source.types[*argument].kind, Type::Path(path) if path.name.starts_with('\'')) { written.push(*argument); }
+        }
+        if written.len() > arguments.len() { continue; }
+        let nominal = if !implementation.constants.is_empty() {
+            constant_receiver_nominal(source, implementation.target)
+        } else { operator_domains::receiver_nominal(source, implementation, bound) };
+        if let Some(nominal) = nominal {
+            // Nominal applications take priority over their storage representation.
+            // Operator selection preserves the same direct-head distinction as coherence.
+            let actual = if applications.contains_key(&ty) { Some(true) }
+                else if types.get(ty).is_some_and(|value| matches!(value.kind,
+                    crate::ir::TypeKind::Int { .. } | crate::ir::TypeKind::Bool
+                    | crate::ir::TypeKind::Char | crate::ir::TypeKind::F32 | crate::ir::TypeKind::F64)) { Some(false) }
+                else { None };
+            if actual.is_some_and(|actual| actual != nominal) { continue; }
+        }
+        let mut pairs = vec![(implementation.target, ty)];
+        let substitutions = if written.len() < arguments.len() {
+            defaults::impl_arguments(source, types, applications, implementation, &pairs, Some((trait_type, &arguments[..])))
+        } else {
+            for index in 0..written.len() { pairs.push((written[index], arguments[index])); }
+            impl_arguments(source, types, applications, implementation, pairs)
+        };
+        if let Some(substitutions) = substitutions {
+            // Coherence admits disjoint Sized and unsized implementations.
+            // Filter that same impossible substitution before selecting a witness.
+            let mut impossible = false;
+            for parameter in &implementation.generics {
+                if parameter_requires_sized(source, parameter) {
+                    if let Some(actual) = substitutions.get(&parameter.name) {
+                        if matches!(types[*actual].kind, crate::ir::TypeKind::Str | crate::ir::TypeKind::Slice { .. } | crate::ir::TypeKind::Dyn { .. }) {
+                            impossible = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if impossible { continue; }
+            if selected.is_some() {
+                return None;
+            }
+            selected = Some(ImplementationWitness {
+                implementation: candidate,
+                substitutions,
+            });
+        }
+    }
+    selected
+}
+
+fn trait_requirements(
+    source: &Program,
+    index: &ImplementationIndex,
+    types: &[crate::ir::Type],
+    applications: &BTreeMap<usize, (String, Vec<usize>)>,
+    goal: &Goal,
+    rigid: &BTreeMap<usize, BTreeSet<TraitIdentity>>,
+    inferred: &BTreeMap<Goal, ImplementationWitness>,
+) -> Option<Requirements> {
+    use crate::ir::TypeKind;
+    let ty = types.get(goal.ty)?;
+    if let Some(assumptions) = rigid.get(&goal.ty) {
+        if assumptions.contains(&goal.bound) || (goal.bound.region().is_some()
+            && assumptions.iter().any(|assumption: &TraitIdentity| assumption.implies(&goal.bound))) {
+            return Some(Requirements::structural(Vec::new()));
+        }
+        // An opaque parameter has no inferred builtin properties. User blanket
+        // implementations can still prove declared traits through prerequisites.
+        if matches!(goal.bound, TraitIdentity::Builtin(_)) {
+            return None;
+        }
+    }
+    let bound = match &goal.bound {
+        TraitIdentity::Builtin(name) => name.as_str(),
+        TraitIdentity::Declared(_) | TraitIdentity::Applied(_, _, _) => "",
+        TraitIdentity::Unknown(_) => return None,
+    };
+    if bound == "Send" || bound == "Sync" {
+        if let Some(argument) = phantom::argument(applications, goal.ty) {
+            return Some(Requirements::structural(vec![Goal { ty: argument, bound: goal.bound.clone() }]));
+        }
+    }
+    if bound == "Sized" {
+        let mut children = Vec::new();
+        match &ty.kind {
+            TypeKind::Str | TypeKind::Slice { .. } | TypeKind::Function { .. } | TypeKind::Dyn { .. } => return None,
+            TypeKind::Array { inner, .. } => children.push(Goal { ty: *inner, bound: goal.bound.clone() }),
+            TypeKind::Struct { fields, .. } => {
+                for field in fields { children.push(Goal { ty: field.ty, bound: goal.bound.clone() }); }
+            }
+            TypeKind::Enum { variants, .. } => {
+                for variant in variants { for field in &variant.fields {
+                    children.push(Goal { ty: field.ty, bound: goal.bound.clone() });
+                } }
+            }
+            _ => {}
+        }
+        return Some(Requirements::structural(children));
+    }
+    if bound == "Copy" {
+        return if crate::check::is_copy(types, goal.ty) {
+            Some(Requirements::structural(Vec::new()))
+        } else {
+            None
+        };
+    }
+    if bound == "Data" {
+        let mut children = Vec::new();
+        match &ty.kind {
+            TypeKind::Function { .. }
+            | TypeKind::Dyn { .. }
+            | TypeKind::World
+            | TypeKind::Arguments
+            | TypeKind::Environment
+            | TypeKind::ExitStatus
+            | TypeKind::Stdout
+            | TypeKind::Stdin
+            | TypeKind::Stderr
+            | TypeKind::Directory
+            | TypeKind::ReadDirectory
+            | TypeKind::ReadFile
+            | TypeKind::Image
+            | TypeKind::Channel
+            | TypeKind::Worker
+            | TypeKind::ReadRegion
+            | TypeKind::ForeignCommand
+            | TypeKind::ForeignSession
+            | TypeKind::NullDevice
+            | TypeKind::File
+            | TypeKind::Process
+            | TypeKind::Clock
+            | TypeKind::Child
+            | TypeKind::Listener
+            | TypeKind::Readiness
+            | TypeKind::Entropy
+            | TypeKind::Stop
+            | TypeKind::Connector
+            | TypeKind::TcpPort
+            | TypeKind::TemporaryFiles => return None,
+            TypeKind::Ref { inner, .. }
+            | TypeKind::Slice { inner, .. }
+            | TypeKind::Vec { inner }
+            | TypeKind::Box { inner }
+            | TypeKind::Cell { inner }
+            | TypeKind::RefCell { inner }
+            | TypeKind::Array { inner, .. } => {
+                children.push(Goal {
+                    ty: *inner,
+                    bound: goal.bound.clone(),
+                });
+            }
+            TypeKind::Guard { reference, .. } => {
+                children.push(Goal {
+                    ty: *reference,
+                    bound: goal.bound.clone(),
+                });
+            }
+            TypeKind::Struct { fields, .. } => {
+                for field in fields {
+                    children.push(Goal {
+                        ty: field.ty,
+                        bound: goal.bound.clone(),
+                    });
+                }
+            }
+            TypeKind::Enum { variants, .. } => {
+                for variant in variants {
+                    for field in &variant.fields {
+                        children.push(Goal {
+                            ty: field.ty,
+                            bound: goal.bound.clone(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Some(Requirements::structural(children));
+    }
+    let automatic = bound == "Send" || bound == "Sync";
+    let comparison =
+        bound == "Ord" || bound == "Eq" || bound == "PartialOrd" || bound == "PartialEq";
+    let clone = bound == "Clone";
+    if automatic || comparison || clone {
+        let mut children = Vec::new();
+        let mut structural = true;
+        match &ty.kind {
+            TypeKind::Unit | TypeKind::Bool | TypeKind::Char | TypeKind::Int { .. } => {}
+            TypeKind::Function { .. } | TypeKind::Dyn { .. } => return None,
+            TypeKind::Str => {
+                if !automatic && !comparison {
+                    return None;
+                }
+            }
+            TypeKind::F32 | TypeKind::F64 => {
+                if bound == "Ord" || bound == "Eq" {
+                    return None;
+                }
+            }
+            TypeKind::World
+            | TypeKind::Arguments
+            | TypeKind::Environment
+            | TypeKind::ExitStatus
+            | TypeKind::Stdout
+            | TypeKind::Stdin
+            | TypeKind::Stderr
+            | TypeKind::Directory
+            | TypeKind::ReadDirectory
+            | TypeKind::ReadFile
+            | TypeKind::Image
+            | TypeKind::Channel
+            | TypeKind::Worker
+            | TypeKind::ReadRegion
+            | TypeKind::ForeignCommand
+            | TypeKind::ForeignSession
+            | TypeKind::NullDevice
+            | TypeKind::File
+            | TypeKind::Process
+            | TypeKind::Clock
+            | TypeKind::Child
+            | TypeKind::Listener
+            | TypeKind::Readiness
+            | TypeKind::Entropy
+            | TypeKind::Stop
+            | TypeKind::Connector
+            | TypeKind::TcpPort
+            | TypeKind::TemporaryFiles => {
+                return None;
+            }
+            TypeKind::Vec { inner } | TypeKind::Box { inner } | TypeKind::Array { inner, .. } => {
+                children.push(Goal {
+                    ty: *inner,
+                    bound: goal.bound.clone(),
+                })
+            }
+            // Cells move with their payload but are never shared between
+            // threads; comparison and Clone come from declared library impls.
+            TypeKind::Cell { inner } | TypeKind::RefCell { inner } => {
+                if bound == "Send" {
+                    children.push(Goal {
+                        ty: *inner,
+                        bound: goal.bound.clone(),
+                    })
+                } else if bound == "Sync" {
+                    return None;
+                } else {
+                    structural = false;
+                }
+            }
+            TypeKind::Guard { .. } => {
+                if automatic {
+                    return None;
+                }
+                structural = false;
+            }
+            TypeKind::Ref { inner, mutable } | TypeKind::Slice { inner, mutable } => {
+                if clone {
+                    if *mutable {
+                        return None;
+                    }
+                } else {
+                    let child_bound = if bound == "Send" && !*mutable {
+                        "Sync"
+                    } else {
+                        bound
+                    };
+                    children.push(Goal {
+                        ty: *inner,
+                        bound: TraitIdentity::Builtin(child_bound.to_string()),
+                    });
+                }
+            }
+            TypeKind::Struct { fields, .. } => {
+                let mut tuple = ty.name.starts_with('(') && ty.name.ends_with(')');
+                for i in 0..fields.len() {
+                    if fields[i].name != format!("{i}") {
+                        tuple = false;
+                    }
+                }
+                if automatic || tuple || index.derived(types, applications, goal.ty, bound) {
+                    for field in fields {
+                        children.push(Goal {
+                            ty: field.ty,
+                            bound: goal.bound.clone(),
+                        });
+                    }
+                } else {
+                    structural = false;
+                }
+            }
+            TypeKind::Enum { variants, .. } => {
+                if automatic || index.derived(types, applications, goal.ty, bound) {
+                    for variant in variants {
+                        for field in &variant.fields {
+                            children.push(Goal {
+                                ty: field.ty,
+                                bound: goal.bound.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    structural = false;
+                }
+            }
+        }
+        if structural {
+            return Some(Requirements::structural(children));
+        }
+    }
+    let selected = match inferred.get(goal) {
+        Some(witness) => witness.clone(),
+        None => select_implementation(source, index, types, applications, goal.ty, &goal.bound)?,
+    };
+    let implementation = &source.impls[selected.implementation];
+    let typed = implementation.generics.iter().any(|parameter| {
+        !parameter.lifetime
+            && (!selected.substitutions.contains_key(&parameter.name)
+                || parameter.bounds.iter().any(|bound| {
+                    matches!(&source.types[*bound].kind,
+                Type::Path(path) if !path.args.is_empty())
+                }))
+    });
+    if typed && !inferred.contains_key(goal) {
+        return Some(Requirements {
+            children: Vec::new(),
+            structural: false,
+            witness: Some(selected),
+            infer: true,
+            parameterized: Vec::new(),
+            where_predicates: false,
+        });
+    }
+    let env = &selected.substitutions;
+    let mut children = Vec::new();
+    let mut parameterized = Vec::new();
+    for param in &implementation.generics {
+        if param.lifetime {
+            continue;
+        }
+        let concrete = *env.get(&param.name)?;
+        if parameter_requires_sized(source, param) {
+            children.push(Goal { ty: concrete, bound: TraitIdentity::Builtin("Sized".to_string()) });
+        }
+        for constraint in &param.bounds {
+            if !add_bound(source, *constraint, concrete, &mut children) {
+                parameterized.push((*constraint, concrete, None));
+            }
+        }
+    }
+    let mut where_predicates = !implementation.predicates.is_empty();
+    if let Some(index) = goal.bound.declaration() {
+        let arguments = goal.bound.arguments();
+        let declaration = &source.traits[index];
+        if declaration.generics.len() != arguments.len() { return None; }
+        let mut declared: BTreeMap<String, usize> = BTreeMap::new();
+        declared.insert("Self".to_string(), goal.ty);
+        declared.insert(format!("$family::trait:{index}"), goal.ty);
+        for (position, parameter) in declaration.generics.iter().enumerate() {
+            let argument = arguments[position];
+            declared.insert(parameter.name.clone(), argument);
+            if parameter_requires_sized(source, parameter) {
+                children.push(Goal { ty: argument, bound: TraitIdentity::Builtin("Sized".to_string()) });
+            }
+        }
+        for (position, parameter) in declaration.generics.iter().enumerate() {
+            for constraint in &parameter.bounds {
+                if !add_bound(source, *constraint, arguments[position], &mut children) {
+                    parameterized.push((*constraint, arguments[position], Some(declared.clone())));
+                }
+            }
+        }
+        where_predicates = where_predicates || !source.traits[index].predicates.is_empty();
+        for constraint in &source.traits[index].bounds {
+            if !add_bound(source, *constraint, goal.ty, &mut children) {
+                parameterized.push((*constraint, goal.ty, Some(declared.clone())));
+            }
+        }
+    }
+    Some(Requirements {
+        children,
+        structural: false,
+        witness: Some(selected),
+        infer: false,
+        parameterized,
+        where_predicates,
+    })
+}
+
+/// Select a bare trait bound for a concrete type, including every prerequisite.
+/// Parameterized bounds are deliberately rejected until the caller supplies
+/// their explicit witness/type arguments. Unknown or cyclic user bounds fail.
+pub fn satisfies(
+    source: &Program,
+    types: &[crate::ir::Type],
+    applications: &BTreeMap<usize, (String, Vec<usize>)>,
+    ty: usize,
+    bound: &str,
+) -> bool {
+    let identity = if let Some(index) = source
+        .traits
+        .iter()
+        .position(|item| qualified(&item.module, &item.name) == bound)
+    {
+        TraitIdentity::Declared(index)
+    } else {
+        TraitIdentity::Builtin(bound.to_string())
+    };
+    let Ok(index) = ImplementationIndex::new(source) else {
+        return false;
+    };
+    satisfies_resolved(source, &index, types, applications, ty, &identity)
+}
+
+pub(crate) fn satisfies_resolved(
+    source: &Program,
+    index: &ImplementationIndex,
+    types: &[crate::ir::Type],
+    applications: &BTreeMap<usize, (String, Vec<usize>)>,
+    ty: usize,
+    bound: &TraitIdentity,
+) -> bool {
+    satisfies_under(
+        source,
+        index,
+        types,
+        applications,
+        ty,
+        bound,
+        &BTreeMap::new(),
+    )
+}
+
+pub(crate) fn satisfies_under(
+    source: &Program,
+    index: &ImplementationIndex,
+    types: &[crate::ir::Type],
+    applications: &BTreeMap<usize, (String, Vec<usize>)>,
+    ty: usize,
+    bound: &TraitIdentity,
+    rigid: &BTreeMap<usize, BTreeSet<TraitIdentity>>,
+) -> bool {
+    let mut solver = BoundSolver::new(ty, bound.clone());
+    loop {
+        match solver.advance(BoundContext {
+            source,
+            index,
+            types,
+            applications,
+            rigid,
+        }) {
+            BoundStep::Done(valid) => return valid,
+            BoundStep::Infer { goal, .. } => solver.inferred(goal, None),
+            BoundStep::Validate { goal, .. } => solver.validated(goal, None),
+        }
+    }
+}
+
+fn alias_cycles(source: &Program) -> Result<(), Diagnostic> {
+    match alias_cycle_problems(source).into_iter().next() {
+        Some((_, problem)) => Err(problem),
+        None => Ok(()),
+    }
+}
+pub(crate) fn alias_cycle_problems(source: &Program) -> Vec<(usize, Diagnostic)> {
+    let mut names = BTreeMap::new();
+    for i in 0..source.aliases.len() {
+        names.insert(
+            qualified(&source.aliases[i].module, &source.aliases[i].name),
+            i,
+        );
+    }
+    let mut edges = Vec::new();
+    for i in 0..source.aliases.len() {
+        let alias = &source.aliases[i];
+        let mut stack = vec![alias.ty];
+        while let Some(ty) = stack.pop() {
+            if let Type::Path(path) = &source.types[ty].kind {
+                let mut parameter = false;
+                for g in &alias.generics {
+                    if path.qualification.is_none() && path.declaration.is_none() && g.name == path.name {
+                        parameter = true;
+                    }
+                }
+                if !parameter && path.qualification.is_none() {
+                    if let Some(to) = names.get(&path.name) {
+                        edges.push(Edge {
+                            from: i,
+                            to: *to,
+                            expanding: false,
+                            unknown: false,
+                            span: alias.span,
+                        });
+                    }
+                }
+            }
+            for child in type_children(source, ty) {
+                stack.push(child);
+            }
+        }
+    }
+    let groups = components(source.aliases.len(), &edges);
+    let mut problems = BTreeMap::new();
+    for edge in edges {
+        if groups[edge.from] == groups[edge.to] {
+            if !problems.contains_key(&edge.from) {
+                problems.insert(
+                    edge.from,
+                    Diagnostic::new(edge.span, "E_TYPE", "recursive type alias"),
+                );
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for problem in problems {
+        result.push(problem);
+    }
+    result
+}
+#[derive(Clone)]
+enum Normalize {
+    Enter(usize),
+    Alias(usize, usize),
+    Family(usize, usize),
+    Node(usize, String, Vec<usize>),
+    DeclaredTrait(usize, usize, Vec<usize>),
+}
+fn normalize(source: &Program, term: usize, terms: &mut Vec<Term>) -> Result<usize, Diagnostic> {
+    let mut done = BTreeMap::new();
+    let mut tasks = vec![Normalize::Enter(term)];
+    let mut families: Vec<(String, Vec<usize>)> = Vec::new();
+    let defaults = defaults::templates(source);
+    while let Some(task) = tasks.pop() {
+        match task {
+            Normalize::Enter(id) => {
+                if done.contains_key(&id) {
+                    continue;
+                }
+                match terms[id].clone() {
+                    Term::DeclaredTrait(declaration, kids) => {
+                        tasks.push(Normalize::DeclaredTrait(id, declaration, kids.clone()));
+                        for child in kids {
+                            tasks.push(Normalize::Enter(child));
+                        }
+                    }
+                    Term::Named(name, kids) => {
+                        if let Some((implementation, member)) = type_families::definition(source, &name) {
+                            for (previous, arguments) in &families {
+                                if *previous != name || arguments.len() != kids.len() { continue; }
+                                let mut contains = true;
+                                for position in 0..kids.len() { contains = contains && type_families::contains(terms, kids[position], arguments[position]); }
+                                if contains { return Err(Diagnostic::new(source.impls[implementation].associated[member].span,
+                                    "E_RECURSION", "associated family definition recurs without decreasing its arguments")); }
+                            }
+                            let expanded = type_families::expand(source, implementation, member, &kids, terms)?;
+                            families.push((name, kids));
+                            tasks.push(Normalize::Family(id, expanded));
+                            tasks.push(Normalize::Enter(expanded));
+                            continue;
+                        }
+                        if let Some(parameters) = defaults.get(&name) {
+                            if kids.len() < parameters.len() {
+                                if let Some(default) = parameters[kids.len()].default {
+                                    let mut environment = BTreeMap::new();
+                                    for position in 0..kids.len() {
+                                        environment.insert(parameters[position].name.clone(), kids[position]);
+                                    }
+                                    parameter_projection_terms(source, &parameters[..kids.len()], &mut environment, terms);
+                                    let mut arguments = kids;
+                                    arguments.push(type_term(source, default, &environment, terms));
+                                    let expanded = push(terms, Term::Named(name, arguments));
+                                    tasks.push(Normalize::Alias(id, expanded));
+                                    tasks.push(Normalize::Enter(expanded));
+                                    continue;
+                                }
+                            }
+                        }
+                        let mut alias = None;
+                        for a in &source.aliases {
+                            if qualified(&a.module, &a.name) == name {
+                                alias = Some(a);
+                                break;
+                            }
+                        }
+                        if let Some(a) = alias {
+                            if a.generics.len() != kids.len() {
+                                return Err(Diagnostic::new(
+                                    a.span,
+                                    "E_TYPE",
+                                    "type alias argument count differs",
+                                ));
+                            }
+                            let mut env = BTreeMap::new();
+                            for i in 0..kids.len() {
+                                env.insert(a.generics[i].name.clone(), kids[i]);
+                            }
+                            let expanded = type_term(source, a.ty, &env, terms);
+                            tasks.push(Normalize::Alias(id, expanded));
+                            tasks.push(Normalize::Enter(expanded));
+                        } else {
+                            tasks.push(Normalize::Node(id, name, kids.clone()));
+                            for ir in kids {
+                                tasks.push(Normalize::Enter(ir));
+                            }
+                        }
+                    }
+                    _ => {
+                        done.insert(id, id);
+                    }
+                }
+            }
+            Normalize::Family(id, expanded) => {
+                families.pop();
+                let normalized = *done.get(&expanded).unwrap();
+                done.insert(id, normalized);
+            }
+            Normalize::Alias(id, expanded) => {
+                let normalized = *done.get(&expanded).unwrap();
+                done.insert(id, normalized);
+            }
+            Normalize::DeclaredTrait(id, declaration, kids) => {
+                let mut normalized = Vec::new();
+                for child in kids {
+                    normalized.push(*done.get(&child).unwrap());
+                }
+                let new = push(terms, Term::DeclaredTrait(declaration, normalized));
+                done.insert(id, new);
+            }
+            Normalize::Node(id, name, kids) => {
+                let mut normalized = Vec::new();
+                for ir in kids {
+                    normalized.push(*done.get(&ir).unwrap());
+                }
+                let new = push(terms, Term::Named(name, normalized));
+                done.insert(id, new);
+            }
+        }
+    }
+    Ok(*done.get(&term).unwrap())
+}
+fn equivalent(terms: &[Term], a: usize, b: usize) -> bool {
+    let mut stack = vec![(a, b)];
+    while let Some((a, b)) = stack.pop() {
+        match (&terms[a], &terms[b]) {
+            (Term::Variable(x), Term::Variable(y)) if x == y => {}
+            (Term::ConstantVariable(x), Term::ConstantVariable(y)) if x == y => {}
+            (Term::Constant(x), Term::Constant(y)) if x == y => {}
+            (Term::DeclaredTrait(a, ak), Term::DeclaredTrait(b, bk))
+                if a == b && ak.len() == bk.len() =>
+            {
+                for (a, b) in ak.iter().zip(bk) {
+                    stack.push((*a, *b));
+                }
+            }
+            (Term::Named(an, ak), Term::Named(bn, bk)) if an == bn && ak.len() == bk.len() => {
+                for i in 0..ak.len() {
+                    stack.push((ak[i], bk[i]));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+fn signature_type(
+    source: &Program,
+    id: TypeId,
+    env: &BTreeMap<String, usize>,
+    terms: &mut Vec<Term>,
+) -> Result<usize, Diagnostic> {
+    let environment = self_projection_environment(source, id, env, terms)?;
+    let raw = type_term(source, id, &environment, terms);
+    normalize(source, raw, terms)
+}
+fn bound_closure(
+    source: &Program,
+    first: usize,
+    self_ty: usize,
+    terms: &mut Vec<Term>,
+) -> Result<Vec<usize>, Diagnostic> {
+    let mut result = Vec::new();
+    let mut pending = vec![first];
+    while let Some(bound) = pending.pop() {
+        if result
+            .iter()
+            .any(|previous| equivalent(terms, bound, *previous))
+        {
+            continue;
+        }
+        result.push(bound);
+        match terms[bound].clone() {
+            Term::Named(name, args) => {
+                if name == "$associated-bound" {
+                    for constraint in args { pending.push(constraint); }
+                    continue;
+                }
+                let parents = match name.as_str() {
+                    "Fn" => vec!["FnMut".to_string()],
+                    "FnMut" => vec!["FnOnce".to_string()],
+                    _ => builtin_parents(&name),
+                };
+                for parent in parents {
+                    pending.push(push(terms, Term::Named(parent, args.clone())));
+                }
+            }
+            Term::DeclaredTrait(index, args) => {
+                let declaration = &source.traits[index];
+                if declaration.generics.len() != args.len() {
+                    continue;
+                }
+                let mut env = BTreeMap::new();
+                env.insert("Self".to_string(), self_ty);
+                for (parameter, argument) in declaration.generics.iter().zip(args) {
+                    env.insert(parameter.name.clone(), argument);
+                }
+                for parent in &declaration.bounds {
+                    pending.push(signature_type(source, *parent, &env, terms)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+fn known_bounds(
+    source: &Program,
+    parameters: &[GenericParam],
+    env: &BTreeMap<String, usize>,
+    terms: &mut Vec<Term>,
+) -> Result<Vec<(usize, usize)>, Diagnostic> {
+    let mut known = Vec::new();
+    for p in parameters {
+        if p.lifetime {
+            continue;
+        }
+        let ty = match env.get(&p.name) {
+            Some(t) => *t,
+            None => continue,
+        };
+        if parameter_requires_sized(source, p) {
+            let sized = push(terms, Term::Named("Sized".to_string(), Vec::new()));
+            known.push((ty, sized));
+        }
+        for b in &p.bounds {
+            if source.relaxed_bounds.contains(b) { continue; }
+            let mut bound_env = env.clone();
+            bound_env.insert("$bound-self".to_string(), ty);
+            let bound = signature_type(source, *b, &bound_env, terms)?;
+            for parent in bound_closure(source, bound, ty, terms)? {
+                known.push((ty, parent));
+            }
+        }
+    }
+    Ok(known)
+}
+
+fn where_bounds(
+    source: &Program,
+    predicates: &[WherePredicate],
+    env: &BTreeMap<String, usize>,
+    terms: &mut Vec<Term>,
+) -> Result<Vec<(usize, usize)>, Diagnostic> {
+    let mut known = Vec::new();
+    for predicate in predicates {
+        let receiver = signature_type(source, predicate.target, env, terms)?;
+        for bound in &predicate.bounds {
+            let mut bound_env = env.clone();
+            bound_env.insert("$bound-self".to_string(), receiver);
+            let bound = signature_type(source, *bound, &bound_env, terms)?;
+            for inherited in bound_closure(source, bound, receiver, terms)? {
+                known.push((receiver, inherited));
+            }
+        }
+    }
+    Ok(known)
+}
+
+fn prove_where_bounds(
+    source: &Program,
+    index: &ImplementationIndex,
+    predicates: &[WherePredicate],
+    env: &BTreeMap<String, usize>,
+    terms: &mut Vec<Term>,
+    known: &[(usize, usize)],
+    message: &str,
+) -> Result<(), Diagnostic> {
+    for predicate in predicates {
+        let receiver = signature_type(source, predicate.target, env, terms)?;
+        for bound in &predicate.bounds {
+            let bound = bound_type(source, *bound, receiver, env, terms)?;
+            if !signature_bounds::prove(source, index, terms, receiver, bound, known)? {
+                return Err(Diagnostic::new(predicate.span, "E_TRAIT", message));
+            }
+        }
+    }
+    Ok(())
+}
+fn symbolic_bound(
+    terms: &mut Vec<Term>,
+    ty: usize,
+    bound: usize,
+    known: &[(usize, usize)],
+) -> bool {
+    let mut pending = vec![(ty, bound)];
+    while let Some((ty, bound)) = pending.pop() {
+        let mut found = false;
+        for (known_ty, known_bound) in known {
+            if equivalent(terms, ty, *known_ty) && (equivalent(terms, bound, *known_bound)
+                || trait_regions::symbolic_implies(terms, *known_bound, bound)) {
+                found = true;
+                break;
+            }
+        }
+        if found {
+            continue;
+        }
+        if let Term::Named(name, constraints) = terms[bound].clone() {
+            if name == "$associated-bound" {
+                for constraint in constraints { pending.push((ty, constraint)); }
+                continue;
+            }
+        }
+        let (name, args) = match terms[bound].clone() {
+            Term::Named(n, a) => (n, a),
+            _ => return false,
+        };
+        if !args.is_empty() {
+            return false;
+        }
+        let (type_name, children) = match terms[ty].clone() {
+            Term::Named(n, a) => (n, a),
+            _ => return false,
+        };
+        let marker = name == "Copy"
+            || name == "Clone"
+            || name == "Data"
+            || name == "Send"
+            || name == "Sync"
+            || name == "Eq"
+            || name == "Ord"
+            || name == "PartialEq"
+            || name == "PartialOrd";
+        if !marker {
+            return false;
+        }
+        match type_name.as_str() {
+            "bool" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32"
+            | "i64" | "i128" | "isize" | "char" => {}
+            "f64" | "f32" => {
+                if name == "Eq" || name == "Ord" {
+                    return false;
+                }
+            }
+            "str" | "$primitive:str" => {
+                if !matches!(
+                    name.as_str(),
+                    "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Send" | "Sync"
+                ) {
+                    return false;
+                }
+            }
+            "$std::marker::PhantomData" if children.len() == 1usize => {
+                if name == "Send" || name == "Sync" { pending.push((children[0], bound)); }
+            }
+            "String" => {
+                if name == "Copy" {
+                    return false;
+                }
+            }
+            "Vec" | "Box" => {
+                if name == "Copy" {
+                    return false;
+                }
+                for child in children {
+                    pending.push((child, bound));
+                }
+            }
+            "tuple" => {
+                for child in children {
+                    pending.push((child, bound));
+                }
+            }
+            "&" => {
+                if name != "Copy" && name != "Clone" {
+                    let required = if name == "Send" {
+                        push(terms, Term::Named("Sync".to_string(), Vec::new()))
+                    } else {
+                        bound
+                    };
+                    for child in children {
+                        pending.push((child, required));
+                    }
+                }
+            }
+            "&mut" => {
+                if name == "Copy" || name == "Clone" {
+                    return false;
+                }
+                for child in children {
+                    pending.push((child, bound));
+                }
+            }
+            "$array" if children.len() == 2usize => {
+                pending.push((children[0], bound));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+fn associated_dependencies(source: &Program, ty: TypeId, env: &BTreeMap<String, usize>, terms: &mut Vec<Term>) -> bool {
+    let mut work = vec![ty];
+    while let Some(t) = work.pop() {
+        if let Type::Path(path) = &source.types[t].kind {
+            if let Some(key) = self_projection_key(source, path) {
+                let qualification = path.qualification.as_ref().unwrap();
+                let owner = qualified_trait_index(source, qualification).unwrap();
+                if let Some(selected) = env.get(&format!("$self-trait:{owner}")) {
+                    let bound = type_term(source, qualification.trait_ty.unwrap(), env, terms);
+                    if equivalent(terms, bound, *selected) && !env.contains_key(&key) { return false; }
+                }
+            }
+            if path.name.starts_with("Self::") && !env.contains_key(&path.name) {
+                return false;
+            }
+        }
+        for child in type_children(source, t) {
+            work.push(child);
+        }
+    }
+    true
+}
+
+fn implemented_trait_environment(source: &Program, declaration: usize, bound: usize,
+    receiver: usize, implementation: &BTreeMap<String, usize>, terms: &[Term]) -> BTreeMap<String, usize> {
+    let mut environment = BTreeMap::new();
+    environment.insert("Self".to_string(), receiver);
+    environment.insert(format!("$self-trait:{declaration}"), bound);
+    environment.insert("$self-owner".to_string(), bound);
+    if let Term::DeclaredTrait(_, arguments) = &terms[bound] {
+        for (parameter, argument) in source.traits[declaration].generics.iter().zip(arguments) {
+            environment.insert(parameter.name.clone(), *argument);
+        }
+    }
+    for member in &source.traits[declaration].associated {
+        for key in vec![format!("Self::{}", member.name), format!("$self-projection:{declaration}:{}", member.name)] {
+            if let Some(value) = implementation.get(&key) { environment.insert(key, *value); }
+        }
+    }
+    environment
+}
+
+fn implementation_projection_terms(
+    source: &Program,
+    implementation_index: usize,
+    implementation: &Impl,
+    trait_index: usize,
+    env: &mut BTreeMap<String, usize>,
+    terms: &mut Vec<Term>,
+) -> Result<bool, Diagnostic> {
+    let declaration = &source.traits[trait_index];
+    let bound = signature_type(source, implementation.trait_ty.unwrap(), env, terms)?;
+    env.insert(format!("$self-trait:{trait_index}"), bound);
+    env.insert("$self-owner".to_string(), bound);
+    let receiver = *env.get(&"Self".to_string()).unwrap();
+    type_families::install(source, implementation_index, env, terms);
+    let mut declared = implemented_trait_environment(source, trait_index, bound, receiver, env, terms);
+    parameter_projection_terms(source, &declaration.generics, &mut declared, terms);
+    let mut pending: Vec<(String, TypeId, bool)> = Vec::new();
+    for member in &declaration.associated {
+        if !member.generics.is_empty() { continue; }
+        let supplied = implementation.associated.iter().find(|item| item.name == member.name).and_then(|item| item.value);
+        let Some(value) = supplied.or(member.value) else { return Ok(false); };
+        pending.push((member.name.clone(), value, supplied.is_none()));
+    }
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut retry = Vec::new();
+        for (member, source_type, default) in pending {
+            let environment = if default { &declared } else { &*env };
+            if !associated_dependencies(source, source_type, environment, terms) {
+                retry.push((member, source_type, default)); continue;
+            }
+            let value = signature_type(source, source_type, environment, terms)?;
+            for key in vec![format!("Self::{member}"), format!("$self-projection:{trait_index}:{member}")] {
+                env.insert(key.clone(), value); declared.insert(key, value);
+            }
+        }
+        if retry.len() == before { return Ok(false); }
+        pending = retry;
+    }
+    Ok(true)
+}
+
+fn signatures(source: &Program) -> Result<(), Diagnostic> {
+    let implementations = ImplementationIndex::new(source)?;
+    for (implementation_index, implementation) in source.impls.iter().enumerate() {
+        let trait_id = match implementation.trait_ty {
+            Some(id) => id,
+            None => continue,
+        };
+        let path = match &source.types[trait_id].kind {
+            Type::Path(p) => p,
+            _ => continue,
+        };
+        let trait_index = match bound_identity(source, path) {
+            TraitIdentity::Declared(index) => index,
+            _ => continue,
+        };
+        let declaration = &source.traits[trait_index];
+        let mut terms = Vec::new();
+        let mut next = 0;
+        let mut actual_env = variables(source, &implementation.generics, &mut terms, &mut next);
+        parameter_projection_terms(source, &implementation.generics, &mut actual_env, &mut terms);
+        let target = signature_type(source, implementation.target, &actual_env, &mut terms)?;
+        actual_env.insert("Self".to_string(), target);
+        let mut expected_env = BTreeMap::new();
+        expected_env.insert("Self".to_string(), target);
+        let implemented = signature_type(source, trait_id, &actual_env, &mut terms)?;
+        let Term::DeclaredTrait(_, arguments) = terms[implemented].clone() else { unreachable!(); };
+        if arguments.len() != declaration.generics.len() {
+            return Err(Diagnostic::new(
+                implementation.span,
+                "E_TRAIT",
+                "trait type argument count differs",
+            ));
+        }
+        for (generic, argument) in declaration.generics.iter().zip(arguments) {
+            let argument = match &terms[argument] {
+                Term::Named(name, inner) if name.starts_with("$trait-region:") => inner[0usize],
+                _ => argument,
+            };
+            expected_env.insert(generic.name.clone(), argument);
+        }
+        actual_env.insert(format!("$self-trait:{trait_index}"), implemented);
+        expected_env.insert(format!("$self-trait:{trait_index}"), implemented);
+        actual_env.insert("$self-owner".to_string(), implemented);
+        expected_env.insert("$self-owner".to_string(), implemented);
+        parameter_projection_terms(source, &declaration.generics, &mut expected_env, &mut terms);
+        let mut known = known_bounds(source, &implementation.generics, &actual_env, &mut terms)?;
+        for bound in where_bounds(source, &implementation.predicates, &actual_env, &mut terms)? {
+            known.push(bound);
+        }
+        for generic in &declaration.generics {
+            if generic.lifetime {
+                continue;
+            }
+            let concrete = *expected_env.get(&generic.name).unwrap();
+            if parameter_requires_sized(source, generic) {
+                let sized = push(&mut terms, Term::Named("Sized".to_string(), Vec::new()));
+                if !signature_bounds::prove(source, &implementations, &mut terms, concrete, sized, &known)? {
+                    return Err(Diagnostic::new(implementation.span, "E_TRAIT",
+                        "implementation does not establish a trait type-argument Sized bound"));
+                }
+            }
+            for bound in &generic.bounds {
+                if source.relaxed_bounds.contains(bound) { continue; }
+                let b = bound_type(source, *bound, concrete, &expected_env, &mut terms)?;
+                if !signature_bounds::prove(
+                    source,
+                    &implementations,
+                    &mut terms,
+                    concrete,
+                    b,
+                    &known,
+                )? {
+                    return Err(Diagnostic::new(
+                        implementation.span,
+                        "E_TRAIT",
+                        "implementation does not establish a trait type-argument bound",
+                    ));
+                }
+            }
+        }
+        type_families::install(source, implementation_index, &mut actual_env, &mut terms);
+        for member in &declaration.associated {
+            if !member.generics.is_empty() {
+                let key = format!("Self::{}", member.name);
+                expected_env.insert(key.clone(), *actual_env.get(&key).unwrap());
+            }
+        }
+        let mut associated: Vec<(String, TypeId, bool)> = Vec::new();
+        for expected in &declaration.associated {
+            if !expected.generics.is_empty() { continue; }
+            let value = implementation
+                .associated
+                .iter()
+                .find(|a| a.name == expected.name)
+                .and_then(|a| a.value);
+            if let Some(value) = value {
+                associated.push((expected.name.clone(), value, false));
+            } else if let Some(value) = expected.value {
+                associated.push((expected.name.clone(), value, true));
+            }
+        }
+        let mut remaining = associated.len();
+        let mut done = vec![false; remaining];
+        while remaining > 0 {
+            let before = remaining;
+            for i in 0..associated.len() {
+                if done[i] {
+                    continue;
+                }
+                let (name, ty, default) = &associated[i];
+                let env = if *default { &expected_env } else { &actual_env };
+                if !associated_dependencies(source, *ty, env, &mut terms) {
+                    continue;
+                }
+                let value = signature_type(source, *ty, env, &mut terms)?;
+                let key = format!("Self::{name}");
+                actual_env.insert(key.clone(), value);
+                expected_env.insert(key, value);
+                let key = format!("$self-projection:{trait_index}:{name}");
+                actual_env.insert(key.clone(), value);
+                expected_env.insert(key, value);
+                done[i] = true;
+                remaining -= 1;
+            }
+            if remaining == before {
+                return Err(Diagnostic::new(
+                    implementation.span,
+                    "E_TRAIT",
+                    "associated type definitions are cyclic or unresolved",
+                ));
+            }
+        }
+        // Associated definitions can turn a Self projection in an implementation
+        // predicate into its actual result. Rebuild assumptions after those
+        // definitions, rather than retain an earlier symbolic placeholder.
+        known = known_bounds(source, &implementation.generics, &actual_env, &mut terms)?;
+        for bound in where_bounds(source, &implementation.predicates, &actual_env, &mut terms)? {
+            known.push(bound);
+        }
+        for bound in self_supertraits(source, trait_index) {
+            let constraint = signature_type(source, bound, &expected_env, &mut terms)?;
+            if !signature_bounds::prove(source, &implementations, &mut terms, target, constraint, &known)? {
+                return Err(Diagnostic::new(implementation.span, "E_TRAIT",
+                    "implementation does not establish its declared supertrait bound"));
+            }
+            for inherited in self_trait_terms(source, constraint, target, "", &expected_env, &mut terms)? {
+                for (key, value) in signature_bounds::inherited_projection_terms(
+                    source, &implementations, &mut terms, target, inherited, &known)? {
+                    actual_env.insert(key.clone(), value);
+                    expected_env.insert(key, value);
+                }
+            }
+        }
+        // Parent equations may normalize a projection in an impl predicate.
+        // Refresh only after their complete prerequisites have been proved.
+        known = known_bounds(source, &implementation.generics, &actual_env, &mut terms)?;
+        for bound in where_bounds(source, &implementation.predicates, &actual_env, &mut terms)? { known.push(bound); }
+        prove_where_bounds(source, &implementations, &declaration.predicates,
+            &expected_env, &mut terms, &known,
+            "implementation does not establish a trait where predicate")?;
+        for bound in where_bounds(source, &declaration.predicates, &expected_env, &mut terms)? {
+            known.push(bound);
+        }
+        type_families::signatures(source, &implementations, implementation, declaration,
+            &actual_env, &expected_env, &mut terms, &mut next, &known)?;
+        for associated in &declaration.associated {
+            if !associated.generics.is_empty() { continue; }
+            if let Some(concrete) = expected_env.get(&format!("Self::{}", associated.name)) {
+                for constraint in &associated.bounds {
+                    if source.relaxed_bounds.contains(constraint) { continue; }
+                    let b = signature_type(source, *constraint, &expected_env, &mut terms)?;
+                    if !signature_bounds::prove(
+                        source,
+                        &implementations,
+                        &mut terms,
+                        *concrete,
+                        b,
+                        &known,
+                    )? {
+                        return Err(Diagnostic::new(
+                            implementation.span,
+                            "E_TRAIT",
+                            "associated type does not establish its declared bound",
+                        ));
+                    }
+                }
+            }
+        }
+        for method in &implementation.methods {
+            let actual = &source.functions[*method];
+            let expected = match declaration
+                .methods
+                .iter()
+                .map(|m| &source.functions[*m])
+                .find(|m| m.name == actual.name)
+            {
+                Some(f) => f,
+                None => continue,
+            };
+            // Written implementation contracts may narrow a trait promise, but
+            // cannot reserve extra authority even when today's body is smaller.
+            if let Some(promise) = expected.attrs.iter().find(|attribute: &&Attribute| -> bool { attribute.name == "authority" }) {
+                if let Some(bound) = actual.attrs.iter().find(|attribute: &&Attribute| -> bool { attribute.name == "authority" }) {
+                    for operation in &bound.args {
+                        if !promise.args.contains(operation) {
+                            return Err(Diagnostic::new(bound.span, "E_AUTHORITY", &format!(
+                                "implementation method {} exceeds its trait authority promise: {operation}", actual.name)));
+                        }
+                    }
+                }
+            }
+            let mut aenv = actual_env.clone();
+            let mut eenv = expected_env.clone();
+            for i in 0..actual.generics.len() {
+                let a = &actual.generics[i];
+                let e = &expected.generics[i];
+                if a.lifetime != e.lifetime || a.constant != e.constant || a.implicit != e.implicit {
+                    return Err(Diagnostic::new(
+                        actual.span,
+                        "E_TRAIT",
+                        "method generic parameter kinds differ",
+                    ));
+                }
+                if a.lifetime {
+                    continue;
+                }
+                if aenv.contains_key(&a.name) || eenv.contains_key(&e.name) {
+                    return Err(Diagnostic::new(
+                        actual.span,
+                        "E_TRAIT",
+                        "method type parameter shadows an enclosing type parameter",
+                    ));
+                }
+                let value = push(&mut terms, if a.constant { Term::ConstantVariable(next) } else { Term::Variable(next) });
+                next += 1;
+                aenv.insert(a.name.clone(), value);
+                eenv.insert(e.name.clone(), value);
+            }
+            lifetime_predicates::method_contract(source, actual, expected,
+                &implementation.generics, &declaration.generics)?;
+            parameter_projection_terms(source, &actual.generics, &mut aenv, &mut terms);
+            parameter_projection_terms(source, &expected.generics, &mut eenv, &mut terms);
+            let mut pairs = vec![(actual.result, expected.result)];
+            for i in 0..actual.params.len() {
+                pairs.push((actual.params[i].ty, expected.params[i].ty));
+            }
+            for (a, e) in pairs {
+                let a = signature_type(source, a, &aenv, &mut terms)?;
+                let e = signature_type(source, e, &eenv, &mut terms)?;
+                if !equivalent(&terms, a, e) {
+                    return Err(Diagnostic::new(
+                        actual.span,
+                        "E_TRAIT",
+                        "implementation method type differs from trait signature",
+                    ));
+                }
+            }
+            let mut available = known.clone();
+            for bound in known_bounds(source, &expected.generics, &eenv, &mut terms)? {
+                available.push(bound);
+            }
+            for bound in where_bounds(source, &expected.predicates, &eenv, &mut terms)? {
+                available.push(bound);
+            }
+            for g in &actual.generics {
+                if g.lifetime {
+                    continue;
+                }
+                let ty = *aenv.get(&g.name).unwrap();
+                if parameter_requires_sized(source, g) {
+                    let sized = push(&mut terms, Term::Named("Sized".to_string(), Vec::new()));
+                    if !signature_bounds::prove(source, &implementations, &mut terms, ty, sized, &available)? {
+                        return Err(Diagnostic::new(actual.span, "E_TRAIT",
+                            "implementation method requires a stronger Sized parameter bound"));
+                    }
+                }
+                for b in &g.bounds {
+                    if source.relaxed_bounds.contains(b) { continue; }
+                    let bound = signature_type(source, *b, &aenv, &mut terms)?;
+                    if !signature_bounds::prove(
+                        source,
+                        &implementations,
+                        &mut terms,
+                        ty,
+                        bound,
+                        &available,
+                    )? {
+                        return Err(Diagnostic::new(
+                            actual.span,
+                            "E_TRAIT",
+                            "implementation method requires a stronger generic bound",
+                        ));
+                    }
+                }
+            }
+            prove_where_bounds(source, &implementations, &actual.predicates,
+                &aenv, &mut terms, &available,
+                "implementation method requires a stronger where predicate")?;
+        }
+    }
+    Ok(())
+}
+
+fn add_name(
+    names: &mut BTreeMap<String, Span>,
+    module: &str,
+    name: &str,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let path = qualified(module, name);
+    if names.insert(path.clone(), span).is_some() {
+        return Err(Diagnostic::new(
+            span,
+            "E_NAME",
+            &format!("duplicate declaration: {path}"),
+        ));
+    }
+    Ok(())
+}
+fn generic_names(params: &[GenericParam]) -> Result<(), Diagnostic> {
+    let mut names = BTreeMap::new();
+    for p in params {
+        add_name(&mut names, "", &p.name, p.span)?;
+    }
+    Ok(())
+}
+fn declarations(source: &Program) -> Result<(), Diagnostic> {
+    let mut type_names = BTreeMap::new();
+    let mut value_names = BTreeMap::new();
+    for im in &source.impls {
+        generic_names(&im.generics)?;
+    }
+    for module in &source.modules {
+        if module.external {
+            return Err(Diagnostic::new(
+                module.span,
+                "E_UNSUPPORTED",
+                "external module loading is not implemented",
+            ));
+        }
+        add_name(&mut type_names, &module.parent, &module.name, module.span)?;
+    }
+    for i in 0..source.functions.len() {
+        let f = &source.functions[i];
+        generic_names(&f.generics)?;
+        let mut parameters = BTreeMap::new();
+        for p in &f.params {
+            if p.name != "_" {
+                add_name(&mut parameters, "", &p.name, p.span)?;
+            }
+        }
+        if source.function_owner(FunctionId { index: i }) == FunctionOwner::Free {
+            add_name(&mut value_names, &f.module, &f.name, f.span)?;
+        }
+    }
+    for s in &source.structs {
+        add_name(&mut type_names, &s.module, &s.name, s.span)?;
+        generic_names(&s.generics)?;
+        if s.tuple || s.fields.is_empty() {
+            add_name(&mut value_names, &s.module, &s.name, s.span)?;
+        }
+        let mut fields = BTreeMap::new();
+        for f in &s.fields {
+            add_name(&mut fields, "", &f.name, f.span)?;
+        }
+    }
+    for e in &source.enums {
+        add_name(&mut type_names, &e.module, &e.name, e.span)?;
+        generic_names(&e.generics)?;
+        let mut variants = BTreeMap::new();
+        for v in &e.variants {
+            add_name(&mut variants, "", &v.name, v.span)?;
+            let mut fields = BTreeMap::new();
+            for f in &v.fields {
+                add_name(&mut fields, "", &f.name, f.span)?;
+            }
+        }
+    }
+    for t in &source.traits {
+        add_name(&mut type_names, &t.module, &t.name, t.span)?;
+        generic_names(&t.generics)?;
+        let mut functions = BTreeMap::new();
+        for f in &t.methods {
+            let f = &source.functions[*f];
+            add_name(&mut functions, "", &f.name, f.span)?;
+        }
+        let mut associated = BTreeMap::new();
+        for a in &t.associated {
+            add_name(&mut associated, "", &a.name, a.span)?;
+        }
+    }
+    for alias in &source.aliases {
+        add_name(&mut type_names, &alias.module, &alias.name, alias.span)?;
+        generic_names(&alias.generics)?;
+    }
+    for constant in &source.constants {
+        if constant.owner.is_some() { continue; }
+        add_name(
+            &mut value_names,
+            &constant.module,
+            &constant.name,
+            constant.span,
+        )?;
+    }
+    Ok(())
+}
+fn constant_cycles(source: &Program) -> Result<(), Diagnostic> {
+    let names = crate::resolve::Resolver::new(source)?;
+    let mut edges = Vec::new();
+    for (from, constant) in source.constants.iter().enumerate() {
+        if constant.owner.is_some() { continue; }
+        for id in crate::ast::walk::expressions(source, constant.value) {
+            let expression = &source.exprs[id];
+            let Expr::Path(path) = &expression.kind else { continue; };
+            if path.qualification.is_some() { continue; }
+            // Resolution removes macro hygiene marks only for global names and
+            // retains the selected declaration through aliases and imports.
+            let Ok(path) = names.value_path(expression.scope, path, expression.span) else { continue; };
+            let Some(declaration) = path.declaration else { continue; };
+            if let Item::Constant(to) = source.declarations[declaration].item {
+                if source.constants[to].owner.is_none() {
+                    edges.push(Edge { from, to, expanding: false, unknown: false, span: expression.span });
+                }
+            }
+        }
+    }
+    constant_dependency_cycles(source.constants.len(), &edges)
+}
+fn constant_dependency_cycles(count: usize, edges: &[Edge]) -> Result<(), Diagnostic> {
+    if edges.is_empty() { return Ok(()); }
+    let groups = components(count, edges);
+    for edge in edges {
+        if groups[edge.from] == groups[edge.to] {
+            return Err(Diagnostic::new(
+                edge.span,
+                "E_TYPE",
+                "recursive constant definition",
+            ));
+        }
+    }
+    Ok(())
+}
+#[derive(Clone, Copy)]
+enum DataOwner {
+    Struct(usize),
+    Enum(usize),
+}
+struct DataDeclaration {
+    name: String,
+    owner: DataOwner,
+    fields: Vec<TypeId>,
+    span: Span,
+}
+fn finite_data(source: &Program) -> Result<(), Diagnostic> {
+    let mut declarations: Vec<DataDeclaration> = Vec::new();
+    for index in 0..source.structs.len() {
+        let s = &source.structs[index];
+        let mut fields = Vec::new();
+        for field in &s.fields {
+            fields.push(field.ty);
+        }
+        declarations.push(DataDeclaration {
+            name: qualified(&s.module, &s.name),
+            owner: DataOwner::Struct(index),
+            fields,
+            span: s.span,
+        });
+    }
+    for index in 0..source.enums.len() {
+        let e = &source.enums[index];
+        let mut fields = Vec::new();
+        for v in &e.variants {
+            for f in &v.fields {
+                fields.push(f.ty);
+            }
+        }
+        declarations.push(DataDeclaration {
+            name: qualified(&e.module, &e.name),
+            owner: DataOwner::Enum(index),
+            fields,
+            span: e.span,
+        });
+    }
+    let mut terms = Vec::new();
+    let mut count = 0;
+    let mut environments: Vec<BTreeMap<String, usize>> = Vec::new();
+    let mut target_nodes: Vec<Vec<usize>> = Vec::new();
+    let mut names: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..declarations.len() {
+        let declaration = &declarations[i];
+        let params: &[GenericParam] = match declaration.owner {
+            DataOwner::Struct(index) => &source.structs[index].generics,
+            DataOwner::Enum(index) => &source.enums[index].generics,
+        };
+        let env = variables(source, params, &mut terms, &mut count);
+        let mut nodes = Vec::new();
+        for p in params {
+            if p.lifetime {
+                continue;
+            }
+            if let Term::Variable(v) | Term::ConstantVariable(v) = terms[*env.get(&p.name).unwrap()] {
+                nodes.push(v);
+            }
+        }
+        environments.push(env);
+        target_nodes.push(nodes);
+        names.insert(declaration.name.clone(), i);
+    }
+    let mut edges = Vec::new();
+    for i in 0..declarations.len() {
+        let declaration = &declarations[i];
+        if target_nodes[i].is_empty() {
+            continue;
+        }
+        for field in &declaration.fields {
+            let first = signature_type(source, *field, &environments[i], &mut terms)?;
+            let mut pending = vec![first];
+            while let Some(term) = pending.pop() {
+                if let Term::Named(name, args) = terms[term].clone() {
+                    if let Some(target) = names.get(&name) {
+                        let mut concrete = Vec::new();
+                        for arg in &args {
+                            if !matches!(&terms[*arg],Term::Named(name,_) if name=="lifetime") {
+                                concrete.push(*arg);
+                            }
+                        }
+                        if concrete.len() == target_nodes[*target].len() {
+                            for j in 0..concrete.len() {
+                                flow(
+                                    &terms,
+                                    concrete[j],
+                                    target_nodes[*target][j],
+                                    declaration.span,
+                                    &mut edges,
+                                );
+                            }
+                        }
+                    }
+                    for arg in args {
+                        pending.push(arg);
+                    }
+                }
+            }
+        }
+    }
+    let groups = components(count, &edges);
+    for edge in edges {
+        if edge.expanding && groups[edge.from] == groups[edge.to] {
+            return Err(Diagnostic::new(
+                edge.span,
+                "E_RECURSION",
+                "data type parameter flow expands inside a recursive component",
+            ));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,441 @@
+//! Infer declaration parameters from structural types in lexical environments.
+//! Alias parameters get their own environment; transparent expansion never
+//! binds an unrelated same-spelled parameter in the caller.
+use super::{Builder, Compiler, Result, a, err, ir};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchMode {
+    Exact,
+    Argument,
+    Referent,
+}
+
+enum Work {
+    Match {
+        pattern: a::TypeId,
+        actual: usize,
+        environment: usize,
+        mode: MatchMode,
+    },
+    AliasArguments {
+        arguments: Vec<a::TypeId>,
+        parameters: Vec<String>,
+        alias_environment: usize,
+        caller_environment: usize,
+    },
+    AliasDefaults {
+        parameters: Vec<a::GenericParam>,
+        supplied: usize,
+        environment: usize,
+        span: a::Span,
+    },
+}
+
+impl Compiler<'_> {
+    pub(super) fn resolve_if_known(
+        &mut self,
+        id: a::TypeId,
+        substitutions: &BTreeMap<String, usize>,
+    ) -> Result<Option<usize>> {
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            let node = &self.source.types[id];
+            match &node.kind {
+                a::Type::Infer => return Ok(None),
+                a::Type::Path(path) => {
+                    let first_end = path.name.find("::").unwrap_or(path.name.len());
+                    let first = path.name[..first_end].to_string();
+                    if self.names.generic_path(path, node.span)
+                        && !substitutions.contains_key(&path.name)
+                        && !substitutions.contains_key(&first)
+                    {
+                        return Ok(None);
+                    }
+                    pending.extend_from_slice(&path.args);
+                }
+                a::Type::Ref { inner, .. } | a::Type::Slice(inner) => pending.push(*inner),
+                a::Type::Array { inner, len } => {
+                    let parts = crate::generics::dimensions::factors(len).ok_or_else(|| err(node.span, "E_TYPE", "invalid dimension product"))?;
+                    for part in parts {
+                        if crate::generics::const_arguments::literal(&part).is_none() && !substitutions.contains_key(&part) { return Ok(None); }
+                    }
+                    pending.push(*inner);
+                }
+                a::Type::Tuple(elements) | a::Type::Dyn(elements) => pending.extend_from_slice(elements),
+                a::Type::Function { params, result, .. } => {
+                    pending.push(*result);
+                    pending.extend_from_slice(params);
+                }
+                _ => {}
+            }
+        }
+        let resolved = self.resolve(id, substitutions)?;
+        Ok(Some(resolved))
+    }
+}
+
+impl Builder<'_, '_> {
+    pub(super) fn infer_type(
+        &mut self,
+        pattern: a::TypeId,
+        actual: usize,
+        substitutions: &mut BTreeMap<String, usize>,
+    ) -> Result<()> {
+        if self.infer_type_matches(pattern, actual, substitutions)? {
+            Ok(())
+        } else {
+            Err(err(
+                self.compiler.source.types[pattern].span,
+                "E_TYPE",
+                "generic arguments disagree",
+            ))
+        }
+    }
+
+    pub(super) fn infer_type_matches(
+        &mut self,
+        pattern: a::TypeId,
+        actual: usize,
+        substitutions: &mut BTreeMap<String, usize>,
+    ) -> Result<bool> {
+        self.compiler
+            .infer_type_bindings(pattern, actual, substitutions)
+    }
+}
+
+impl Compiler<'_> {
+    /// A candidate trial can fail to match without making the source invalid.
+    /// Unification writes its inferred bindings only when the whole trial succeeds.
+    pub(super) fn infer_type_bindings(
+        &mut self,
+        pattern: a::TypeId,
+        actual: usize,
+        substitutions: &mut BTreeMap<String, usize>,
+    ) -> Result<bool> {
+        self.infer_bindings(pattern, actual, substitutions, MatchMode::Exact)
+    }
+
+    /// Infer through the reference coercions admitted at an argument site.
+    /// Implementation/callable matching keeps exact structural equations.
+    pub(super) fn infer_argument_bindings(
+        &mut self,
+        pattern: a::TypeId,
+        actual: usize,
+        substitutions: &mut BTreeMap<String, usize>,
+    ) -> Result<bool> {
+        self.infer_bindings(pattern, actual, substitutions, MatchMode::Argument)
+    }
+
+    fn infer_bindings(
+        &mut self,
+        pattern: a::TypeId,
+        actual: usize,
+        substitutions: &mut BTreeMap<String, usize>,
+        mode: MatchMode,
+    ) -> Result<bool> {
+        let mut environments = vec![substitutions.clone()];
+        let mut pending = vec![Work::Match {
+            pattern,
+            actual,
+            environment: 0,
+            mode,
+        }];
+        while let Some(work) = pending.pop() {
+            match work {
+                Work::AliasDefaults { parameters, supplied, environment, span } => {
+                    let mut position = 0usize;
+                    for parameter in parameters {
+                        if parameter.lifetime { continue; }
+                        if position >= supplied {
+                            let default = match parameter.default {
+                                Some(default) => default,
+                                None => return Err(err(span, "E_TYPE", "wrong number of alias type arguments")),
+                            };
+                            let bindings = environments[environment].clone();
+                            let expected = match self.resolve_if_known(default, &bindings)? {
+                                Some(expected) => expected,
+                                None => return Err(err(span, "E_TYPE", "alias type argument default needs an earlier argument")),
+                            };
+                            let actual = match environments[environment].get(&parameter.name) {
+                                Some(actual) => Some(*actual),
+                                None => None,
+                            };
+                            if let Some(actual) = actual {
+                                if actual != expected { return Ok(false); }
+                            } else { environments[environment].insert(parameter.name, expected); }
+                        }
+                        position += 1usize;
+                    }
+                }
+                Work::AliasArguments {
+                    arguments,
+                    parameters,
+                    alias_environment,
+                    caller_environment,
+                } => {
+                    let mut index = if arguments.len() < parameters.len() {
+                        arguments.len()
+                    } else {
+                        parameters.len()
+                    };
+                    while index != 0 {
+                        index -= 1;
+                        let argument = arguments[index];
+                        if let Some(actual) = environments[alias_environment]
+                            .get(&parameters[index])
+                            .copied()
+                        {
+                            pending.push(Work::Match {
+                                pattern: argument,
+                                actual,
+                                environment: caller_environment,
+                                mode: MatchMode::Exact,
+                            });
+                        }
+                    }
+                }
+                Work::Match {
+                    pattern,
+                    actual,
+                    environment,
+                    mode,
+                } => {
+                    let node = self.source.types[pattern].clone();
+                    if let Some(text) = self.source.constant_arguments.get(&pattern) {
+                        if crate::generics::const_arguments::value(&self.types, actual) !=
+                            crate::generics::const_arguments::literal(text).map(|value| crate::generics::const_arguments::Value::Known(value)) { return Ok(false); }
+                        continue;
+                    }
+                    match node.kind {
+                        a::Type::Dyn(_) => {
+                            let owner = crate::generics::dyn_traits::owner(self.source, pattern)?;
+                            let expected = self.dyn_interface(owner, node.span)?;
+                            if actual != expected {
+                                if mode != MatchMode::Referent || !self.satisfies_identity(actual, &crate::generics::TraitIdentity::Declared(owner)) { return Ok(false); }
+                            }
+                        }
+                        a::Type::Path(path) => {
+                            if path.args.is_empty()
+                                && self.names.is_type_parameter(&path, node.span)
+                            {
+                                let known = environments[environment].get(&path.name).copied();
+                                if let Some(existing) = known {
+                                    if existing != actual {
+                                        return Ok(false);
+                                    }
+                                } else {
+                                    environments[environment].insert(path.name, actual);
+                                }
+                                continue;
+                            }
+                            let mut arguments: Vec<usize> = Vec::new();
+                            for id in &path.args {
+                                if !matches!(&self.source.types[*id].kind,
+                                    a::Type::Path(path) if path.name.starts_with('\''))
+                                {
+                                    arguments.push(*id);
+                                }
+                            }
+                            let declaration =
+                                path.declaration.map(|id| self.source.declarations[id].item);
+                            if let Some(a::Item::Alias(index)) = declaration {
+                                let alias = self.source.aliases[index].clone();
+                                let mut parameters: Vec<String> = Vec::new();
+                                for parameter in &alias.generics {
+                                    if !parameter.lifetime {
+                                        parameters.push(parameter.name.clone());
+                                    }
+                                }
+                                let mut valid = arguments.len() <= parameters.len();
+                                let mut position = 0usize;
+                                for parameter in &alias.generics {
+                                    if parameter.lifetime { continue; }
+                                    if position >= arguments.len() && parameter.default.is_none() { valid = false; }
+                                    position += 1usize;
+                                }
+                                if !valid {
+                                    return Err(err(
+                                        node.span,
+                                        "E_TYPE",
+                                        "wrong number of alias type arguments",
+                                    ));
+                                }
+                                let caller = environments[environment].clone();
+                                let mut bindings: BTreeMap<String, usize> = BTreeMap::new();
+                                for (parameter, argument) in parameters.iter().zip(&arguments) {
+                                    if let Some(ty) = self.resolve_if_known(*argument, &caller)? {
+                                        bindings.insert(parameter.clone(), ty);
+                                    }
+                                }
+                                let alias_environment = environments.len();
+                                environments.push(bindings);
+                                let supplied = arguments.len();
+                                pending.push(Work::AliasArguments {
+                                    arguments,
+                                    parameters,
+                                    alias_environment,
+                                    caller_environment: environment,
+                                });
+                                pending.push(Work::AliasDefaults { parameters: alias.generics,
+                                    supplied, environment: alias_environment, span: node.span });
+                                pending.push(Work::Match {
+                                    pattern: alias.ty,
+                                    actual,
+                                    environment: alias_environment,
+                                    mode,
+                                });
+                                continue;
+                            }
+                            let application = match self.applications.get(&actual) {
+                                Some((name, arguments)) => Some((name.clone(), arguments.clone())),
+                                None => None,
+                            };
+                            if let Some((name, actual_arguments)) = application {
+                                let actual_declaration = self.declaration_names.get(&name).copied();
+                                if path.declaration.is_some()
+                                    && path.declaration == actual_declaration
+                                {
+                                    let parameters = crate::generics::defaults::parameters(self.source, path.declaration.unwrap());
+                                    let mut declared = BTreeMap::new();
+                                    let mut position = 0usize;
+                                    if arguments.len() > actual_arguments.len() { return Ok(false); }
+                                    for index in 0..parameters.len() {
+                                        let parameter = &parameters[index];
+                                        if parameter.lifetime { continue; }
+                                        if position >= actual_arguments.len() { return Ok(false); }
+                                        if position >= arguments.len() {
+                                            let default = match parameter.default {
+                                                Some(default) => default,
+                                                None => return Err(err(node.span, "E_TYPE", "wrong number of type arguments")),
+                                            };
+                                            self.prepare_parameter_associated(&parameters[..index], &mut declared)?;
+                                            if self.resolve(default, &declared)? != actual_arguments[position] { return Ok(false); }
+                                        }
+                                        declared.insert(parameter.name.clone(), actual_arguments[position]);
+                                        position += 1usize;
+                                    }
+                                    if position != actual_arguments.len() { return Ok(false); }
+                                    let mut index = arguments.len();
+                                    while index != 0 {
+                                        index -= 1;
+                                        pending.push(Work::Match {
+                                            pattern: arguments[index],
+                                            actual: actual_arguments[index],
+                                            environment,
+                                            mode: MatchMode::Exact,
+                                        });
+                                    }
+                                }
+                            } else if path.declaration.is_none() && arguments.len() == 1 {
+                                let inner = match (&self.types[actual].kind, path.name.as_str()) {
+                                    (ir::TypeKind::Vec { inner }, "Vec")
+                                    | (ir::TypeKind::Box { inner }, "Box") => Some(*inner),
+                                    _ => None,
+                                };
+                                if let Some(actual) = inner {
+                                    pending.push(Work::Match {
+                                        pattern: arguments[0],
+                                        actual,
+                                        environment,
+                                        mode: MatchMode::Exact,
+                                    });
+                                }
+                            }
+                        }
+                        a::Type::Ref { inner, .. } => {
+                            if let ir::TypeKind::Ref { inner: actual, .. } = self.types[actual].kind
+                            {
+                                pending.push(Work::Match {
+                                    pattern: inner,
+                                    actual,
+                                    environment,
+                                    mode: if mode == MatchMode::Argument {
+                                        MatchMode::Referent
+                                    } else {
+                                        MatchMode::Exact
+                                    },
+                                });
+                            }
+                        }
+                        a::Type::Slice(inner) => {
+                            let element = match (&self.types[actual].kind, mode) {
+                                (ir::TypeKind::Slice { inner, .. }, _) => Some(*inner),
+                                (
+                                    ir::TypeKind::Vec { inner } | ir::TypeKind::Array { inner, .. },
+                                    MatchMode::Referent,
+                                ) if !self.applications.contains_key(&actual) => Some(*inner),
+                                _ => None,
+                            };
+                            if let Some(actual) = element {
+                                pending.push(Work::Match {
+                                    pattern: inner,
+                                    actual,
+                                    environment,
+                                    mode: MatchMode::Exact,
+                                });
+                            }
+                        }
+                        a::Type::Array { inner, len } => {
+                            if self.applications.contains_key(&actual) { return Ok(false); }
+                            if let ir::TypeKind::Array { inner: actual_inner, .. } = self.types[actual].kind {
+                                let length = crate::generics::const_arguments::array_length(&self.types, actual).unwrap();
+                                if let Some(literal) = crate::generics::const_arguments::literal(&len) {
+                                    if length != crate::generics::const_arguments::Value::Known(literal) { return Ok(false); }
+                                } else if len.contains('*') || len.contains('(') {
+                                    let parts = match crate::generics::dimensions::factors(&len) {
+                                        Some(parts) => parts, None => return Err(err(node.span, "E_TYPE", "invalid dimension product")),
+                                    };
+                                    let mut known = true;
+                                    for part in &parts {
+                                        if crate::generics::const_arguments::literal(part).is_none() && !environments[environment].contains_key(part) { known = false; }
+                                    }
+                                    // Other arguments may determine the factors later. Do not
+                                    // solve them from a product; the fully substituted signature
+                                    // and ordinary IR checking still require the exact length.
+                                    if known {
+                                        let expected = self.constant_length(&len, &environments[environment], node.scope, node.span)?;
+                                        if crate::generics::const_arguments::value(&self.types, expected) != Some(length) { return Ok(false); }
+                                    }
+                                } else {
+                                    let constant = match length {
+                                        crate::generics::const_arguments::Value::Known(count) => self.constant(count),
+                                        crate::generics::const_arguments::Value::Rigid(id) => id,
+                                    };
+                                    if let Some(previous) = environments[environment].insert(len, constant) {
+                                        if previous != constant { return Ok(false); }
+                                    }
+                                }
+                                pending.push(Work::Match { pattern: inner, actual: actual_inner,
+                                    environment, mode: MatchMode::Exact });
+                            }
+                        }
+                        a::Type::Tuple(elements) => {
+                            if !self.applications.contains_key(&actual) {
+                                if let ir::TypeKind::Struct { fields, .. } =
+                                    &self.types[actual].kind
+                                {
+                                    if elements.len() == fields.len() {
+                                        let mut index = elements.len();
+                                        while index != 0 {
+                                            index -= 1;
+                                            pending.push(Work::Match {
+                                                pattern: elements[index],
+                                                actual: fields[index].ty,
+                                                environment,
+                                                mode: MatchMode::Exact,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        *substitutions = std::mem::replace(&mut environments[0], BTreeMap::new());
+        Ok(true)
+    }
+}

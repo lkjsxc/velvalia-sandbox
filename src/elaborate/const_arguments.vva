@@ -1,0 +1,133 @@
+//! Const usize source arguments and disposable rigid array identities.
+use super::{a, err, ir, Compiler, Result, TypeKey};
+use crate::generics::const_arguments::{self as const_generics, Value};
+use std::collections::BTreeMap;
+
+impl Compiler<'_> {
+    pub(super) fn constant(&mut self, count: usize) -> usize {
+        let key = TypeKey::Constant(count);
+        if let Some(id) = self.type_keys.get(&key) { return *id; }
+        let id = self.types.len();
+        self.types.push(ir::Type { seal_members: None, name: format!("$const-value:{count}"),
+            kind: ir::TypeKind::Struct { sealed: false, must_consume: false, fields: Vec::new(), copy: true } });
+        self.type_keys.insert(key, id);
+        id
+    }
+
+    pub(super) fn rigid_constant(&mut self, name: &str) -> usize {
+        let id = self.types.len();
+        self.types.push(ir::Type { seal_members: None, name: format!("$const-rigid:{name}:{id}"),
+            kind: ir::TypeKind::Struct { sealed: false, must_consume: false, fields: Vec::new(), copy: true } });
+        id
+    }
+
+    pub(super) fn array_type(&mut self, inner: usize, constant: usize, span: a::Span) -> Result<usize> {
+        match const_generics::value(&self.types, constant) {
+            Some(Value::Known(len)) => Ok(self.intern(String::new(), ir::TypeKind::Array { inner, len })),
+            Some(Value::Rigid(_)) => {
+                if self.contracts.is_none() {
+                    return Err(err(span, "E_GENERIC", "a symbolic array length cannot enter concrete execution"));
+                }
+                let key = TypeKey::ConstantArray(inner, constant);
+                if let Some(id) = self.type_keys.get(&key) { return Ok(*id); }
+                let id = self.types.len();
+                // Zero is only storage for a discarded verifier artifact. The
+                // distinct ID and symbolic source length govern all type facts.
+                self.types.push(ir::Type { seal_members: None, name: format!("$const-array:{constant}"),
+                    kind: ir::TypeKind::Array { inner, len: 0 } });
+                self.type_keys.insert(key, id);
+                Ok(id)
+            }
+            None => Err(err(span, "E_TYPE", "array length requires a const usize argument")),
+        }
+    }
+
+    pub(super) fn constant_product(&mut self, factors: &[usize], span: a::Span) -> Result<usize> {
+        let mut pending = factors.to_vec();
+        let mut variables = BTreeMap::<usize, usize>::new();
+        let mut coefficient = 1usize;
+        let mut zero = false;
+        while let Some(id) = pending.pop() {
+            if self.types[id].name.starts_with("$const-product:") {
+                for item in self.types[id].name[15usize..].split(',') {
+                    pending.push(item.parse::<usize>().ok().expect("dimension factor identity"));
+                }
+                continue;
+            }
+            match const_generics::value(&self.types, id) {
+                Some(Value::Known(0usize)) => zero = true,
+                Some(Value::Known(value)) => {
+                    coefficient = crate::generics::dimensions::multiply(coefficient, value).ok_or_else(||
+                        err(span, "E_CONST_OVERFLOW", "dimension product exceeds usize"))?;
+                }
+                Some(Value::Rigid(_)) => {
+                    if self.contracts.is_none() { return Err(err(span, "E_GENERIC", "a symbolic dimension cannot enter concrete execution")); }
+                    let count = variables.get(&id).copied().unwrap_or(0usize);
+                    variables.insert(id, count + 1usize);
+                }
+                None => return Err(err(span, "E_TYPE", "dimension factors require const usize arguments")),
+            }
+        }
+        if variables.is_empty() { return Ok(self.constant(if zero { 0usize } else { coefficient })); }
+        let mut arguments = Vec::new();
+        if zero { arguments.push(self.constant(0usize)); }
+        if coefficient != 1usize { arguments.push(self.constant(coefficient)); }
+        for (id, count) in variables { for _ in 0usize..count { arguments.push(id); } }
+        if arguments.len() == 1usize { return Ok(arguments[0]); }
+        let key = TypeKey::ConstantProduct(arguments.clone());
+        if let Some(id) = self.type_keys.get(&key) { return Ok(*id); }
+        let mut name = "$const-product:".to_string();
+        for (index, argument) in arguments.iter().enumerate() {
+            if index != 0usize { name.push(','); }
+            name.push_str(&format!("{argument}"));
+        }
+        let id = self.types.len();
+        self.types.push(ir::Type { seal_members: None, name,
+            kind: ir::TypeKind::Struct { sealed: false, must_consume: false, fields: Vec::new(), copy: true } });
+        self.type_keys.insert(key, id);
+        Ok(id)
+    }
+
+    pub(super) fn constant_length(&mut self, text: &str, substitutions: &BTreeMap<String, usize>,
+        scope: a::ModuleId, span: a::Span) -> Result<usize> {
+        let text = crate::ast::macros::source_name(text);
+        if text.contains('*') || text.contains('(') {
+            let parts = crate::generics::dimensions::factors(text).ok_or_else(|| err(span, "E_TYPE", "invalid dimension product"))?;
+            let mut arguments = Vec::new();
+            for part in parts { arguments.push(self.constant_length(&part, substitutions, scope, span)?); }
+            return self.constant_product(&arguments, span);
+        }
+        if let Some(count) = const_generics::literal(text) { return Ok(self.constant(count)); }
+        // Named repeat counts and const arguments remain unsupported. An inner
+        // value import must not turn them into the hidden generic parameter.
+        if self.names.block_value_imported(scope, text, span) {
+            return Err(err(span, "E_TYPE", "array length requires a literal or a declared const usize parameter"));
+        }
+        if let Some(value) = substitutions.get(&text.to_string()) {
+            if const_generics::value(&self.types, *value).is_some() { return Ok(*value); }
+            return Err(err(span, "E_TYPE", "array length names a type parameter rather than a const usize parameter"));
+        }
+        Err(err(span, "E_TYPE", "array length requires a literal or a declared const usize parameter"))
+    }
+
+    pub(super) fn generic_argument(&mut self, source: a::TypeId, constant: bool,
+        substitutions: &BTreeMap<String, usize>) -> Result<usize> {
+        let node = self.source.types[source].clone();
+        if constant {
+            let argument = self.source.constant_arguments.get(&source).cloned();
+            if let Some(text) = argument {
+                return self.constant_length(&text, substitutions, node.scope, node.span);
+            }
+            if let a::Type::Path(path) = &node.kind {
+                if path.qualification.is_none() && path.declaration.is_none() && path.args.is_empty() && path.bindings.is_empty() {
+                    return self.constant_length(&path.name, substitutions, node.scope, node.span);
+                }
+            }
+            return Err(err(node.span, "E_TYPE", "const argument requires a usize literal or const parameter"));
+        }
+        if self.source.constant_arguments.contains_key(&source) {
+            return Err(err(node.span, "E_TYPE", "a constant argument cannot occupy a type parameter"));
+        }
+        self.resolve(source, substitutions)
+    }
+}

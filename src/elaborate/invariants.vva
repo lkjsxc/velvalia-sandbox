@@ -1,0 +1,105 @@
+//! Bind the standard invariant declaration to concrete sealed payloads.
+use super::{a, err, Compiler, Result};
+use crate::generics::{bound_identity, TraitIdentity};
+use crate::{check, ir};
+use std::collections::BTreeMap;
+
+pub(super) struct InvariantTrait { owner: usize }
+
+impl InvariantTrait {
+    pub(super) fn find(compiler: &Compiler<'_>) -> Option<Self> {
+        let span = a::Span::default();
+        let declaration = compiler.names.library_type("marker", "Invariant", span).ok()?.declaration?;
+        let a::Item::Trait(owner) = compiler.source.declarations[declaration].item else { return None; };
+        let identity = TraitIdentity::Declared(owner);
+        for implementation in &compiler.source.impls {
+            let Some(ty) = implementation.trait_ty else { continue; };
+            let a::Type::Path(path) = &compiler.source.types[ty].kind else { continue; };
+            if bound_identity(compiler.source, path) == identity { return Some(Self { owner }); }
+        }
+        None
+    }
+
+    pub(super) fn materialize(&self, compiler: &mut Compiler<'_>, payload: usize) -> Result<()> {
+        if compiler.defining_nominal(payload).is_none() { return Ok(()); }
+        let identity = TraitIdentity::Declared(self.owner);
+        let Some(selected) = compiler.implementation_witness(payload, &identity) else { return Ok(()); };
+        let span = compiler.source.impls[selected.implementation].span;
+        if !compiler.types[payload].sealed() {
+            return Err(err(span, "E_CONTRACT", "Invariant requires a sealed nominal payload"));
+        }
+        let interface = compiler.dyn_interface(self.owner, span)?;
+        compiler.dyn_witness(interface, payload, false, span)?;
+        Ok(())
+    }
+}
+
+pub(super) fn insert_guards(program: &mut ir::Program) -> Result<()> {
+    let guards = check::invariant_guards(program)?;
+    let mut additions: BTreeMap<usize, BTreeMap<usize, Vec<ir::Instruction>>> = BTreeMap::new();
+    for guard in &guards {
+        let rows = guard_rows(program, guard);
+        if !additions.contains_key(&guard.function) { additions.insert(guard.function, BTreeMap::new()); }
+        let by_site = additions.get_mut(&guard.function).unwrap();
+        if !by_site.contains_key(&guard.before) { by_site.insert(guard.before, Vec::new()); }
+        by_site.get_mut(&guard.before).unwrap().extend_from_slice(&rows);
+    }
+    for (index, mut by_site) in additions {
+        let function = &mut program.functions[index];
+        let old = std::mem::replace(&mut function.body, Vec::new());
+        let end = old.len();
+        for (site, instruction) in old.into_iter().enumerate() {
+            if let Some(before) = by_site.remove(&site) { function.body.extend_from_slice(&before); }
+            function.body.push(instruction);
+        }
+        if let Some(after) = by_site.remove(&end) { function.body.extend_from_slice(&after); }
+    }
+    Ok(())
+}
+
+fn guard_rows(program: &mut ir::Program, guard: &check::GuardSite) -> Vec<ir::Instruction> {
+    let receiver_ty = program.functions[guard.method].locals[0usize].ty;
+    let called = program.functions.len();
+    let function = &mut program.functions[guard.function];
+    let site = function.body[guard.at].clone();
+    let file = site.file.unwrap_or(function.file);
+    let helper_name = format!("{}::$invariant_guard${called}", function.name);
+    let receiver = temporary(function, receiver_ty);
+    let predicate = temporary(function, ir::BOOL);
+    let result = temporary(function, ir::UNIT);
+    let operations = vec![
+        ir::Op::Borrow { dst: receiver, place: guard.owner.clone(), mutable: false },
+        ir::Op::Call { dst: predicate, function: guard.method, args: vec![receiver] },
+        ir::Op::Call { dst: result, function: called, args: vec![predicate] },
+        ir::Op::Drop { place: ir::Place::local(result) },
+    ];
+    let mut rows = Vec::new();
+    for op in operations { rows.push(anchored(&site, file, op)); }
+    program.functions.push(ir::Function {
+        requires: vec![ir::SpecClause { nodes: vec![ir::SpecOp::Param(0usize)], file, line: site.line, column: site.column }],
+        ensures: Vec::new(),
+        authority: None,
+        file,
+        name: helper_name,
+        params: 1usize,
+        result: ir::UNIT,
+        return_source: None,
+        locals: vec![ir::Local { name: "ok".to_string(), ty: ir::BOOL, mutable: false },
+            ir::Local { name: "$unit".to_string(), ty: ir::UNIT, mutable: false }],
+        body: vec![anchored(&site, file, ir::Op::Drop { place: ir::Place::local(0usize) }),
+            anchored(&site, file, ir::Op::Unit { dst: 1usize }),
+            anchored(&site, file, ir::Op::Return { src: 1usize })],
+        test: false,
+    });
+    rows
+}
+
+fn temporary(function: &mut ir::Function, ty: usize) -> usize {
+    let slot = function.locals.len();
+    function.locals.push(ir::Local { name: format!("$invariant${slot}"), ty, mutable: false });
+    slot
+}
+
+fn anchored(site: &ir::Instruction, file: usize, op: ir::Op) -> ir::Instruction {
+    ir::Instruction { op, file: Some(file), line: site.line, column: site.column }
+}

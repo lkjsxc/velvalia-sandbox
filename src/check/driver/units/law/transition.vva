@@ -1,0 +1,303 @@
+//! Exhaust a finite representation under a client-selected source transition.
+//! The only execution semantics used here are the ordinary IR interpreter's.
+use super::{error, link_binding, located, model, owner, selected, Records, Unit};
+use crate::{ast, ir, store, syntax};
+use crate::interpreter::finite::{self, Argument, Outcome};
+use std::collections::BTreeSet;
+
+fn scalar(program: &ir::Program, ty: usize) -> bool {
+    matches!(program.types[ty].kind, ir::TypeKind::Bool | ir::TypeKind::Unit |
+        ir::TypeKind::Int { bits: 8 | 16 | 32 | 64, .. })
+}
+
+fn plain(program: &ir::Program, ty: usize, model: bool) -> bool {
+    let (inner, exclusive) = match program.types[ty].kind {
+        ir::TypeKind::Ref { inner, mutable } => (inner, mutable),
+        _ => (ty, false),
+    };
+    if program.destructors.iter().any(|(target, _)| *target == ty || *target == inner) { return false; }
+    match &program.types[inner].kind {
+        ir::TypeKind::Struct { fields, .. } => fields.iter().all(|field| scalar(program, field.ty) &&
+            !program.destructors.iter().any(|(target, _)| *target == field.ty)),
+        ir::TypeKind::Enum { variants, .. } => model && !exclusive && variants.iter().all(|variant| variant.fields.is_empty()),
+        _ => scalar(program, inner),
+    }
+}
+
+pub(super) fn finite_types(program: &ir::Program, f: &ir::Function, model: bool) -> Result<(), String> {
+    let rejected = if !plain(program, f.result, model) { Some(f.result) }
+        else { f.locals.iter().find(|local| !plain(program, local.ty, model)).map(|local| local.ty) };
+    let Some(ty) = rejected else { return Ok(()); };
+    let file = f.body.first().and_then(|row| row.file).unwrap_or(f.file);
+    let line = f.body.first().map_or(1usize, |row| row.line);
+    let name = &program.types[ty].name;
+    Err(located(program, file, line, &format!("unsupported finite type {name} in {}", f.name)))
+}
+
+// Walk both arms, including dormant operations. Call operands now select
+// definitions in one index space. There are no loops or effectful cleanups.
+pub(super) fn fragment(program: &ir::Program, roots: &[usize], model: bool) -> Result<(), String> {
+    let mut done = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut pending: Vec<(usize, bool)> = roots.iter().map(|id: &usize| (*id, false)).collect();
+    while let Some((id, closing)) = pending.pop() {
+        if closing { active.remove(&id); done.insert(id); continue; }
+        if done.contains(&id) { continue; }
+        let f = &program.functions[id];
+        if !active.insert(id) || f.body.is_empty() || !f.requires.is_empty() || !f.ensures.is_empty() {
+            let line = f.body.first().map_or(1usize, |row| row.line);
+            return Err(located(program, f.file, line, &format!("unsupported finite call closure at {}", f.name)));
+        }
+        finite_types(program, f, model)?;
+        pending.push((id, true));
+        for row in &f.body {
+            let supported = match &row.op {
+                ir::Op::Call { function, .. } => { pending.push((*function, false)); true }
+                ir::Op::Read { place, moving, .. } => !*moving || !place.projections.contains(&ir::Projection::Deref),
+                ir::Op::Drop { place } | ir::Op::DropIf { place } => !place.projections.contains(&ir::Projection::Deref),
+                ir::Op::Variant { fields, .. } => model && fields.is_empty(),
+                ir::Op::TagTest { .. } => model,
+                ir::Op::Int { .. } | ir::Op::Unit { .. } | ir::Op::Borrow { .. } | ir::Op::Assign { .. } |
+                    ir::Op::Unary { .. } | ir::Op::Binary { .. } | ir::Op::Struct { .. } |
+                    ir::Op::If { .. } | ir::Op::Else | ir::Op::End | ir::Op::Return { .. } | ir::Op::Trap { .. } |
+                    ir::Op::Intrinsic { name: ir::IntrinsicOp::Cast | ir::IntrinsicOp::Replace, .. } => true,
+                _ => false,
+            };
+            if !supported {
+                return Err(located(program, row.file.unwrap_or(f.file), row.line,
+                    &format!("unsupported finite instruction in {}", f.name)));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn reachable_imports(unit: &Unit, entry: usize) -> BTreeSet<usize> {
+    let mut pending = vec![entry];
+    let mut visited = BTreeSet::new();
+    let mut imports = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) { continue; }
+        if unit.imports[id].is_some() { imports.insert(id); continue; }
+        for row in &unit.program.functions[id].body {
+            if let ir::Op::Call { function, .. } = row.op { pending.push(function); }
+        }
+    }
+    imports
+}
+
+// The checked linker interface also contains private helper bindings. The
+// selected source projection is the surface consumers can actually name.
+pub(super) fn provider_surface(store: &mut store::Store, records: &mut Records, principal: &str,
+    roles: &[String], configuration: ast::BuildConfiguration, private_fields: bool) -> Result<(), String> {
+    let record = records.get(principal)?.ok_or_else(|| error("missing selected provider"))?;
+    let projection = super::super::projection(store, &record)
+        .ok_or_else(|| error("missing selected provider projection"))?;
+    if projection.files.len() != 1usize { return Err(error("v1 provider must use a single source module")); }
+    let Ok(text) = std::str::from_utf8(&projection.files[0usize].1) else {
+        return Err(error("provider projection must be UTF-8"));
+    };
+    let source = syntax::parse_unexpanded_configured(text, configuration)
+        .map_err(|problem: ast::Diagnostic| -> String { error(&format!("cannot read provider surface: {}", problem.message)) })?;
+    if source.macro_definitions.iter().any(|definition| definition.exported) {
+        return Err(error("v1 provider cannot export a macro"));
+    }
+    for item in &source.items {
+        match *item {
+            ast::Item::Function(index) => {
+                let function = &source.functions[index];
+                if function.public == ast::Visibility::Private { continue; }
+                let name = format!("{principal}::{}", syntax::identifier_name(&function.name));
+                if !roles.contains(&name) { return Err(error(&format!("extra provider export {name}"))); }
+            }
+            ast::Item::Struct(index) if !source.structs[index].attrs.iter().any(|attr| attr.name == "derive") => {
+                if private_fields && source.structs[index].fields.iter().any(|field| field.public != ast::Visibility::Private) {
+                    return Err(error("reader provider fields must be private"));
+                }
+            }
+            ast::Item::Impl(index) if private_fields => {
+                let implementation = &source.impls[index];
+                let ast::Type::Path(target) = &source.types[implementation.target].kind else {
+                    return Err(error("reader provider requires a nominal inherent implementation"));
+                };
+                if implementation.trait_ty.is_some() || !implementation.associated.is_empty()
+                    || !implementation.constants.is_empty() || target.name.contains("::") {
+                    return Err(error("reader provider requires a nominal inherent implementation"));
+                }
+                for parameter in &implementation.generics {
+                    if !parameter.lifetime {
+                        return Err(error("reader provider requires a nominal inherent implementation"));
+                    }
+                }
+                let mut defined = false;
+                for item in &source.structs {
+                    if item.name == target.name { defined = true; break; }
+                }
+                if !defined { return Err(error("reader provider requires a nominal inherent implementation")); }
+                let nominal = crate::elaborate::semantic::source_type_name(&source, implementation.target);
+                for member in &implementation.methods {
+                    let function = &source.functions[*member];
+                    if function.public == ast::Visibility::Private { continue; }
+                    let method = syntax::identifier_name(&function.name);
+                    let name = format!("{principal}::{nominal}::{method}");
+                    // The role's full instance binding is checked against the admitted unit.
+                    let applied = format!("{name}<");
+                    for parameter in &function.generics {
+                        if !parameter.lifetime { return Err(error(&format!("extra provider export {name}"))); }
+                    }
+                    let mut admitted = false;
+                    for role in roles {
+                        if role.as_str() == name.as_str() || role.starts_with(&applied) { admitted = true; break; }
+                    }
+                    if !admitted { return Err(error(&format!("extra provider export {name}"))); }
+                }
+            }
+            ast::Item::Use(index) if source.uses[index].public == ast::Visibility::Private => {}
+            _ => return Err(error("unsupported declaration on v1 provider surface")),
+        }
+    }
+    Ok(())
+}
+
+fn unary(unit: &Unit, name: &str) -> Result<usize, String> {
+    let id = unit.function(name)?;
+    let f = &unit.program.functions[id];
+    if unit.imports[id].is_some() || f.params != 1usize { return Err(error(&format!("expected selected unary definition {name}"))); }
+    Ok(id)
+}
+
+fn run_error(program: &ir::Program, problem: &crate::interpreter::RunError, operation: &str) -> String {
+    located(program, problem.file, problem.line, &format!("{operation}: {} {}", problem.code(), problem.message))
+}
+
+fn invoke(unit: &Unit, id: usize, arg: Argument, trace: bool) -> Result<Outcome, String> {
+    finite::invoke(&unit.program, id, arg, trace)
+        .map_err(|problem: crate::interpreter::RunError| -> String {
+            run_error(&unit.program, &problem, &unit.program.functions[id].name)
+        })
+}
+
+fn returned(unit: &Unit, id: usize, arg: Argument) -> Result<Vec<u64>, String> {
+    let out = invoke(unit, id, arg, false)?;
+    if out.failure.is_some() { return Err(error(&format!("expected total function {}", unit.program.functions[id].name))); }
+    Ok(out.result)
+}
+
+pub(super) fn scalar_result(program: &ir::Program, id: usize, input: u64, role: &str) -> Result<Vec<u64>, String> {
+    let problem = match finite::invoke(program, id, Argument::Scalar(input), false) {
+        Ok(out) => match out.failure {
+            Some(problem) => problem,
+            None => return Ok(out.result),
+        },
+        Err(problem) => problem,
+    };
+    Err(run_error(program, &problem, &format!("{role} {input}")))
+}
+
+pub(crate) fn replay(claim: &str, entry: &str, store: &mut store::Store, records: &mut Records,
+    configuration: ast::BuildConfiguration) -> Result<usize, String> {
+    let words: Vec<String> = claim.split(' ').map(|word: &str| word.to_string()).collect();
+    if (words.len() != 9usize && words.len() != 10usize) || words[0] != "v1" || words.iter().any(|word| word.is_empty()) {
+        return Err(error("expected v1 INIT STEP MAX MAKE READ MUTATE RELATION TRAP [no-write-on-failure]"));
+    }
+    let strict = words.len() == 10usize;
+    if strict && words[9] != "no-write-on-failure" { return Err(error("unknown transition failure policy")); }
+    let bound = words[3].as_str().parse::<usize>().map_err(|_| error("invalid model domain"))?;
+    if bound as u64 > 0x7fffffffffffffffu64 { return Err(error("model domain must fit i64")); }
+    let client = owner(entry);
+    let principal = owner(&words[4]);
+    if principal == client || owner(&words[1]) != client || owner(&words[2]) != client {
+        return Err(error("transition roles must bind client model and one distinct provider"));
+    }
+    for name in &words[4usize..8usize] {
+        if owner(name) != principal { return Err(error("transition operations must share a provider")); }
+    }
+    let consumer = selected(store, records, client)?;
+    let imports = reachable_imports(&consumer, consumer.function(entry)?);
+    for name in &words[4usize..7usize] {
+        let slot = consumer.function(name)?;
+        let binding = consumer.imports[slot].as_ref().ok_or_else(|| error("transition role is not an imported operation"))?;
+        if !imports.contains(&slot) || binding.unit != principal || binding.name != *name {
+            return Err(error(&format!("entry does not use selected import {name}")));
+        }
+        link_binding(records, binding)?;
+    }
+    let init = unary(&consumer, &words[1])?;
+    let step = unary(&consumer, &words[2])?;
+    {
+        let c = &consumer.program;
+        let initial = &c.functions[init];
+        let step = &c.functions[step];
+        if initial.locals[0usize].ty != ir::U8 || initial.result != ir::I64 || step.locals[0usize].ty != ir::I64 ||
+            !matches!(&c.types[step.result].kind, ir::TypeKind::Struct { fields, .. }
+                if fields.len() == 2usize && fields[0usize].ty == ir::BOOL && fields[1usize].ty == ir::I64) {
+            return Err(error("model signatures must be u8 -> i64 and i64 -> (bool, i64)"));
+        }
+    }
+    let model = model::project(consumer, client, &[init, step], &imports, store, records)?;
+    let mut transitions = Vec::new();
+    for state in 0usize..=bound {
+        let pair = scalar_result(model.program(), model::STEP, state as u64, "model transition state")?;
+        if pair[1usize] > bound as u64 { return Err(error("model transition leaves its declared domain")); }
+        transitions.push((pair[0usize] != 0u64, pair[1usize]));
+    }
+    provider_surface(store, records, principal, &words[4usize..7usize], configuration, false)?;
+    let provider = selected(store, records, principal)?;
+    let make = unary(&provider, &words[4])?;
+    let read = unary(&provider, &words[5])?;
+    let change = unary(&provider, &words[6])?;
+    let relation = unary(&provider, &words[7])?;
+    let p = &provider.program;
+    let repr = p.functions[make].result;
+    let mut radices = Vec::new();
+    if let ir::TypeKind::Struct { fields, .. } = &p.types[repr].kind {
+        for field in fields {
+            if field.ty == ir::BOOL { radices.push(2u64); }
+            else if field.ty == ir::U8 { radices.push(256u64); }
+            else { return Err(error("finite receiver fields must be bool or u8")); }
+        }
+    } else { return Err(error("constructor must return a finite product")); }
+    if p.functions[make].locals[0usize].ty != ir::U8 || p.functions[change].result != ir::UNIT ||
+        p.functions[read].result != ir::I64 || p.functions[relation].result != ir::I64 {
+        return Err(error("provider operation signatures disagree with the model"));
+    }
+    for id in vec![read, change, relation] {
+        if !matches!(p.types[p.functions[id].locals[0usize].ty].kind, ir::TypeKind::Ref { inner, mutable }
+            if inner == repr && mutable == (id == change)) { return Err(error("wrong receiver role")); }
+    }
+    fragment(&provider.program, &[make, read, change, relation], false)?;
+    for seed in 0u64..256u64 {
+        let expected = scalar_result(model.program(), model::INIT, seed, "model initializer seed")?[0usize];
+        let fields = returned(&provider, make, Argument::Scalar(seed))?;
+        let observed = returned(&provider, relation, Argument::Receiver(fields))?[0usize];
+        if expected > bound as u64 || observed != expected {
+            return Err(error(&format!("constructor relation refused at input {seed}")));
+        }
+    }
+    let mut state = vec![0u64; radices.len()];
+    let mut valid = 0usize;
+    loop {
+        let before = returned(&provider, relation, Argument::Receiver(state.clone()))?[0usize];
+        // Other operations can form receiver values outside the constructor's image.
+        if before > bound as u64 { return Err(error("receiver abstraction leaves its declared domain")); }
+        valid += 1usize;
+        let observation = returned(&provider, read, Argument::Receiver(state.clone()))?[0usize];
+        if observation != before { return Err(error(&format!("reader differs from relation at model state {before}"))); }
+        let (normal, next) = transitions[before as usize];
+        let out = invoke(&provider, change, Argument::Receiver(state.clone()), strict)?;
+        let exit_matches = if normal { out.failure.is_none() }
+            else { out.failure.as_ref().is_some_and(|failure| failure.message == words[8]) };
+        if !exit_matches { return Err(error(&format!("transition exit refused at model state {before}"))); }
+        if !normal && strict && out.wrote { return Err(error(&format!("receiver write on failure at model state {before}"))); }
+        let after = returned(&provider, relation, Argument::Receiver(out.receiver))?[0usize];
+        if after != next { return Err(error(&format!("transition at model state {before} expected {next}, observed {after}"))); }
+        let mut digit = 0usize;
+        while digit < state.len() && state[digit] + 1u64 == radices[digit] {
+            state[digit] = 0u64;
+            digit += 1usize;
+        }
+        if digit == state.len() { break; }
+        state[digit] += 1u64;
+    }
+    Ok(valid)
+}

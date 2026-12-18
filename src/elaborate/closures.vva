@@ -1,0 +1,1968 @@
+//! Statically resolved callable values are ordinary nominal environments and IR
+//! functions. Capture requirements come from the operations the ordinary body
+//! elaborator emits; the final functions receive no unchecked access privilege.
+use super::{Bindings, Builder, Compiler, Facts, Result, a, err, ir, is_copy, place_type};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Kind {
+    Shared,
+    Mutable,
+    Once,
+}
+impl Kind {
+    pub(super) fn named(name: &str) -> Option<Self> {
+        match name {
+            "Fn" => Some(Self::Shared),
+            "FnMut" => Some(Self::Mutable),
+            "FnOnce" => Some(Self::Once),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Shared => "Fn",
+            Self::Mutable => "FnMut",
+            Self::Once => "FnOnce",
+        }
+    }
+}
+#[derive(Clone)]
+pub(super) struct Signature {
+    pub(super) kind: Kind,
+    pub(super) arguments: Vec<usize>,
+    pub(super) result: usize,
+}
+#[derive(Clone)]
+pub(super) struct VariableCapture {
+    pub(super) name: String,
+    pub(super) ty: usize,
+    pub(super) uses: Vec<a::ExprId>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CapturePlan {
+    source: usize,
+    projections: Vec<ir::Projection>,
+    mode: Kind,
+}
+// One concrete mapping is used for emitted operations and source annotations.
+// The plans are borrowed only while remapping; stored relationships stay owned.
+pub(super) struct CaptureRemap<'a> {
+    parameters: usize,
+    variables: usize,
+    plans: &'a [CapturePlan],
+    kind: Kind,
+    span: a::Span,
+}
+impl CaptureRemap<'_> {
+    pub(super) fn apply(&self, place: &mut ir::Place) -> Result<()> {
+        if place.local < self.parameters || place.local >= self.parameters + self.variables {
+            return Ok(());
+        }
+        let source = place.local - self.parameters;
+        let mut field = 0;
+        while field < self.plans.len() {
+            let plan = &self.plans[field];
+            if plan.source == source && prefix(&plan.projections, &place.projections) {
+                break;
+            }
+            field += 1;
+        }
+        if field == self.plans.len() {
+            return Err(err(
+                self.span,
+                "E_TYPE",
+                "capture access has no environment field",
+            ));
+        }
+        let plan = &self.plans[field];
+        let mut projections = Vec::new();
+        if self.kind != Kind::Once {
+            projections.push(ir::Projection::Deref);
+        }
+        projections.push(ir::Projection::Field(field));
+        if plan.mode != Kind::Once {
+            projections.push(ir::Projection::Deref);
+        }
+        projections.extend_from_slice(&place.projections[plan.projections.len()..]);
+        *place = ir::Place {
+            local: 0,
+            projections,
+        };
+        Ok(())
+    }
+}
+#[derive(Clone, Copy)]
+struct CallSelection {
+    kind: Kind,
+    dereferences: usize,
+}
+#[derive(Clone, Default)]
+pub(super) struct Evidence {
+    plans: BTreeMap<a::ExprId, (Kind, Vec<CapturePlan>)>,
+    calls: BTreeMap<a::ExprId, CallSelection>,
+}
+impl Evidence {
+    pub(super) fn extend(&mut self, evidence: Self) {
+        for (expression, plan) in evidence.plans {
+            self.plans.insert(expression, plan);
+        }
+        for (expression, call) in evidence.calls {
+            self.calls.insert(expression, call);
+        }
+    }
+}
+#[derive(Clone)]
+struct Closure {
+    // None denotes an empty function-item environment, owned by the resolved
+    // source declaration rather than a closure expression site.
+    expression: Option<a::ExprId>,
+    source_function: usize,
+    substitutions: BTreeMap<String, usize>,
+    variables: Vec<VariableCapture>,
+    signature: Signature,
+    plans: Option<Vec<CapturePlan>>,
+    function: Option<usize>,
+}
+
+impl Catalog {
+    pub(super) fn seal_receivers(&self) -> Vec<(usize, usize, usize)> {
+        let mut receivers = Vec::new();
+        for entry in self.entries.values() {
+            if let (Some(_), Some(function), Some(receiver)) =
+                (entry.expression, entry.function, entry.substitutions.get(&"Self".to_string())) {
+                receivers.push((function, entry.source_function, *receiver));
+            }
+        }
+        receivers
+    }
+}
+#[derive(Clone)]
+pub(super) struct RegionBound {
+    pub(super) scope: usize,
+    pub(super) arguments: Vec<a::TypeId>,
+}
+pub(super) type ClosureKey = (a::ExprId, Vec<usize>, Vec<(String, usize)>);
+pub(super) type FunctionItemKey = (usize, Vec<usize>);
+
+/// Check the definition with an independent region before treating the name
+/// as a binder at the item boundary. No callable bound can import a caller's
+/// fixed region, and no outlives edge can constrain the choice at a call.
+pub(super) fn independent_item_input(source: &a::Program, index: usize) -> bool {
+    let function = &source.functions[index];
+    if function.params.len() != 1 || function.body.is_none()
+        || !function.predicates.is_empty() || !function.outlives.is_empty()
+        || source.function_owner(a::FunctionId { index }) != a::FunctionOwner::Free {
+        return false;
+    }
+    let a::Type::Ref { lifetime, .. } = &source.types[function.params[0].ty].kind else {
+        return false;
+    };
+    let mut declared = false;
+    for parameter in &function.generics {
+        if !parameter.bounds.is_empty() { return false; }
+        if parameter.lifetime {
+            if declared || parameter.name != *lifetime { return false; }
+            declared = true;
+        }
+    }
+    declared
+}
+
+fn function_item_name(source: usize, application: &[usize]) -> String {
+    let mut name = format!("$fn-item:d{source}");
+    for argument in application {
+        name.push_str(&format!(":t{argument}"));
+    }
+    name
+}
+struct CallableReturn {
+    function: usize,
+    span: a::Span,
+    leaves: Vec<ir::ReturnLeaf>,
+    lending: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Catalog {
+    pub(super) keys: BTreeMap<ClosureKey, usize>,
+    pub(super) replay_functions: BTreeMap<String, usize>,
+    // Exact source declaration IDs stay bound by the producer checkpoint.
+    // Within each declaration, closure ordinals follow structural edges,
+    // not the root-wide expression arena or diagnostic byte coordinates.
+    site_ordinals: BTreeMap<usize, BTreeMap<a::ExprId, usize>>,
+    entries: BTreeMap<usize, Closure>,
+    pub(super) items: BTreeMap<FunctionItemKey, (usize, usize)>,
+    // The applied declaration, distinct from its forwarding entry.
+    pub(super) fresh_input_targets: BTreeSet<usize>,
+    pub(super) assumptions: BTreeMap<usize, Signature>,
+    pub(super) assumed_functions: BTreeMap<usize, usize>,
+    lending_assumptions: BTreeMap<usize, ir::ReturnLeaf>,
+    returns: Vec<CallableReturn>,
+    pub(super) region_bounds: BTreeMap<usize, Vec<RegionBound>>,
+    pub(super) wrappers: BTreeMap<(usize, Kind), usize>,
+    pub(super) checked_functions: BTreeSet<usize>,
+    pub(super) evidence: Evidence,
+}
+
+fn prefix(a: &[ir::Projection], b: &[ir::Projection]) -> bool {
+    if a.len() > b.len() {
+        return false;
+    }
+    for index in 0..a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+    }
+    true
+}
+fn operation_place(operation: &ir::Op) -> Option<(&ir::Place, Kind)> {
+    match operation {
+        ir::Op::Read { place, moving, .. } => {
+            Some((place, if *moving { Kind::Once } else { Kind::Shared }))
+        }
+        ir::Op::Borrow { place, mutable, .. }
+        | ir::Op::SliceBorrow { place, mutable, .. }
+        | ir::Op::ViewRange { place, mutable, .. } => Some((
+            place,
+            if *mutable {
+                Kind::Mutable
+            } else {
+                Kind::Shared
+            },
+        )),
+        ir::Op::Assign { place, .. } | ir::Op::Drop { place } | ir::Op::DropIf { place } => {
+            Some((place, Kind::Mutable))
+        }
+        ir::Op::TagTest { place, .. } => Some((place, Kind::Shared)),
+        _ => None,
+    }
+}
+fn operation_place_mut(operation: &mut ir::Op) -> Option<&mut ir::Place> {
+    match operation {
+        ir::Op::Read { place, .. }
+        | ir::Op::Borrow { place, .. }
+        | ir::Op::SliceBorrow { place, .. }
+        | ir::Op::ViewRange { place, .. }
+        | ir::Op::Assign { place, .. }
+        | ir::Op::Drop { place }
+        | ir::Op::DropIf { place }
+        | ir::Op::TagTest { place, .. } => Some(place),
+        _ => None,
+    }
+}
+
+impl Compiler<'_> {
+    fn closure_site_name(&mut self, source_function: usize, expression: a::ExprId, ty: usize) -> String {
+        if !self.closures.site_ordinals.contains_key(&source_function) {
+            let mut sites = BTreeMap::new();
+            if let Some(body) = self.source.functions.get(source_function).and_then(|function| function.body) {
+                for id in crate::ast::walk::block_expressions(self.source, body) {
+                    if matches!(self.source.exprs[id].kind, a::Expr::Closure { .. }) {
+                        let ordinal = sites.len();
+                        sites.insert(id, ordinal);
+                    }
+                }
+            }
+            self.closures.site_ordinals.insert(source_function, sites);
+        }
+        match self.closures.site_ordinals.get(&source_function).unwrap().get(&expression) {
+            Some(site) => format!("$closure:d{source_function}:c{site}:t{ty}"),
+            // A non-body expression has no authored declaration-relative
+            // identity in this inventory. Keep its exact arena identity.
+            None => format!("$closure:e{expression}:t{ty}"),
+        }
+    }
+
+    pub(super) fn closure_type(
+        &mut self,
+        expression: a::ExprId,
+        source_function: usize,
+        substitutions: &BTreeMap<String, usize>,
+        variables: Vec<VariableCapture>,
+        arguments: Vec<usize>,
+        result: usize,
+    ) -> usize {
+        let mut types = Vec::new();
+        for capture in &variables {
+            types.push(capture.ty);
+        }
+        for argument in &arguments {
+            types.push(*argument);
+        }
+        types.push(result);
+        let mut environment = Vec::new();
+        for (name, ty) in substitutions {
+            environment.push((name.clone(), *ty));
+        }
+        let key: ClosureKey = (expression, types, environment);
+        let previous = self.closures.keys.get(&key).copied();
+        if let Some(ty) = previous {
+            if self.closures.entries.contains_key(&ty) { return ty; }
+        }
+        // The nominal ID exists during inference. Its fields are finalized from
+        // the body before a value or callable contract using it is emitted.
+        let mut fields = Vec::new();
+        for capture in &variables {
+            fields.push(ir::Field {
+                name: capture.name.clone(),
+                ty: capture.ty,
+            });
+        }
+        let mut kind = Kind::Once;
+        let mut copy = false;
+        let proved = self.closures.evidence.plans.get(&expression).cloned();
+        if let Some((proved_kind, plans)) = proved {
+            // A canonical definition proof determines capture storage before a
+            // returned closure is constructed. This supplies auto-trait/layout
+            // facts without granting a callable body or changing its identity.
+            let mut locals = Vec::new();
+            for variable in &variables {
+                locals.push(ir::Local { name: variable.name.clone(), ty: variable.ty, mutable: true });
+            }
+            let source = ir::Function { requires: Vec::new(), ensures: Vec::new(), authority: None, file: self.source.exprs[expression].span.file,
+                name: String::new(), params: 0, locals, result: ir::UNIT,
+                return_source: None, body: Vec::new(), test: false };
+            fields.clear();
+            for (index, plan) in plans.iter().enumerate() {
+                let place = ir::Place { local: plan.source, projections: plan.projections.clone() };
+                let ty = place_type(&self.types, &source, &place).expect("proved closure capture projection");
+                let ty = match plan.mode {
+                    Kind::Shared => self.reference(ty, false),
+                    Kind::Mutable => self.reference(ty, true),
+                    Kind::Once => ty,
+                };
+                fields.push(ir::Field { name: format!("capture{index}"), ty });
+            }
+            copy = fields.iter().all(|field| is_copy(&self.types, field.ty));
+            kind = proved_kind;
+        }
+        let layout = ir::TypeKind::Struct { sealed: false, must_consume: false, fields, copy };
+        let ty = match previous {
+            // A restored key binds the exact source site and concrete inputs.
+            // Reconstruct the capture entry from fresh inference and evidence.
+            Some(ty) if self.types[ty].kind == layout => ty,
+            _ => {
+                let ty = self.types.len();
+                let name = self.closure_site_name(source_function, expression, ty);
+                self.types.push(ir::Type { seal_members: None, name, kind: layout });
+                self.closures.keys.insert(key, ty);
+                ty
+            }
+        };
+        self.closures.entries.insert(
+            ty,
+            Closure {
+                expression: Some(expression),
+                source_function,
+                substitutions: substitutions.clone(),
+                variables,
+                signature: Signature {
+                    kind,
+                    arguments,
+                    result,
+                },
+                plans: None,
+                function: None,
+            },
+        );
+        ty
+    }
+
+    fn check_item_regions(&self, source: usize, arguments: &[usize], result: usize, span: a::Span) -> Result<()> {
+        use super::origins::Label;
+        let declaration = &self.source.functions[source];
+        if independent_item_input(self.source, source) {
+            let a::Type::Ref { lifetime, inner, .. } = &self.source.types[declaration.params[0].ty].kind
+                else { unreachable!() };
+            // Rigid placeholders have empty layouts in the definition program.
+            // They cannot prove that a later application contains no views.
+            let plain = |ty: usize| !self.has_view(ty) && !self.depends_on_rigid(ty);
+            if !self.lifetimes(*inner).is_empty()
+                || !matches!(self.types[arguments[0]].kind, ir::TypeKind::Ref { inner, .. } if plain(inner)) {
+                return Err(err(span, "E_BORROW", "named item input needs a concrete view-free referent"));
+            }
+            let output = &self.source.types[declaration.result].kind;
+            if let a::Type::Ref { lifetime: name, inner, .. } = output {
+                if (name.is_empty() || name == "'_" || name == lifetime)
+                    && self.lifetimes(*inner).is_empty()
+                    && matches!(self.types[result].kind, ir::TypeKind::Ref { inner, .. } if plain(inner)) {
+                    return Ok(());
+                }
+            } else if plain(result) && self.lifetimes(declaration.result).is_empty() {
+                return Ok(());
+            }
+            return Err(err(span, "E_BORROW", "named item result must be owned or borrow its one input"));
+        }
+        for (index, parameter) in declaration.params.iter().enumerate() {
+            for leaf in self.region_leaves(source, parameter.ty, arguments[index]) {
+                if matches!(leaf.label, Label::Static | Label::Lifetime(_)) {
+                    return Err(err(span, "E_BORROW", "named function item has a fixed input region"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A named item is a distinct zero-field nominal value. Its checked
+    /// callable entry forwards to the resolved declaration with no captures.
+    /// Neither the type name nor the helper name is a checker premise.
+    pub(super) fn function_item_type(
+        &mut self,
+        source: usize,
+        application: &[usize],
+        signature: &[usize],
+        span: a::Span,
+    ) -> Result<usize> {
+        let declaration = self.source.functions[source].clone();
+        let key = (source, application.to_vec());
+        let arguments = &signature[..signature.len() - 1];
+        let result = *signature.last().unwrap();
+        if let Some((ty, _)) = self.closures.items.get(&key).copied() {
+            let entry = self.closures.entries.get(&ty).unwrap();
+            if entry.signature.arguments.as_slice() != arguments || entry.signature.result != result {
+                return Err(err(span, "E_TYPE", "named function item signature differs from its declaration"));
+            }
+            return Ok(ty);
+        }
+        let mut substitutions = BTreeMap::new();
+        let mut index = 0usize;
+        for parameter in &declaration.generics {
+            if !parameter.lifetime {
+                substitutions.insert(parameter.name.clone(), application[index]);
+                index += 1;
+            }
+        }
+        let target = self.instantiate_call(source, substitutions)?;
+        // A direct returned reference may have a legacy broad parameter
+        // contract. Express the same bound with a leaf so ordinary body
+        // observation can establish exactness before checking lending use.
+        // Never infer exactness merely from the source signature or item name.
+        if let Some(ir::ReturnSource::Parameter { index, projections }) = self.functions[target].return_source.clone() {
+            let parameter = self.functions[target].locals[index].ty;
+            let result = self.functions[target].result;
+            if projections.is_empty() {
+                if let (ir::TypeKind::Ref { mutable: input_mutable, .. },
+                        ir::TypeKind::Ref { mutable: output_mutable, .. }) =
+                    (&self.types[parameter].kind, &self.types[result].kind) {
+                    if !*output_mutable || *input_mutable {
+                        let leaves = vec![ir::ReturnLeaf {
+                            separated: false,
+                            projections: Vec::new(),
+                            origin: ir::LeafOrigin::Inputs {
+                                inputs: vec![ir::InputLeaf { index, projections: Vec::new() }],
+                                exact: false,
+                            },
+                        }];
+                        self.functions[target].return_source = Some(ir::ReturnSource::Leaves(leaves));
+                        self.return_inference.insert(target);
+                    }
+                }
+            }
+        }
+        let contract = self.functions[target].clone();
+        if contract.params != arguments.len() || contract.result != result {
+            return Err(err(span, "E_TYPE", "named function item signature differs from its declaration"));
+        }
+        for index in 0usize..arguments.len() {
+            if contract.locals[index].ty != arguments[index] {
+                return Err(err(span, "E_TYPE", "named function item parameter differs from its declaration"));
+            }
+        }
+        self.check_item_regions(source, arguments, result, span)?;
+        if independent_item_input(self.source, source) {
+            self.closures.fresh_input_targets.insert(target);
+            // An explicit lifetime already gives the target a leaf bound.
+            // Observe its body before refining the forwarding entry, just
+            // as for an elided input. A bound alone cannot prove identity.
+            if matches!(contract.return_source, Some(ir::ReturnSource::Leaves(_))) {
+                self.return_inference.insert(target);
+            }
+        }
+        let name = function_item_name(source, application);
+        let ty = self.types.len();
+        let layout = ir::TypeKind::Struct { sealed: false, must_consume: false, fields: Vec::new(), copy: true };
+        self.types.push(ir::Type { seal_members: None, name: name.clone(), kind: layout });
+        let receiver = self.reference(ty, false);
+        let mut locals = vec![ir::Local { name: "$self".to_string(), ty: receiver, mutable: false }];
+        locals.extend_from_slice(&contract.locals[..contract.params]);
+        let output = locals.len();
+        locals.push(ir::Local { name: "$result".to_string(), ty: result, mutable: false });
+        let mut args = Vec::new();
+        for index in 1usize..output { args.push(index); }
+        let mut return_source = contract.return_source.clone();
+        match &mut return_source {
+            Some(ir::ReturnSource::Parameter { index, .. }) => *index += 1,
+            Some(ir::ReturnSource::Leaves(leaves)) => {
+                for leaf_index in 0usize..leaves.len() {
+                    if let ir::LeafOrigin::Inputs { inputs, .. } = &mut leaves[leaf_index].origin {
+                        for input_index in 0usize..inputs.len() { inputs[input_index].index += 1; }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let function = self.register_closure_function(ir::Function {
+            requires: Vec::new(), ensures: Vec::new(), authority: contract.authority,
+            file: declaration.span.file, name: format!("{name}:Fn"), params: output,
+            locals, result, return_source, test: false,
+            body: instructions(vec![ir::Op::Call { dst: output, function: target, args },
+                ir::Op::Drop { place: ir::Place::local(0) },
+                ir::Op::Return { src: output }], declaration.span),
+        }, declaration.span)?;
+        self.record_function_item(key, ty, function, arguments.to_vec(), result);
+        Ok(ty)
+    }
+
+    fn record_function_item(&mut self, key: FunctionItemKey, ty: usize, function: usize, arguments: Vec<usize>, result: usize) {
+        let source = key.0;
+        self.closures.items.insert(key, (ty, function));
+        self.closures.checked_functions.insert(function);
+        self.closures.entries.insert(ty, Closure {
+            expression: None, source_function: source, substitutions: BTreeMap::new(),
+            variables: Vec::new(), signature: Signature { kind: Kind::Shared, arguments, result },
+            plans: Some(Vec::new()), function: Some(function),
+        });
+    }
+
+    pub(super) fn restore_function_item(&mut self, key: FunctionItemKey, ty: usize, function: usize) -> Option<()> {
+        let source = key.0;
+        let declaration = self.source.functions.get(source)?;
+        if self.source.function_owner(a::FunctionId { index: source }) != a::FunctionOwner::Free
+            || self.closures.items.contains_key(&key) || self.closures.entries.contains_key(&ty) {
+            return None;
+        }
+        let mut count = 0usize;
+        for parameter in &declaration.generics {
+            if !parameter.lifetime { count += 1; }
+        }
+        if key.1.len() != count || key.1.iter().any(|argument: &usize| *argument >= self.types.len()) {
+            return None;
+        }
+        let name = function_item_name(source, &key.1);
+        let layout = self.types.get(ty)?;
+        if layout.name != name || !matches!(&layout.kind, ir::TypeKind::Struct {
+            sealed: false, must_consume: false, fields, copy: true,
+        } if fields.is_empty()) {
+            return None;
+        }
+        let entry = self.functions.get(function)?;
+        if entry.name != format!("{name}:Fn") || entry.params != declaration.params.len() + 1
+            || entry.params > entry.locals.len() {
+            return None;
+        }
+        if !matches!(&self.types.get(entry.locals[0].ty)?.kind, ir::TypeKind::Ref { inner, mutable: false } if *inner == ty) {
+            return None;
+        }
+        let mut arguments = Vec::new();
+        for local in &entry.locals[1usize..entry.params] {
+            if local.ty >= self.types.len() { return None; }
+            arguments.push(local.ty);
+        }
+        let result = entry.result;
+        if result >= self.types.len() { return None; }
+        self.check_item_regions(source, &arguments, result, declaration.span).ok()?;
+        self.record_function_item(key, ty, function, arguments, result);
+        Some(())
+    }
+
+    fn register_closure_function(&mut self, function: ir::Function, span: a::Span) -> Result<usize> {
+        if let Some(index) = self.closures.replay_functions.get(&function.name).copied() {
+            if self.functions[index] != function {
+                return Err(err(span, "E_TYPE", "closure helper differs from the frontend checkpoint"));
+            }
+            return Ok(index);
+        }
+        let index = self.functions.len();
+        self.functions.push(function);
+        Ok(index)
+    }
+
+    pub(super) fn closure_reference_fields(&self, ty: usize) -> Vec<usize> {
+        if !self.closures.entries.contains_key(&ty) {
+            return Vec::new();
+        }
+        let ir::TypeKind::Struct { fields, .. } = &self.types[ty].kind else {
+            return Vec::new();
+        };
+        let mut references = Vec::new();
+        for (index, field) in fields.iter().enumerate() {
+            if matches!(self.types[field.ty].kind, ir::TypeKind::Ref { .. }) {
+                references.push(index);
+            } else if self.has_view(field.ty) {
+                return Vec::new();
+            }
+        }
+        references
+    }
+
+    pub(super) fn callable_signature(&self, ty: usize) -> Option<Signature> {
+        if let ir::TypeKind::Ref { inner, mutable } = self.types[ty].kind {
+            let signature = self.callable_signature(inner)?;
+            if signature.kind == Kind::Once || (!mutable && signature.kind != Kind::Shared) {
+                return None;
+            }
+            return Some(signature);
+        }
+        self.closures
+            .entries
+            .get(&ty)
+            .filter(|entry| entry.plans.is_some())
+            .map(|entry| entry.signature.clone())
+            .or_else(|| self.closures.assumptions.get(&ty).cloned())
+    }
+
+    fn callable_type_signature(&self, mut ty: usize) -> Option<Signature> {
+        while let ir::TypeKind::Ref { inner, .. } = self.types[ty].kind {
+            ty = inner;
+        }
+        self.closures
+            .entries
+            .get(&ty)
+            .map(|entry| entry.signature.clone())
+            .or_else(|| self.closures.assumptions.get(&ty).cloned())
+    }
+
+    /// A callable bound determines types even when its output parameter does
+    /// not occur in the receiver or a value argument. Binding these equations
+    /// confers no callable/ownership authority; bounds and concrete IR still
+    /// validate the selected signature and body independently.
+    pub(super) fn prepare_callable_arguments(
+        &mut self,
+        parameters: &[a::GenericParam],
+        substitutions: &mut BTreeMap<String, usize>,
+    ) -> Result<()> {
+        loop {
+            let before = substitutions.len();
+            for parameter in parameters {
+                let ty = match substitutions.get(&parameter.name) {
+                    Some(ty) => *ty,
+                    None => continue,
+                };
+                let Some(signature) = self.callable_type_signature(ty) else {
+                    continue;
+                };
+                for bound in &parameter.bounds {
+                    if !self.is_callable_bound(*bound) {
+                        continue;
+                    }
+                    let a::Type::Path(path) = self.source.types[*bound].kind.clone() else {
+                        unreachable!()
+                    };
+                    if path.args.len() != 2 {
+                        continue;
+                    }
+                    let a::Type::Tuple(arguments) = self.source.types[path.args[0]].kind.clone()
+                    else {
+                        continue;
+                    };
+                    if arguments.len() != signature.arguments.len() {
+                        continue;
+                    }
+                    let mut pairs = vec![(path.args[1], signature.result)];
+                    for index in 0..arguments.len() {
+                        pairs.push((arguments[index], signature.arguments[index]));
+                    }
+                    for (pattern, actual) in pairs {
+                        if !self.infer_type_bindings(pattern, actual, substitutions)? {
+                            return Err(err(
+                                self.source.types[*bound].span,
+                                "E_TYPE",
+                                "callable bound type arguments disagree",
+                            ));
+                        }
+                    }
+                }
+            }
+            if substitutions.len() == before {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(super) fn callable_region_bounds(&self, mut ty: usize) -> Vec<RegionBound> {
+        loop {
+            if let Some(bounds) = self.closures.region_bounds.get(&ty) {
+                return bounds.clone();
+            }
+            if let Some(closure) = self.closures.entries.get(&ty) {
+                let mut arguments = Vec::new();
+                if let Some(expression) = closure.expression {
+                    let a::Expr::Closure { params, .. } = &self.source.exprs[expression].kind else { unreachable!() };
+                    for parameter in params { arguments.push(parameter.ty); }
+                } else {
+                    // Both fresh-bound checking and fixed-region propagation
+                    // see only the obligations left after item admission.
+                    if independent_item_input(self.source, closure.source_function) {
+                        return Vec::new();
+                    }
+                    for parameter in &self.source.functions[closure.source_function].params { arguments.push(parameter.ty); }
+                }
+                return vec![RegionBound {
+                    scope: closure.source_function,
+                    arguments,
+                }];
+            }
+            if let ir::TypeKind::Ref { inner, .. } = self.types[ty].kind {
+                ty = inner;
+            } else {
+                return Vec::new();
+            }
+        }
+    }
+    fn check_fresh_callable_inputs(
+        &self,
+        ty: usize,
+        parameters: &[a::TypeId],
+        span: a::Span,
+    ) -> Result<()> {
+        use super::origins::Label;
+        let Some(signature) = self.callable_signature(ty) else {
+            return Ok(());
+        };
+        for bound in self.callable_region_bounds(ty) {
+            let mut index = 0;
+            while index < parameters.len()
+                && index < bound.arguments.len()
+                && index < signature.arguments.len()
+            {
+                let formal = parameters[index];
+                let concrete = signature.arguments[index];
+                let mut actual: BTreeMap<Vec<ir::Projection>, Label> = BTreeMap::new();
+                for leaf in self.region_leaves(bound.scope, bound.arguments[index], concrete) {
+                    actual.insert(leaf.path, leaf.label);
+                }
+                index += 1;
+                for leaf in self.region_leaves(bound.scope, formal, concrete) {
+                    if matches!(leaf.label, Label::Elided { .. })
+                        && actual.get(&leaf.path).is_some_and(|label| {
+                            !matches!(label, Label::Elided { .. } | Label::Unknown)
+                        })
+                    {
+                        return Err(err(
+                            span,
+                            "E_TRAIT",
+                            "fixed-region callable does not establish a fresh higher-ranked input",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_callable_bound(&self, bound: a::TypeId) -> bool {
+        matches!(&self.source.types[bound].kind, a::Type::Path(path)
+            if path.declaration.is_none() && Kind::named(&path.name).is_some())
+    }
+
+    pub(super) fn callable_bound(
+        &mut self,
+        mut ty: usize,
+        bound: a::TypeId,
+        path: &a::Path,
+        substitutions: &BTreeMap<String, usize>,
+        span: a::Span,
+    ) -> Result<bool> {
+        let Some(required) = Kind::named(&path.name).filter(|_| path.declaration.is_none()) else {
+            return Ok(false);
+        };
+        if path.args.len() != 2 {
+            return Err(err(
+                span,
+                "E_TYPE",
+                "callable bound requires an argument tuple and result",
+            ));
+        }
+        let a::Type::Tuple(parameters) = self.source.types[path.args[0]].kind.clone() else {
+            return Err(err(span, "E_TYPE", "callable arguments require a tuple"));
+        };
+        let mut arguments = Vec::new();
+        for parameter in &parameters {
+            arguments.push(self.resolve(*parameter, substitutions)?);
+        }
+        let result = self.resolve(path.args[1], substitutions)?;
+        let signature = self.callable_signature(ty).ok_or_else(|| {
+            err(
+                span,
+                "E_TRAIT",
+                &format!(
+                    "{} does not implement {}",
+                    self.types[ty].name,
+                    required.name()
+                ),
+            )
+        })?;
+        if signature.kind > required
+            || signature.arguments != arguments
+            || signature.result != result
+        {
+            return Err(err(
+                span,
+                "E_TRAIT",
+                &format!(
+                    "{} does not satisfy the declared {} signature",
+                    self.types[ty].name,
+                    required.name()
+                ),
+            ));
+        }
+        self.check_fresh_callable_inputs(ty, &parameters, span)?;
+        if let Some(leaf) = self.lending_callable_leaf(bound, &arguments, result)? {
+            while let ir::TypeKind::Ref { inner, .. } = self.types[ty].kind { ty = inner; }
+            if self.closures.assumptions.contains_key(&ty) {
+                if !self.closures.lending_assumptions.get(&ty).is_some_and(|actual| {
+                    (!leaf.separated || actual.separated)
+                        && lending_origin_within(&actual.origin, &leaf.origin)
+                }) {
+                    return Err(err(span, "E_BORROW", "returned view differs from its declared source"));
+                }
+            } else {
+                let function = self.closures.entries.get(&ty).and_then(|entry| entry.function)
+                    .ok_or_else(|| err(span, "E_UNSUPPORTED", "lending callable has no concrete origin contract"))?;
+                self.closures.returns.push(CallableReturn { function, span, leaves: vec![leaf], lending: true });
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn assume_callable(
+        &mut self,
+        ty: usize,
+        bound: a::TypeId,
+        path: &a::Path,
+        substitutions: &BTreeMap<String, usize>,
+        span: a::Span,
+    ) -> Result<bool> {
+        let Some(kind) = Kind::named(&path.name).filter(|_| path.declaration.is_none()) else {
+            return Ok(false);
+        };
+        if path.args.len() != 2 {
+            return Err(err(
+                span,
+                "E_TYPE",
+                "callable bound requires an argument tuple and result",
+            ));
+        }
+        let a::Type::Tuple(parameters) = self.source.types[path.args[0]].kind.clone() else {
+            return Err(err(span, "E_TYPE", "callable arguments require a tuple"));
+        };
+        if let Some(contracts) = &self.contracts {
+            let bound = RegionBound {
+                scope: contracts.active_scope,
+                arguments: parameters.clone(),
+            };
+            if self.closures.region_bounds.contains_key(&ty) {
+                self.closures
+                    .region_bounds
+                    .get_mut(&ty)
+                    .unwrap()
+                    .push(bound);
+            } else {
+                self.closures.region_bounds.insert(ty, vec![bound]);
+            }
+        }
+        let mut arguments = Vec::new();
+        for parameter in parameters {
+            arguments.push(self.resolve(parameter, substitutions)?);
+        }
+        let result = self.resolve(path.args[1], substitutions)?;
+        if let Some(leaf) = self.lending_callable_leaf(bound, &arguments, result)? {
+            if let Some(prior) = self.closures.lending_assumptions.get(&ty) {
+                if prior != &leaf {
+                    return Err(err(span, "E_TRAIT", "callable bounds require different argument origins"));
+                }
+            }
+            self.closures.lending_assumptions.insert(ty, leaf);
+        }
+        if self.closures.assumptions.contains_key(&ty) {
+            let prior = self.closures.assumptions.get_mut(&ty).unwrap();
+            if prior.arguments != arguments || prior.result != result {
+                return Err(err(
+                    span,
+                    "E_TRAIT",
+                    "callable bounds require different signatures",
+                ));
+            }
+            if kind < prior.kind {
+                prior.kind = kind;
+            }
+        } else {
+            self.closures.assumptions.insert(
+                ty,
+                Signature {
+                    kind,
+                    arguments,
+                    result,
+                },
+            );
+        }
+        self.assume_builtin(ty, kind.name());
+        Ok(true)
+    }
+
+    fn callable_return_source(
+        &self,
+        function: &ir::Function,
+        span: a::Span,
+    ) -> Result<Option<ir::ReturnSource>> {
+        let outputs = crate::check::reference_paths(&self.types, function.result);
+        if outputs.is_empty() {
+            return Ok(None);
+        }
+        let mut inputs = BTreeMap::<ir::InputLeaf, bool>::new();
+        for (index, parameter) in function.locals[..function.params].iter().enumerate() {
+            let mut ty = parameter.ty;
+            let mut path = Vec::new();
+            if index == 0 {
+                while let ir::TypeKind::Ref { inner, .. } = self.types[ty].kind {
+                    ty = inner;
+                    path.push(ir::Projection::Deref);
+                }
+            }
+            for (leaf, mutable) in crate::check::reference_paths(&self.types, ty) {
+                if mutable && !path.is_empty() {
+                    continue;
+                }
+                let mut projections = path.clone();
+                for projection in leaf {
+                    projections.push(projection);
+                }
+                inputs.insert(ir::InputLeaf { index, projections }, mutable);
+            }
+        }
+        // Stored references reached through captured descriptors have their own
+        // origins. Only source places actually traversed by this body add such
+        // selectors, so recursive nominal types need no eager unfolding.
+        for instruction in &function.body {
+            let Some((place, _)) = operation_place(&instruction.op) else {
+                continue;
+            };
+            if place.local >= function.params {
+                continue;
+            }
+            let mut current = ir::Place::local(place.local);
+            let mut ty = function.locals[place.local].ty;
+            let mut borrowed = false;
+            let mut in_capture = place.local != 0;
+            for projection in &place.projections {
+                if matches!(projection, ir::Projection::Index(_)) {
+                    break;
+                }
+                if matches!(projection, ir::Projection::Deref)
+                    && matches!(self.types[ty].kind, ir::TypeKind::Ref { .. })
+                {
+                    borrowed = true;
+                }
+                if !matches!(projection, ir::Projection::Deref) {
+                    in_capture = true;
+                }
+                current.projections.push(projection.clone());
+                let Some(next) = place_type(&self.types, function, &current) else {
+                    break;
+                };
+                ty = next;
+                if let ir::TypeKind::Ref { mutable, .. } = self.types[ty].kind {
+                    if in_capture && !(borrowed && mutable) {
+                        inputs.insert(
+                            ir::InputLeaf {
+                                index: place.local,
+                                projections: current.projections.clone(),
+                            },
+                            mutable,
+                        );
+                    }
+                }
+            }
+        }
+        let mut leaves = Vec::new();
+        for (projections, mutable) in outputs {
+            let mut candidates = Vec::new();
+            for (input, input_mut) in &inputs {
+                if !mutable || *input_mut {
+                    candidates.push(input.clone());
+                }
+            }
+            if candidates.is_empty() {
+                if mutable {
+                    return Err(err(
+                        span,
+                        "E_BORROW",
+                        "callable result has no captured or argument origin",
+                    ));
+                }
+                leaves.push(ir::ReturnLeaf { separated: false,
+                    projections,
+                    origin: ir::LeafOrigin::Static,
+                });
+            } else {
+                leaves.push(ir::ReturnLeaf { separated: false,
+                    projections,
+                    origin: ir::LeafOrigin::Inputs {
+                        inputs: candidates,
+                        exact: false,
+                    },
+                });
+            }
+        }
+        Ok(Some(ir::ReturnSource::Leaves(leaves)))
+    }
+
+    fn forwarded_callable_result(
+        &self,
+        function: usize,
+        receiver: &ir::Place,
+    ) -> Result<Option<ir::ReturnSource>> {
+        let Some(ir::ReturnSource::Leaves(mut leaves)) =
+            self.functions[function].return_source.clone()
+        else {
+            return Ok(self.functions[function].return_source.clone());
+        };
+        for leaf_index in 0..leaves.len() {
+            if let ir::LeafOrigin::Inputs { inputs, .. } = &mut leaves[leaf_index].origin {
+                for input_index in 0..inputs.len() {
+                    let input = &mut inputs[input_index];
+                    if input.index == 0 {
+                        if input.projections.first() != Some(&ir::Projection::Deref) {
+                            return Err(err(
+                                a::Span::default(),
+                                "E_BORROW",
+                                "borrowed callable forwarder needs a receiver reference selector",
+                            ));
+                        }
+                        let mut projections = receiver.projections.clone();
+                        projections.extend_from_slice(&input.projections[1..]);
+                        input.projections = projections;
+                    }
+                }
+            }
+        }
+        Ok(Some(ir::ReturnSource::Leaves(leaves)))
+    }
+
+    fn assumed_callable(&mut self, ty: usize, span: a::Span) -> Result<usize> {
+        if let Some(index) = self.closures.assumed_functions.get(&ty) {
+            return Ok(*index);
+        }
+        let signature = self.closures.assumptions.get(&ty).unwrap().clone();
+        let return_source = if self.has_view(signature.result) {
+            let leaves = if let Some(leaf) = self.closures.lending_assumptions.get(&ty) {
+                Some(vec![leaf.clone()])
+            } else {
+                match self.opaque.names.get(&ty) {
+                    Some(source) => self.advertised_callable_leaves(*source, &signature),
+                    None => None,
+                }
+            }.ok_or_else(|| err(span, "E_UNSUPPORTED",
+                "reference result of opaque callable needs an advertised argument origin"))?;
+            Some(ir::ReturnSource::Leaves(leaves))
+        } else {
+            None
+        };
+        let receiver = match signature.kind {
+            Kind::Shared => self.reference(ty, false),
+            Kind::Mutable => self.reference(ty, true),
+            Kind::Once => ty,
+        };
+        let mut locals = vec![ir::Local {
+            name: "$self".to_string(),
+            ty: receiver,
+            mutable: false,
+        }];
+        for index in 0..signature.arguments.len() {
+            locals.push(ir::Local {
+                name: format!("$arg{index}"),
+                ty: signature.arguments[index],
+                mutable: false,
+            });
+        }
+        let index = self.functions.len();
+        self.functions.push(ir::Function { requires: Vec::new(), ensures: Vec::new(), authority: None,
+            file: span.file,
+            name: format!("$callable:{ty}"),
+            params: locals.len(),
+            locals,
+            result: signature.result,
+            return_source,
+            body: Vec::new(),
+            test: false,
+        });
+        self.closures.assumed_functions.insert(ty, index);
+        Ok(index)
+    }
+
+    fn advertised_callable_leaves(&self, ty: a::TypeId, signature: &Signature)
+        -> Option<Vec<ir::ReturnLeaf>> {
+        if super::opaque::result_lifetime(self.source, ty).is_some() { return None; }
+        let form = self.source.impl_traits.get(&ty)?;
+        let owner = form.result?;
+        let mut leaves: Option<Vec<ir::ReturnLeaf>> = None;
+        for bound in &form.bounds {
+            if !self.is_callable_bound(*bound) { continue; }
+            let a::Type::Path(path) = &self.source.types[*bound].kind else {
+                return None;
+            };
+            let contract = self.opaque_callable_leaves(owner, path, signature)?;
+            if let Some(prior) = &leaves {
+                if prior != &contract { return None; }
+            }
+            leaves = Some(contract);
+        }
+        leaves
+    }
+
+    pub(super) fn require_opaque_callable_return(&mut self, ty: a::TypeId, hidden: usize)
+        -> Result<()> {
+        if self.contracts.is_some() || super::opaque::result_lifetime(self.source, ty).is_some() {
+            return Ok(());
+        }
+        let form = self.source.impl_traits.get(&ty).unwrap();
+        if !form.bounds.iter().any(|bound| self.is_callable_bound(*bound)) { return Ok(()); }
+        let signature = self.callable_signature(hidden).unwrap();
+        if !self.has_view(signature.result) { return Ok(()); }
+        let span = self.source.types[ty].span;
+        let leaves = self.advertised_callable_leaves(ty, &signature)
+            .ok_or_else(|| err(span, "E_UNSUPPORTED",
+                "reference result of opaque callable needs an advertised argument origin"))?;
+        let function = self.closures.entries.get(&hidden).and_then(|entry| entry.function)
+            .ok_or_else(|| err(span, "E_UNSUPPORTED",
+                "opaque callable has no concrete origin contract"))?;
+        self.closures.returns.push(CallableReturn { function, span, leaves, lending: false });
+        Ok(())
+    }
+
+    pub(super) fn assumed_callable_functions(&self) -> BTreeSet<usize> {
+        let mut functions = BTreeSet::<usize>::new();
+        for function in self.closures.assumed_functions.values() {
+            functions.insert(*function);
+        }
+        functions
+    }
+
+    fn closure_entry(&mut self, ty: usize, requested: Kind, span: a::Span) -> Result<usize> {
+        if let ir::TypeKind::Ref { inner, .. } = self.types[ty].kind {
+            return self.reference_callable_entry(ty, inner, requested, span);
+        }
+        if self.closures.assumptions.contains_key(&ty) {
+            return self.assumed_callable(ty, span);
+        }
+        let entry = self.closures.entries.get(&ty).unwrap().clone();
+        if requested < entry.signature.kind {
+            return Err(err(
+                span,
+                "E_TRAIT",
+                "closure does not provide the requested call contract",
+            ));
+        }
+        let function = entry
+            .function
+            .ok_or_else(|| err(span, "E_TYPE", "closure environment is not constructed"))?;
+        if requested == entry.signature.kind {
+            return Ok(function);
+        }
+        if let Some(function) = self.closures.wrappers.get(&(ty, requested)) {
+            return Ok(*function);
+        }
+        let receiver = if requested == Kind::Once {
+            ty
+        } else {
+            self.reference(ty, true)
+        };
+        let mut locals = vec![ir::Local {
+            name: "$self".to_string(),
+            ty: receiver,
+            mutable: true,
+        }];
+        for index in 0..entry.signature.arguments.len() {
+            locals.push(ir::Local {
+                name: format!("$arg{index}"),
+                ty: entry.signature.arguments[index],
+                mutable: false,
+            });
+        }
+        let params = locals.len();
+        let borrowed_ty = self.functions[function].locals[0].ty;
+        let borrowed = locals.len();
+        locals.push(ir::Local {
+            name: "$borrow".to_string(),
+            ty: borrowed_ty,
+            mutable: false,
+        });
+        let output = locals.len();
+        locals.push(ir::Local {
+            name: "$result".to_string(),
+            ty: entry.signature.result,
+            mutable: false,
+        });
+        let place = ir::Place {
+            local: 0,
+            projections: if requested == Kind::Once {
+                Vec::new()
+            } else {
+                vec![ir::Projection::Deref]
+            },
+        };
+        let mut args = vec![borrowed];
+        for parameter in 1..params {
+            args.push(parameter);
+        }
+        let operations = vec![
+            ir::Op::Borrow {
+                dst: borrowed,
+                place: place.clone(),
+                mutable: entry.signature.kind == Kind::Mutable,
+            },
+            ir::Op::Call {
+                dst: output,
+                function,
+                args,
+            },
+            ir::Op::Drop {
+                place: ir::Place::local(0),
+            },
+            ir::Op::Return { src: output },
+        ];
+        let return_source = self.forwarded_callable_result(function, &place)?;
+        let name = format!("{}:{}", self.types[ty].name, requested.name());
+        let index = self.register_closure_function(ir::Function { requires: Vec::new(), ensures: Vec::new(), authority: None,
+            file: span.file,
+            name,
+            params,
+            locals,
+            result: entry.signature.result,
+            return_source,
+            body: instructions(operations, span),
+            test: false,
+        }, span)?;
+        self.closures.wrappers.insert((ty, requested), index);
+        self.closures.checked_functions.insert(index);
+        Ok(index)
+    }
+    fn reference_callable_entry(
+        &mut self,
+        ty: usize,
+        inner: usize,
+        requested: Kind,
+        span: a::Span,
+    ) -> Result<usize> {
+        if let Some(index) = self.closures.wrappers.get(&(ty, requested)) {
+            return Ok(*index);
+        }
+        let signature = self
+            .callable_signature(ty)
+            .ok_or_else(|| err(span, "E_TRAIT", "reference has no callable contract"))?;
+        if requested < signature.kind {
+            return Err(err(
+                span,
+                "E_TRAIT",
+                "reference does not provide the requested call contract",
+            ));
+        }
+        let target = self.closure_entry(inner, signature.kind, span)?;
+        let receiver = match requested {
+            Kind::Shared => self.reference(ty, false),
+            Kind::Mutable => self.reference(ty, true),
+            Kind::Once => ty,
+        };
+        let mut locals = vec![ir::Local {
+            name: "$self".to_string(),
+            ty: receiver,
+            mutable: false,
+        }];
+        for index in 0..signature.arguments.len() {
+            locals.push(ir::Local {
+                name: format!("$arg{index}"),
+                ty: signature.arguments[index],
+                mutable: false,
+            });
+        }
+        let params = locals.len();
+        let borrowed = locals.len();
+        locals.push(ir::Local {
+            name: "$borrow".to_string(),
+            ty: self.functions[target].locals[0].ty,
+            mutable: false,
+        });
+        let output = locals.len();
+        locals.push(ir::Local {
+            name: "$result".to_string(),
+            ty: signature.result,
+            mutable: false,
+        });
+        let mut projections = vec![ir::Projection::Deref];
+        if requested != Kind::Once {
+            projections.push(ir::Projection::Deref);
+        }
+        let place = ir::Place {
+            local: 0,
+            projections,
+        };
+        let mut args = vec![borrowed];
+        for parameter in 1..params {
+            args.push(parameter);
+        }
+        let return_source = self.forwarded_callable_result(target, &place)?;
+        let operations = vec![
+            ir::Op::Borrow {
+                dst: borrowed,
+                place,
+                mutable: signature.kind == Kind::Mutable,
+            },
+            ir::Op::Call {
+                dst: output,
+                function: target,
+                args,
+            },
+            ir::Op::Drop {
+                place: ir::Place::local(0),
+            },
+            ir::Op::Return { src: output },
+        ];
+        let index = self.register_closure_function(ir::Function { requires: Vec::new(), ensures: Vec::new(), authority: None,
+            file: span.file,
+            name: format!("$reference-call:{ty}:{}", requested.name()),
+            params,
+            locals,
+            result: signature.result,
+            return_source,
+            body: instructions(operations, span),
+            test: false,
+        }, span)?;
+        self.closures.checked_functions.insert(index);
+        self.closures.wrappers.insert((ty, requested), index);
+        Ok(index)
+    }
+}
+
+impl Builder<'_, '_> {
+    pub(super) fn callable_coercion(
+        &mut self, value: (usize, usize), target: usize, span: a::Span,
+    ) -> Result<Option<(usize, usize)>> {
+        let ir::TypeKind::Ref { inner: signature, mutable: false } = self.compiler.types[target].kind else {
+            return Ok(None);
+        };
+        let ir::TypeKind::Function { params, result, .. } = self.compiler.types[signature].kind.clone() else {
+            return Ok(None);
+        };
+        let ir::TypeKind::Ref { inner: environment, mutable: false } = self.compiler.types[value.1].kind else {
+            return Err(err(span, "E_TYPE", "borrowed callable coercion requires a shared closure reference"));
+        };
+        if matches!(self.compiler.types[environment].kind, ir::TypeKind::Function { .. }) {
+            return Err(err(span, "E_TYPE", "borrowed callable type contracts differ"));
+        }
+        if !self.compiler.closures.entries.contains_key(&environment) {
+            return Err(err(span, "E_TYPE", "borrowed callable coercion requires a concrete shared closure"));
+        }
+        let available = self.compiler.callable_signature(environment)
+            .ok_or_else(|| err(span, "E_TYPE", "closure environment is not constructed"))?;
+        if available.kind != Kind::Shared {
+            return Err(err(span, "E_TYPE", "borrowed callable requires a shared closure"));
+        }
+        if available.arguments != params || available.result != result {
+            return Err(err(span, "E_TYPE", "borrowed callable signature differs"));
+        }
+        let function = self.compiler.closure_entry(environment, Kind::Shared, span)?;
+        let dst = self.temp(target);
+        // Bind transfers the existing shared environment loan into the erased
+        // descriptor; its target/authority are independently checked in IR.
+        self.emit(ir::Op::Bind { dst, function, environment: value.0 }, span.line);
+        Ok(Some((dst, target)))
+    }
+
+    pub(super) fn function_item_expression(&mut self, expression: a::ExprId, source: usize, span: a::Span) -> Result<(usize, usize)> {
+        let ty = self.inferred.expressions.get(&expression).copied()
+            .ok_or_else(|| err(span, "E_TYPE", "named function item needs a concrete application"))?;
+        let entry = self.compiler.closures.entries.get(&ty)
+            .filter(|entry| entry.expression.is_none() && entry.source_function == source)
+            .ok_or_else(|| err(span, "E_TYPE", "stale named function declaration identity"))?;
+        if entry.function.is_none() { return Err(err(span, "E_TYPE", "named function item has no callable entry")); }
+        let dst = self.local(ty, "$", true);
+        self.emit(ir::Op::Struct { dst, fields: Vec::new() }, span.line);
+        Ok((dst, ty))
+    }
+
+    pub(super) fn closure_expression(
+        &mut self,
+        expression: a::ExprId,
+        span: a::Span,
+    ) -> Result<(usize, usize)> {
+        let ty = self
+            .inferred
+            .expressions
+            .get(&expression)
+            .copied()
+            .ok_or_else(|| {
+                err(
+                    span,
+                    "E_TYPE",
+                    "closure parameter or result type needs context",
+                )
+            })?;
+        self.prepare_closure(ty, span)?;
+        let entry = self.compiler.closures.entries.get(&ty).unwrap().clone();
+        let plans = entry.plans.as_ref().unwrap();
+        let mut fields = Vec::new();
+        for plan in plans {
+            let variable = &entry.variables[plan.source];
+            let mut place = self.place(variable.uses[0])?;
+            place.projections.extend_from_slice(&plan.projections);
+            let value = match plan.mode {
+                Kind::Shared => self.borrow(place, false, span.line)?,
+                Kind::Mutable => {
+                    let source_ty =
+                        place_type(&self.compiler.types, self.function, &place).unwrap();
+                    if !crate::check::place_writable(&self.compiler.types, self.function, &place)
+                        && matches!(
+                            self.compiler.types[source_ty].kind,
+                            ir::TypeKind::Ref { mutable: true, .. }
+                        )
+                    {
+                        // A unique immutable capture may read the descriptor and
+                        // mutate its referent, but may not assign the source
+                        // binding. A fresh reborrow descriptor represents those
+                        // existing authorities without making that binding mut.
+                        let mut referent = place;
+                        referent.projections.push(ir::Projection::Deref);
+                        let reborrow = self.borrow(referent, true, span.line)?;
+                        let descriptor = self.local(source_ty, "@capture", true);
+                        self.emit(
+                            ir::Op::Assign {
+                                place: ir::Place::local(descriptor),
+                                src: reborrow.0,
+                            },
+                            span.line,
+                        );
+                        self.borrow(ir::Place::local(descriptor), true, span.line)?
+                    } else {
+                        self.borrow(place, true, span.line)?
+                    }
+                }
+                Kind::Once => self.read(place, span.line)?,
+            };
+            fields.push(value.0);
+        }
+        let dst = self.local(ty, "$", true);
+        self.emit(ir::Op::Struct { dst, fields }, span.line);
+        let function = self
+            .compiler
+            .closures
+            .entries
+            .get(&ty)
+            .unwrap()
+            .function
+            .unwrap();
+        let construction = crate::check::scoped::Construction {
+            function,
+            place: ir::Place::local(dst),
+        };
+        let index = self.function.body.len();
+        if self.scoped_body.constructions.contains_key(&index) {
+            self.scoped_body
+                .constructions
+                .get_mut(&index)
+                .unwrap()
+                .push(construction);
+        } else {
+            self.scoped_body
+                .constructions
+                .insert(index, vec![construction]);
+        }
+        Ok((dst, ty))
+    }
+
+    fn prepare_closure(&mut self, ty: usize, span: a::Span) -> Result<()> {
+        let entry = self.compiler.closures.entries.get(&ty).unwrap().clone();
+        if entry.plans.is_some() {
+            return Ok(());
+        }
+        let expression = entry.expression.unwrap();
+        let a::Expr::Closure {
+            moved,
+            params,
+            patterns,
+            result: declared_result,
+            body,
+        } = self.compiler.source.exprs[expression].kind.clone()
+        else {
+            unreachable!()
+        };
+        let mut locals = vec![ir::Local {
+            name: "$self".to_string(),
+            ty,
+            mutable: true,
+        }];
+        let mut parameter = 0;
+        while parameter < params.len() && parameter < entry.signature.arguments.len() {
+            locals.push(ir::Local {
+                name: params[parameter].name.clone(),
+                ty: entry.signature.arguments[parameter],
+                mutable: params[parameter].mutable,
+            });
+            parameter += 1;
+        }
+        let param_count = locals.len();
+        let mut aliases = BTreeMap::new();
+        let mut capture_locals = BTreeSet::<usize>::new();
+        for variable in &entry.variables {
+            let original = self.place(variable.uses[0])?;
+            let mutable =
+                crate::check::place_writable(&self.compiler.types, self.function, &original);
+            let local = locals.len();
+            locals.push(ir::Local {
+                name: variable.name.clone(),
+                ty: variable.ty,
+                mutable,
+            });
+            capture_locals.insert(local);
+            for expression in &variable.uses {
+                aliases.insert(*expression, ir::Place::local(local));
+            }
+        }
+        let mut function = ir::Function { requires: Vec::new(), ensures: Vec::new(), authority: None,
+            file: span.file,
+            name: self.compiler.types[ty].name.clone(),
+            params: param_count,
+            locals,
+            result: entry.signature.result,
+            return_source: None,
+            body: Vec::new(),
+            test: false,
+        };
+        let live = Facts::filled(function.locals.len(), true);
+        let references = Facts::new(live.len());
+        let bindings = Bindings::from_locals(&function.locals[1..param_count], 1);
+        let mut scoped_body: super::scoped_locals::Body;
+        {
+            let mut builder = Builder {
+                source_function: Some(entry.source_function),
+                scope: self.scope,
+                file: span.file,
+                compiler: self.compiler,
+                function: &mut function,
+                return_annotated: declared_result.is_some(),
+                scoped_body: super::scoped_locals::Body::default(),
+                typed_bindings: Vec::new(),
+                sub: entry.substitutions.clone(),
+                bindings,
+                guard_aliases: BTreeMap::new(),
+                guard_shells: Vec::new(),
+                capture_aliases: aliases,
+                capture_locals,
+                active_span: span,
+                active_expression: None,
+                const_calls: BTreeMap::new(),
+                const_constructors: BTreeSet::new(),
+                reference_updates: references.clone(),
+                reference_schedules: BTreeMap::new(),
+                references,
+                carriers: BTreeMap::new(),
+                dependents: BTreeMap::new(),
+                assignment_types: BTreeMap::new(),
+                range_borrows: BTreeMap::new(),
+                inferred: self.inferred.clone(),
+                written: live.clone(),
+                definite_live: live.clone(),
+                live,
+                loops: Vec::new(),
+                reachable: true,
+            };
+            for (index, parameter) in params.iter().enumerate() {
+                let annotations =
+                    builder.fixed_annotation(parameter.ty, &ir::Place::local(index + 1))?;
+                for annotation in annotations {
+                    builder.scoped_body.parameters.push(annotation);
+                }
+            }
+            if let Some(syntax) = declared_result {
+                builder.scoped_body.results =
+                    builder.fixed_regions(syntax, entry.signature.result)?;
+            }
+            for (index, pattern) in patterns.iter().enumerate() {
+                let mut plan = super::patterns::PatternPlan::default();
+                let ty = entry.signature.arguments[index];
+                let root = builder.prepare_pattern(&mut plan, *pattern, ty, None)?;
+                if !builder.patterns_exhaustive(&plan, &[root], ty)? {
+                    return Err(err(
+                        builder.compiler.source.patterns[*pattern].span,
+                        "E_TYPE",
+                        "closure parameter requires an irrefutable pattern",
+                    ));
+                }
+                builder.bind_pattern_plan(&plan, root, ir::Place::local(index + 1), span.line)?;
+            }
+            let result = builder.return_value(body)?;
+            if builder.reachable {
+                if result.1 != entry.signature.result {
+                    return Err(err(span, "E_TYPE", "closure result type differs"));
+                }
+                builder.cleanup(0, Some(result.0), span.line);
+                builder.emit(ir::Op::Return { src: result.0 }, span.line);
+            }
+            scoped_body = std::mem::replace(
+                &mut builder.scoped_body,
+                super::scoped_locals::Body::default(),
+            );
+        }
+        let (mut kind, mut plans) = (Kind::Shared, Vec::<CapturePlan>::new());
+        for instruction in &function.body {
+            let Some((place, mode)) = operation_place(&instruction.op) else {
+                continue;
+            };
+            if place.local < param_count || place.local >= param_count + entry.variables.len() {
+                continue;
+            }
+            if mode == Kind::Mutable
+                && !crate::check::place_writable(&self.compiler.types, &function, place)
+            {
+                return Err(err(
+                    a::Span {
+                        file: span.file,
+                        line: instruction.line,
+                        column: instruction.column,
+                        ..span
+                    },
+                    "E_BORROW",
+                    "closure writes through an immutable captured place",
+                ));
+            }
+            if mode > kind {
+                kind = mode;
+            }
+            let source = place.local - param_count;
+            let mut projections = Vec::new();
+            for projection in &place.projections {
+                if matches!(
+                    projection,
+                    ir::Projection::Index(_) | ir::Projection::VariantField(_, _)
+                ) || (moved && matches!(projection, ir::Projection::Deref))
+                {
+                    break;
+                }
+                projections.push(projection.clone());
+            }
+            let storage = if moved { Kind::Once } else { mode };
+            add_capture_plan(&mut plans, source, projections, storage);
+        }
+        // Capture roots follow their first source use. Disjoint projections of
+        // one root follow that root's declaration order, independently of the
+        // order in which operand evaluation emitted its IR loads and borrows.
+        plans = sorted_capture_plans(plans);
+        if self
+            .compiler
+            .closures
+            .evidence
+            .plans
+            .contains_key(&expression)
+        {
+            let proved = self
+                .compiler
+                .closures
+                .evidence
+                .plans
+                .get(&expression)
+                .unwrap();
+            kind = proved.0;
+            plans = proved.1.clone();
+        } else if self.compiler.contracts.is_some() {
+            self.compiler
+                .closures
+                .evidence
+                .plans
+                .insert(expression, (kind, plans.clone()));
+        }
+        let mut fields = Vec::new();
+        for (index, plan) in plans.iter().enumerate() {
+            let original = ir::Place {
+                local: param_count + plan.source,
+                projections: plan.projections.clone(),
+            };
+            let source_ty = place_type(&self.compiler.types, &function, &original)
+                .ok_or_else(|| err(span, "E_TYPE", "invalid closure capture projection"))?;
+            let field_ty = match plan.mode {
+                Kind::Shared => self.compiler.reference(source_ty, false),
+                Kind::Mutable => self.compiler.reference(source_ty, true),
+                Kind::Once => source_ty,
+            };
+            fields.push(ir::Field {
+                name: format!("capture{index}"),
+                ty: field_ty,
+            });
+        }
+        let mut copy = true;
+        for field in &fields {
+            if !is_copy(&self.compiler.types, field.ty) {
+                copy = false;
+                break;
+            }
+        }
+        self.compiler.types[ty].kind = ir::TypeKind::Struct { sealed: false, must_consume: false, fields, copy };
+        function.locals[0].ty = match kind {
+            Kind::Shared => self.compiler.reference(ty, false),
+            Kind::Mutable => self.compiler.reference(ty, true),
+            Kind::Once => ty,
+        };
+        {
+            let remap = CaptureRemap {
+                parameters: param_count,
+                variables: entry.variables.len(),
+                plans: &plans,
+                kind,
+                span,
+            };
+            let mut index = 0;
+            while index < function.body.len() {
+                if let Some(place) = operation_place_mut(&mut function.body[index].op) {
+                    remap.apply(place)?;
+                }
+                index += 1;
+            }
+            scoped_body.remap_places(&remap)?;
+        }
+        super::array_drop_order::refuse_optional_drop(&self.compiler.types, &function)?;
+        scoped_body.environment = Some(crate::check::scoped::Environment {
+            prefix: if kind == Kind::Once {
+                Vec::new()
+            } else {
+                vec![ir::Projection::Deref]
+            },
+        });
+        scoped_body.source_scope = Some(entry.source_function);
+        function.return_source = self.compiler.callable_return_source(&function, span)?;
+        let index = self.compiler.register_closure_function(function, span)?;
+        self.compiler.scoped_bodies.insert(index, scoped_body);
+        self.compiler.closures.checked_functions.insert(index);
+        let prepared = self.compiler.closures.entries.get_mut(&ty).unwrap();
+        prepared.signature.kind = kind;
+        prepared.plans = Some(plans);
+        prepared.function = Some(index);
+        Ok(())
+    }
+
+    pub(super) fn callable_call(
+        &mut self,
+        callee: a::ExprId,
+        args: &[a::ExprId],
+        expected: Option<usize>,
+        span: a::Span,
+    ) -> Result<(usize, usize)> {
+        let mut place = self.addressable(callee)?;
+        let mut ty = place_type(&self.compiler.types, self.function, &place)
+            .ok_or_else(|| err(span, "E_TYPE", "invalid callable place"))?;
+        let mut erased_place = place.clone();
+        let mut erased_type = ty;
+        while let ir::TypeKind::Ref { inner, .. } = self.compiler.types[erased_type].kind {
+            erased_place.projections.push(ir::Projection::Deref);
+            erased_type = inner;
+        }
+        if let ir::TypeKind::Function { params, result, .. } = self.compiler.types[erased_type].kind.clone() {
+            if args.len() != params.len() {
+                return Err(err(span, "E_TYPE", "callable argument count differs"));
+            }
+            if expected.is_some_and(|ty| ty != result) {
+                return Err(err(span, "E_TYPE", "callable result type differs"));
+            }
+            let receiver = self.borrow(erased_place, false, span.line)?;
+            let mut values = Vec::new();
+            for (argument, parameter) in args.iter().zip(&params) {
+                values.push(self.expr(*argument, Some(*parameter))?.0);
+            }
+            let dst = self.temp(result);
+            self.emit(ir::Op::Invoke { dst, callee: receiver.0, args: values }, span.line);
+            return Ok((dst, result));
+        }
+        let proved = self.compiler.closures.evidence.calls.get(&callee).copied();
+        let mut dereferences = 0;
+        while let ir::TypeKind::Ref { inner, .. } = self.compiler.types[ty].kind {
+            if proved.is_some_and(|selection| selection.dereferences == dereferences) {
+                break;
+            }
+            place.projections.push(ir::Projection::Deref);
+            ty = inner;
+            dereferences += 1;
+        }
+        let signature = self
+            .compiler
+            .callable_signature(ty)
+            .ok_or_else(|| err(span, "E_TYPE", "value has no checked callable contract"))?;
+        let requested = proved
+            .map(|selection| selection.kind)
+            .unwrap_or(signature.kind);
+        if self.compiler.contracts.is_some() {
+            self.compiler.closures.evidence.calls.insert(
+                callee,
+                CallSelection {
+                    kind: requested,
+                    dereferences,
+                },
+            );
+        }
+        if args.len() != signature.arguments.len() {
+            return Err(err(span, "E_TYPE", "callable argument count differs"));
+        }
+        if expected.is_some_and(|ty| ty != signature.result) {
+            return Err(err(span, "E_TYPE", "callable result type differs"));
+        }
+        let receiver = match requested {
+            Kind::Shared => self.borrow(place, false, span.line)?,
+            Kind::Mutable => self.borrow(place, true, span.line)?,
+            Kind::Once => self.read(place, span.line)?,
+        };
+        let mut values = vec![receiver.0];
+        for (argument, ty) in args.iter().zip(&signature.arguments) {
+            values.push(self.expr(*argument, Some(*ty))?.0);
+        }
+        let function = self.compiler.closure_entry(ty, requested, span)?;
+        let item = match self.compiler.closures.entries.get(&erased_type) {
+            Some(entry) if entry.expression.is_none()
+                && self.compiler.functions[function].return_source.is_some() => Some(entry.source_function),
+            _ => None,
+        };
+        let dst = match item {
+            Some(source) => {
+                let declaration = &self.compiler.source.functions[source];
+                let callee = crate::names::qualified(&declaration.module, &declaration.name);
+                self.local(signature.result, &format!("the result of `{callee}`"), false)
+            }
+            None => self.temp(signature.result),
+        };
+        self.emit(
+            ir::Op::Call {
+                dst,
+                function,
+                args: values,
+            },
+            span.line,
+        );
+        Ok((dst, signature.result))
+    }
+}
+
+/// A producer may narrow the actual origins, but cannot authorize loans
+/// beyond its signature. Compare after ordinary closure-body refinement.
+/// Independent checking still validates every concrete contract and body.
+pub(super) fn check_callable_returns(program: &ir::Program, catalog: &Catalog)
+    -> Vec<a::Diagnostic> {
+    let mut problems = Vec::new();
+    for obligation in &catalog.returns {
+        let actual = &program.functions[obligation.function].return_source;
+        if obligation.lending && matches!(actual, Some(ir::ReturnSource::Leaves(leaves))
+            if leaves.iter().any(|leaf| matches!(leaf.origin, ir::LeafOrigin::Static))) {
+            problems.push(err(obligation.span, "E_UNSUPPORTED",
+                "static return origins are unsupported for lending callables"));
+            continue;
+        }
+        let admitted = match actual {
+            Some(ir::ReturnSource::Leaves(leaves)) => obligation.leaves.iter().all(|promised| {
+                leaves.iter().find(|leaf| leaf.projections == promised.projections)
+                    .is_some_and(|leaf| (!promised.separated || leaf.separated) && if obligation.lending {
+                        lending_origin_within(&leaf.origin, &promised.origin)
+                    } else {
+                        origin_within(&leaf.origin, &promised.origin)
+                    })
+            }),
+            _ => false,
+        };
+        if !admitted {
+            problems.push(if obligation.lending {
+                err(obligation.span, "E_BORROW", "returned view differs from its declared source")
+            } else {
+                err(obligation.span, "E_UNSUPPORTED",
+                    "hidden callable returns a view outside its advertised argument origins")
+            });
+        }
+    }
+    problems
+}
+
+fn lending_origin_within(actual: &ir::LeafOrigin, promised: &ir::LeafOrigin) -> bool {
+    !matches!(actual, ir::LeafOrigin::Static) && origin_within(actual, promised)
+}
+
+fn origin_within(actual: &ir::LeafOrigin, promised: &ir::LeafOrigin) -> bool {
+    match (actual, promised) {
+        (ir::LeafOrigin::Static, _) => true,
+        (ir::LeafOrigin::Inputs { inputs, exact },
+         ir::LeafOrigin::Inputs { inputs: candidates, exact: required }) => {
+            (!required || *exact) && inputs.iter().all(|input| candidates.contains(input))
+        }
+        _ => false,
+    }
+}
+
+fn instructions(operations: Vec<ir::Op>, span: a::Span) -> Vec<ir::Instruction> {
+    let mut body = Vec::new();
+    for op in operations {
+        body.push(ir::Instruction {
+            file: None,
+            op,
+            line: span.line,
+            column: span.column,
+        });
+    }
+    body
+}
+
+fn add_capture_plan(
+    plans: &mut Vec<CapturePlan>,
+    source: usize,
+    projections: Vec<ir::Projection>,
+    storage: Kind,
+) {
+    for index in 0..plans.len() {
+        if plans[index].source == source && prefix(&plans[index].projections, &projections) {
+            if storage > plans[index].mode {
+                plans[index].mode = storage;
+            }
+            return;
+        }
+    }
+    let mut position = plans.len();
+    let mut combined = storage;
+    for index in 0..plans.len() {
+        let plan = &plans[index];
+        if plan.source == source && prefix(&projections, &plan.projections) {
+            if position == plans.len() {
+                position = index;
+            }
+            if plan.mode > combined {
+                combined = plan.mode;
+            }
+        }
+    }
+    let previous = std::mem::replace(plans, Vec::new());
+    let mut after = Vec::new();
+    for plan in previous {
+        if plan.source == source && prefix(&projections, &plan.projections) {
+            continue;
+        }
+        if plans.len() < position {
+            plans.push(plan);
+        } else {
+            after.push(plan);
+        }
+    }
+    plans.push(CapturePlan {
+        source,
+        projections,
+        mode: combined,
+    });
+    for plan in after {
+        plans.push(plan);
+    }
+}
+
+fn sorted_capture_plans(plans: Vec<CapturePlan>) -> Vec<CapturePlan> {
+    let mut order: Vec<(usize, Vec<ir::Projection>, usize)> = Vec::new();
+    let mut values: Vec<Option<CapturePlan>> = Vec::new();
+    for plan in plans {
+        order.push((plan.source, plan.projections.clone(), values.len()));
+        values.push(Some(plan));
+    }
+    // The original index preserves the previous stable comparator's ties.
+    order.sort();
+    let mut sorted = Vec::new();
+    for (_, _, index) in order {
+        sorted.push(values[index].take().unwrap());
+    }
+    sorted
+}

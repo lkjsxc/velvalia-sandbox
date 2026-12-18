@@ -1,0 +1,1425 @@
+// Disposable, authenticated memo storage. This host adapter never grants a verdict.
+// The pure reuse module authenticates entries before consumers see their payload.
+use crate::{reuse, sha256};
+
+use std::collections::{BTreeMap, BTreeSet};
+
+// This bounds published authenticated file contents, including the index.
+// The index controls eviction only; it never admits a program or a result.
+
+mod budget;
+
+mod budget_io;
+
+mod budget_host;
+
+pub(crate) fn budget_contracts(world: &mut World) -> usize { budget::contracts(world) }
+fn hex_identity(text: &str) -> bool {
+    if text.len() != 64usize { return false; }
+    for byte in text.bytes() {
+        if !byte.is_ascii_digit() && !(b'a' <= byte && byte <= b'f') { return false; }
+    }
+    true
+}
+fn entry_producer(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 131usize { return None; }
+    let key = bytes.len() - 64usize;
+    let producer = key - 65usize;
+    if bytes[producer - 1usize] != b'-' || bytes[key - 1usize] != b'-' { return None; }
+    if !hex_identity(&name[producer..key - 1usize]) || !hex_identity(&name[key..]) { return None; }
+    for byte in &bytes[..producer - 1usize] {
+        if !byte.is_ascii_lowercase() && !byte.is_ascii_digit() && *byte != b'-' { return None; }
+    }
+    Some(name[producer..key - 1usize].to_string())
+}
+
+pub struct Store {
+    io_stats: Option<IoStats>,
+    directory: Directory,
+    clock: Clock,
+    producer: Vec<u8>,
+    producer_slot: String,
+    secret: Vec<u8>,
+    sequence: usize,
+    capacity: usize,
+    index_bytes: usize,
+    writer: Option<File>,
+    write_state: u8,
+    budget: Option<budget::Budget>,
+    dirty: bool,
+    query_container: Option<QueryContainerRead>,
+    pub retained_bytes: usize,
+    pub evicted: usize,
+    pub hits: usize,
+    pub misses: usize,
+    pub rejected: usize,
+    pub writes: usize,
+}
+
+fn location(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(0) => ("/", &path[1..]),
+        Some(at) => (&path[..at], &path[at + 1..]),
+        None => (".", path),
+    }
+}
+
+/// Open an existing regular cache entry without creating or following a leaf.
+/// Missing, special and unreadable entries are disposable misses.
+fn cache_file(directory: &mut Directory, name: &str) -> Option<File> {
+    directory.open_regular(name).ok()
+}
+
+
+impl Store {
+    /// Check retained accounting and authenticate the current manifest and EOF.
+    /// Each requested node still requires its own rooted payload verification.
+    pub fn query_container_retained(&mut self, identity: &str, total_bytes: usize) -> bool {
+        if self.write_state != 1u8 || !hex_identity(identity) { return false; }
+        let name = query_container_name(&self.producer_slot, identity);
+        let retained = match self.budget_entry(&name) {
+            Ok(Some(entry)) => entry.bytes == total_bytes && entry.producer == self.producer_slot,
+            Ok(None) | Err(()) => false,
+        };
+        if !retained { return false; }
+        match self.load_query_container(identity) {
+            Some(container) => container.manifest.total_bytes == total_bytes,
+            None => false,
+        }
+    }
+    pub fn invalidate_query_snapshot
+(&mut self, identity: &str, selector: &str) { invalidate_store_query_snapshot(self, identity, selector); }
+    pub fn query_cursor(&self, query: &str, payload: &[u8]) -> Vec<u8> { seal_query_cursor(&self.producer, &self.secret, query, payload) }
+    pub fn open_query_cursor(&self, query: &str, bytes: &[u8]) -> Option<Vec<u8>> { authenticate_query_cursor(&self.producer, &self.secret, query, bytes) }
+    pub fn open(world: &mut World, path: &Option<String>, key: &Option<String>) -> Option<Self> {
+        Self::open_bounded(world, path, key, 256usize * 1024usize * 1024usize)
+    }
+
+    pub fn open_bounded(world: &mut World, path: &Option<String>, key: &Option<String>, capacity: usize) -> Option<Self> {
+        let path = path.as_ref()?;
+        let key = key.as_ref()?;
+        let (parent, name) = location(key);
+        let mut owner = world.directory(parent).ok()?;
+        let mut key_file = owner.open(name).ok()?;
+        let mut secret = vec![0u8; 33];
+        let mut length = 0usize;
+        while length < secret.len() {
+            let count = key_file.read(&mut secret[length..]).ok()?;
+            if count == 0 { break; }
+            length += count;
+        }
+        if length != 32 { return None; }
+        secret.pop();
+        let directory = world.directory(path).ok()?;
+        let mut executable = world.executable().ok()?;
+        let mut hash = sha256::Sha256::new();
+        let mut buffer = [0u8; 65536];
+        loop {
+            let count = executable.read(&mut buffer).ok()?;
+            if count == 0 { break; }
+            hash.update(&buffer[..count]);
+        }
+        let producer = hash.finish();
+        Some(Self {
+            io_stats: None,
+            directory, clock: world.clock(), producer: producer[..].to_vec(),
+            producer_slot: sha256::hex_digest(&producer), secret,
+            sequence: 0, hits: 0, misses: 0, rejected: 0, writes: 0,
+            capacity, index_bytes: 0, writer: None, write_state: 0u8, budget: None, dirty: false, query_container: None,
+            retained_bytes: 0, evicted: 0,
+        })
+    }
+
+    fn raw(&mut self, namespace: &str, key: &str) -> Option<reuse::VerifiedPayload> {
+    if namespace == "semantic-container-v3" { return None; }
+    let span = self.io_begin();
+    let name = format!("{namespace}-{}-{key}", self.producer_slot);
+    let mut opened = false;
+    let result = match cache_file(&mut self.directory, &name) {
+        Some(mut file) => {
+            opened = true;
+            read_envelope(&mut file, &self.producer, &self.secret, namespace, key, self.capacity)
+        }
+        None => None,
+    };
+    let elapsed = self.io_end(span);
+    if let Some(row) = self.io_row(namespace) {
+        row.read_attempts = io_add(row.read_attempts, 1usize, &mut row.overflow);
+        row.read_ns = io_add(row.read_ns, elapsed, &mut row.overflow);
+        if let Some(payload) = &result {
+            row.authenticated_reads = io_add(row.authenticated_reads, 1usize, &mut row.overflow);
+            row.authenticated_payload_bytes = io_add(row.authenticated_payload_bytes, payload.bytes().len(), &mut row.overflow);
+            row.authenticated_envelope_bytes = io_add(row.authenticated_envelope_bytes, payload.bytes().len() + reuse::header_size(), &mut row.overflow);
+        }
+    }
+    if opened && result.is_none() { self.rejected += 1; self.discard(namespace, key); }
+    result
+}
+
+    pub fn proof_domain(&self) -> reuse::ProofDomain {
+        reuse::ProofDomain::new(&self.producer, &self.secret)
+    }
+
+    pub fn get(&mut self, namespace: &str, key: &str) -> Option<Vec<u8>> {
+        self.get_verified(namespace, key).map(|payload| payload.into_bytes())
+    }
+
+    pub fn get_verified(&mut self, namespace: &str, key: &str) -> Option<reuse::VerifiedPayload> {
+        let raw = match self.raw(namespace, key) {
+            Some(raw) => raw,
+            None => { self.misses += 1; return None; }
+        };
+        self.hits += 1;
+        Some(raw)
+    }
+
+    // The parse loader discovers requested keys while consuming the pack.
+    pub fn records_open(&mut self, namespace: &str, group: &str) -> reuse::Records {
+    let mut records = reuse::Records::packed(&self.producer, &self.secret, namespace, group);
+    if let Some(raw) = self.raw(namespace, group) {
+        let bytes = raw.bytes().len();
+        let span = self.io_begin();
+        let loaded = records.load_verified_pack(raw);
+        let elapsed = self.io_end(span);
+        if let Some(row) = self.io_row(namespace) {
+            row.pack_decode_bytes = io_add(row.pack_decode_bytes, bytes, &mut row.overflow);
+            row.pack_decode_ns = io_add(row.pack_decode_ns, elapsed, &mut row.overflow);
+            if loaded { row.pack_loads = io_add(row.pack_loads, 1usize, &mut row.overflow); }
+        }
+        if !loaded { self.discard(namespace, group); }
+    }
+    records
+}
+
+    pub fn records_retain(&mut self, namespace: &str, records: &mut reuse::Records, keys: &[String]) {
+    let span = self.io_begin();
+    records.retain(namespace, keys);
+    let elapsed = self.io_end(span);
+    if let Some(row) = self.io_row(namespace) {
+        row.pack_retain_calls = io_add(row.pack_retain_calls, 1usize, &mut row.overflow);
+        row.pack_retain_ns = io_add(row.pack_retain_ns, elapsed, &mut row.overflow);
+    }
+}
+
+    pub fn records(&mut self, namespace: &str, group: &str, keys: &[String]) -> reuse::Records {
+        let mut records = self.records_open(namespace, group);
+        self.records_retain(namespace, &mut records, keys);
+        records
+    }
+
+    fn writable(&mut self) -> bool {
+    let span = self.io_begin();
+    let result = self.writable_inner();
+    let elapsed = self.io_end(span);
+    if let Some(row) = self.io_row("size-index") { row.metadata_ns = io_add(row.metadata_ns, elapsed, &mut row.overflow); }
+    result
+}
+
+    fn discard(&mut self, namespace: &str, key: &str) {
+        let name = format!("{namespace}-{}-{key}", self.producer_slot);
+        if entry_producer(&name).is_some() && self.writable() { let _ = self.erase(&name); }
+    }
+
+    fn atomic_publish(&mut self, namespace: &str, name: &str, bytes: &[u8]) -> bool {
+    let span = self.io_begin();
+    let published = self.atomic_publish_inner(name, bytes);
+    let elapsed = self.io_end(span);
+    if let Some(row) = self.io_row(namespace) {
+        row.publish_attempts = io_add(row.publish_attempts, 1usize, &mut row.overflow);
+        row.publish_ns = io_add(row.publish_ns, elapsed, &mut row.overflow);
+        if published {
+            row.published = io_add(row.published, 1usize, &mut row.overflow);
+            row.published_payload_bytes = io_add(row.published_payload_bytes, bytes.len() - reuse::header_size(), &mut row.overflow);
+            row.published_envelope_bytes = io_add(row.published_envelope_bytes, bytes.len(), &mut row.overflow);
+        }
+    }
+    published
+}
+
+    fn publish(&mut self, namespace: &str, key: &str, bytes: &[u8]) {
+    let name = format!("{namespace}-{}-{key}", self.producer_slot);
+    self.publish_named(namespace, &name, bytes);
+}
+
+    pub fn put(&mut self, namespace: &str, key: &str, payload: &[u8]) {
+    if let Some(row) = self.io_row(namespace) { row.put_requests = io_add(row.put_requests, 1usize, &mut row.overflow); }
+    if namespace == "semantic-container-v3" || payload.len() > self.capacity || !self.writable() { return; }
+    let span = self.io_begin();
+    let envelope = reuse::seal(&self.producer, &self.secret, namespace, key, payload);
+    let elapsed = self.io_end(span);
+    if let Some(row) = self.io_row(namespace) {
+        row.seals = io_add(row.seals, 1usize, &mut row.overflow);
+        row.sealed_payload_bytes = io_add(row.sealed_payload_bytes, payload.len(), &mut row.overflow);
+        row.seal_ns = io_add(row.seal_ns, elapsed, &mut row.overflow);
+    }
+    self.publish(namespace, key, &envelope);
+}
+
+    pub fn flush(&mut self, records: &reuse::Records) {
+    self.hits += records.hits;
+    self.misses += records.misses;
+    self.rejected += records.rejected;
+    let span = self.io_begin();
+    let pending = records.sealed_pack();
+    let elapsed = self.io_end(span);
+    if let Some(pending) = pending {
+        if let Some(row) = self.io_row(&pending.namespace) {
+            row.pack_reseal_calls = io_add(row.pack_reseal_calls, 1usize, &mut row.overflow);
+            row.pack_reseals = io_add(row.pack_reseals, 1usize, &mut row.overflow);
+            row.pack_reseal_payload_bytes = io_add(row.pack_reseal_payload_bytes, pending.bytes.len() - reuse::header_size(), &mut row.overflow);
+            row.pack_reseal_ns = io_add(row.pack_reseal_ns, elapsed, &mut row.overflow);
+        }
+        self.publish(&pending.namespace, &pending.key, &pending.bytes);
+    } else if let Some(row) = self.io_row("pack-idle") {
+        row.pack_reseal_calls = io_add(row.pack_reseal_calls, 1usize, &mut row.overflow);
+        row.pack_reseal_ns = io_add(row.pack_reseal_ns, elapsed, &mut row.overflow);
+    }
+}
+
+    /// Commit policy metadata once at the process boundary, while holding its lock.
+    pub fn finish(&mut self) { self.checkpoint(); }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) { self.finish(); }
+}
+
+// Every loader request is recorded, including absent alternative module paths.
+// Embedded sources are bound by the producer identity instead of reread here.
+#[derive(Clone)]
+pub struct Input {
+    pub directory: String,
+    pub path: String,
+    pub digest: Option<String>,
+}
+
+pub fn input(directory: &str, path: &str, bytes: &Option<Vec<u8>>) -> Input {
+    Input {
+        directory: directory.to_string(), path: path.to_string(),
+        digest: bytes.as_ref().map(|bytes: &Vec<u8>| sha256::hex_digest(bytes)),
+    }
+}
+
+pub fn push_word(out: &mut Vec<u8>, value: usize) {
+    for shift in 0..8usize { out.push((value >> (shift * 8)) as u8); }
+}
+pub fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_word(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self { Self { bytes, at: 0 } }
+    pub fn word(&mut self) -> Option<usize> {
+        if self.bytes.len() - self.at < 8 { return None; }
+        let mut result = 0usize;
+        for shift in 0..8usize { result |= (self.bytes[self.at + shift] as usize) << (shift * 8); }
+        self.at += 8;
+        Some(result)
+    }
+    pub fn bytes(&mut self) -> Option<Vec<u8>> {
+        let length = self.word()?;
+        if length > self.bytes.len() - self.at { return None; }
+        let result = self.bytes[self.at..self.at + length].to_vec();
+        self.at += length;
+        Some(result)
+    }
+    pub fn text(&mut self) -> Option<String> { String::from_utf8(self.bytes()?).ok() }
+    pub fn done(&self) -> bool { self.at == self.bytes.len() }
+}
+
+pub fn encode_inputs(inputs: &[Input]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_word(&mut out, inputs.len());
+    for input in inputs {
+        push_bytes(&mut out, input.directory.as_bytes());
+        push_bytes(&mut out, input.path.as_bytes());
+        match &input.digest {
+            Some(digest) => push_bytes(&mut out, digest.as_bytes()),
+            None => push_bytes(&mut out, b""),
+        }
+    }
+    out
+}
+
+pub fn inputs_match(world: &mut World, bytes: &[u8]) -> bool {
+    let mut reader = Reader::new(bytes);
+    let count = match reader.word() { Some(count) => count, None => return false };
+    // Each record has three length words even when every string is empty.
+    if count > bytes.len() / 24 { return false; }
+    for _ in 0..count {
+        let root = match reader.text() { Some(root) => root, None => return false };
+        let path = match reader.text() { Some(path) => path, None => return false };
+        let digest = match reader.text() { Some(digest) => digest, None => return false };
+        let mut directory = match world.directory(&root) { Ok(dir) => dir, Err(_) => return false };
+        match directory.open(&path) {
+            Ok(mut file) => {
+                if digest.is_empty() { return false; }
+                let current = match file.read_to_end() { Ok(bytes) => bytes, Err(_) => return false };
+                if sha256::hex_digest(&current) != digest { return false; }
+            }
+            Err(errno) => { if (errno != 2 && errno != 20) || !digest.is_empty() { return false; } }
+        }
+    }
+    reader.done()
+}
+
+fn read_exact(file: &mut File, bytes: &mut [u8]) -> bool {
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let count = match file.read(&mut bytes[at..]) { Ok(count) => count, Err(_) => return false };
+        if count == 0 { return false; }
+        at += count;
+    }
+    true
+}
+fn at_end(file: &mut File) -> bool {
+    let mut byte = [0u8; 1];
+    match file.read(&mut byte) { Ok(0) => true, _ => false }
+}
+fn read_envelope(
+    file: &mut File, producer: &[u8], secret: &[u8], namespace: &str, key: &str, capacity: usize,
+) -> Option<reuse::VerifiedPayload> {
+    let mut header = vec![0u8; reuse::header_size()];
+    if !read_exact(file, &mut header) { return None; }
+    // Authenticate the root before its length may drive allocation. The cap is
+    // disposable-store policy, not a source or IR acceptance limit.
+    let root = reuse::AuthenticatedRoot::new(producer, secret, namespace, key, &header)?;
+    let length = root.length();
+    if length.checked_add(header.len())? > capacity { return None; }
+    let mut bytes = vec![0u8; length];
+    if !read_exact(file, &mut bytes) || !at_end(file) { return None; }
+    // Verify exactly these owned bytes once. Concurrent writers, stale roots,
+    // swapped entries, truncation and trailing bytes cannot alter this snapshot.
+    root.verify(bytes)
+}
+
+/// Query-only access never exposes a compiler proof namespace or writer.
+pub trait QueryAccess {
+    fn query_producer(&self) -> String;
+    fn query_bound_root(&self) -> Option<String>;
+    fn query_root(&mut self, identity: &str) -> Option<Vec<u8>>;
+    fn query_latest(&mut self, selector: &str) -> Option<Vec<u8>>;
+    fn query_node(&mut self, snapshot: &str, extent: &QueryExtent) -> Option<Vec<u8>>;
+    fn query_cursor(&self, question: &str, payload: &[u8]) -> Vec<u8>;
+    fn open_query_cursor(&self, question: &str, bytes: &[u8]) -> Option<Vec<u8>>;
+    fn invalidate_query_snapshot(&mut self, identity: &str, selector: &str);
+}
+
+/// An authenticated historical query capability, never convertible to Store.
+pub struct QueryReader {
+    directory: Directory,
+    secret: Vec<u8>,
+    producer: Vec<u8>,
+    producer_slot: String,
+    identity: String,
+    selector: String,
+    root: String,
+    capacity: usize,
+    container: Option<QueryContainerRead>,
+}
+
+fn query_hex(bytes: &[u8]) -> String {
+    let alphabet = b"0123456789abcdef";
+    let mut result = String::new();
+    for byte in bytes {
+        result.push(alphabet[(*byte >> 4u8) as usize] as char);
+        result.push(alphabet[(*byte & 15u8) as usize] as char);
+    }
+    result
+}
+
+fn query_digest(identity: &str) -> Option<Vec<u8>> {
+    if !hex_identity(identity) { return None; }
+    let mut bytes = Vec::new();
+    for index in 0usize..32usize {
+        let high = identity.as_bytes()[index * 2usize];
+        let low = identity.as_bytes()[index * 2usize + 1usize];
+        let high = if high.is_ascii_digit() { high - b'0' } else { high - b'a' + 10u8 };
+        let low = if low.is_ascii_digit() { low - b'0' } else { low - b'a' + 10u8 };
+        bytes.push(high * 16u8 + low);
+    }
+    Some(bytes)
+}
+
+fn query_locator_name(identity: &str) -> String { format!("semantic-locator-v3-{identity}") }
+
+fn query_locator_identity(name: &str) -> Option<&str> {
+    if !name.starts_with("semantic-locator-v3-") || name.len() != 84usize { return None; }
+    let identity = &name[20usize..];
+    if hex_identity(identity) { Some(identity) } else { None }
+}
+
+fn indexed_name(name: &str) -> bool {
+    if name.starts_with("semantic-locator-") {
+        query_locator_identity(name).is_some() || legacy_query_locator_identity(name).is_some()
+    } else { entry_producer(name).is_some() }
+}
+
+fn owned_entry(name: &str, producer: &str) -> bool {
+    if !hex_identity(producer) { return false; }
+    if name.starts_with("semantic-locator-") {
+        return query_locator_identity(name).is_some() || legacy_query_locator_identity(name).is_some();
+    }
+    entry_producer(name).is_some_and(|owner| owner == producer)
+}
+
+fn read_store_secret(world: &mut World, key: &str) -> Option<Vec<u8>> {
+    let (parent, name) = location(key);
+    let mut owner = world.directory(parent).ok()?;
+    let mut file = owner.open(name).ok()?;
+    let mut secret = vec![0u8; 33usize];
+    let mut length = 0usize;
+    while length < secret.len() {
+        let count = file.read(&mut secret[length..]).ok()?;
+        if count == 0usize { break; }
+        length += count;
+    }
+    if length != 32usize { return None; }
+    secret.pop();
+    Some(secret)
+}
+
+fn query_locator_producer() -> [u8; 32] { sha256::digest(b"velvalia-semantic-locator-3") }
+
+fn read_query_locator(directory: &mut Directory, secret: &[u8], capacity: usize,
+    identity: &str) -> Option<(Vec<u8>, String, String)> {
+    if !hex_identity(identity) { return None; }
+    let mut file = cache_file(directory, &query_locator_name(identity))?;
+    let protocol = query_locator_producer();
+    let limit = capacity.min(reuse::header_size() + 104usize);
+    let payload = read_envelope(&mut file, &protocol, secret, "semantic-locator-v3", identity, limit)?.into_bytes();
+    if payload.len() != 104usize { return None; }
+    let mut reader = Reader::new(&payload);
+    if reader.word() != Some(3usize) { return None; }
+    Some((payload[8usize..40usize].to_vec(), query_hex(&payload[40usize..72usize]),
+        query_hex(&payload[72usize..104usize])))
+}
+
+fn query_cursor_key(producer: &[u8], question: &str) -> String {
+    let mut bytes = b"velvalia-semantic-cursor-question-3"[..].to_vec();
+    push_bytes(&mut bytes, producer);
+    push_bytes(&mut bytes, question.as_bytes());
+    sha256::hex_digest(&bytes)
+}
+
+fn seal_query_cursor(producer: &[u8], secret: &[u8], question: &str, payload: &[u8]) -> Vec<u8> {
+    let protocol = sha256::digest(b"velvalia-semantic-cursor-3");
+    reuse::seal(&protocol, secret, "semantic-cursor-3", &query_cursor_key(producer, question), payload)
+}
+
+fn authenticate_query_cursor(producer: &[u8], secret: &[u8], question: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    let protocol = sha256::digest(b"velvalia-semantic-cursor-3");
+    reuse::authenticate(&protocol, secret, "semantic-cursor-3", &query_cursor_key(producer, question), bytes)
+}
+
+impl Store {
+    /// The actual executable digest, not the doubly hashed storage slot.
+    pub fn query_producer(&self) -> String { query_hex(&self.producer) }
+    fn publish_named(&mut self, namespace: &str, name: &str, bytes: &[u8]) {
+    let span = self.io_begin();
+    self.publish_named_inner(namespace, name, bytes);
+    let elapsed = self.io_end(span);
+    if let Some(row) = self.io_row(namespace) {
+        row.publish_requests = io_add(row.publish_requests, 1usize, &mut row.overflow);
+        row.prepare_ns = io_add(row.prepare_ns, elapsed, &mut row.overflow);
+    }
+}
+    pub fn publish_query_locator(&mut self, identity: &str, selector: &str, root: &str) -> bool {
+        if !hex_identity(identity) || self.producer.len() != 32usize { return false; }
+        let Some(selector_bytes) = query_digest(selector) else { return false; };
+        let Some(root_bytes) = query_digest(root) else { return false; };
+        let mut payload = Vec::new();
+        push_word(&mut payload, 3usize);
+        payload.extend_from_slice(&self.producer);
+        payload.extend_from_slice(&selector_bytes);
+        payload.extend_from_slice(&root_bytes);
+        let protocol = query_locator_producer();
+        let span = self.io_begin();
+        let bytes = reuse::seal(&protocol, &self.secret, "semantic-locator-v3", identity, &payload);
+        let elapsed = self.io_end(span);
+        if let Some(row) = self.io_row("semantic-locator-v3") {
+            row.seals = io_add(row.seals, 1usize, &mut row.overflow);
+            row.sealed_payload_bytes = io_add(row.sealed_payload_bytes, payload.len(), &mut row.overflow);
+            row.seal_ns = io_add(row.seal_ns, elapsed, &mut row.overflow);
+        }
+        self.publish_named("semantic-locator-v3", &query_locator_name(identity), &bytes);
+        self.query_locator_retained(identity, selector, root)
+    }
+    pub fn query_locator_retained(&mut self, identity: &str, selector: &str, root: &str) -> bool {
+    let span = self.io_begin();
+    let locator = read_query_locator(&mut self.directory, &self.secret, self.capacity, identity);
+    let elapsed = self.io_end(span);
+    if let Some(row) = self.io_row("semantic-locator-v3") {
+        row.read_attempts = io_add(row.read_attempts, 1usize, &mut row.overflow);
+        row.read_ns = io_add(row.read_ns, elapsed, &mut row.overflow);
+        if locator.is_some() {
+            row.authenticated_reads = io_add(row.authenticated_reads, 1usize, &mut row.overflow);
+            row.authenticated_payload_bytes = io_add(row.authenticated_payload_bytes, 104usize, &mut row.overflow);
+            row.authenticated_envelope_bytes = io_add(row.authenticated_envelope_bytes, 104usize + reuse::header_size(), &mut row.overflow);
+        }
+    }
+    let Some((producer, actual_selector, actual_root)) = locator else { return false; };
+    producer == self.producer && actual_selector == selector && actual_root == root
+}
+}
+
+impl QueryAccess for Store {
+    fn query_producer(&self) -> String { query_hex(&self.producer) }
+    fn query_bound_root(&self) -> Option<String> { None }
+    fn query_root(&mut self, identity: &str) -> Option<Vec<u8>> {
+        let container = self.load_query_container(identity)?;
+        let bytes = container.manifest.encode();
+        self.query_container = Some(container);
+        Some(bytes)
+    }
+    fn query_latest(&mut self, selector: &str) -> Option<Vec<u8>> { self.read_query_latest(selector) }
+    fn query_node(&mut self, snapshot: &str, extent: &QueryExtent) -> Option<Vec<u8>> {
+        if !hex_identity(snapshot) { return None; }
+        let selected = match &self.query_container {
+            Some(container) => container.manifest.identity == snapshot,
+            None => false,
+        };
+        if !selected { self.query_container = self.load_query_container(snapshot); }
+        let span = self.io_begin();
+        let result = match self.query_container.as_mut() {
+            Some(container) if container.manifest.identity == snapshot =>
+                container.node(&self.secret, extent, self.capacity),
+            _ => None,
+        };
+        let elapsed = self.io_end(span);
+        if let Some(row) = self.io_row("semantic-node-v3") {
+            row.read_attempts = io_add(row.read_attempts, 1usize, &mut row.overflow);
+            row.read_ns = io_add(row.read_ns, elapsed, &mut row.overflow);
+            if let Some(payload) = &result {
+                row.authenticated_reads = io_add(row.authenticated_reads, 1usize, &mut row.overflow);
+                row.authenticated_payload_bytes = io_add(row.authenticated_payload_bytes, payload.bytes().len(), &mut row.overflow);
+                row.authenticated_envelope_bytes = io_add(row.authenticated_envelope_bytes, payload.bytes().len() + 90usize, &mut row.overflow);
+            }
+        }
+        result.map(|payload| payload.into_bytes())
+    }
+    fn query_cursor(&self, question: &str, payload: &[u8]) -> Vec<u8> {
+        seal_query_cursor(&self.producer, &self.secret, question, payload)
+    }
+    fn open_query_cursor(&self, question: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+        authenticate_query_cursor(&self.producer, &self.secret, question, bytes)
+    }
+    fn invalidate_query_snapshot(&mut self, identity: &str, selector: &str) {
+        invalidate_store_query_snapshot(self, identity, selector)
+    }
+}
+
+impl QueryReader {
+    pub fn open(world: &mut World, path: &Option<String>, key: &Option<String>, capacity: usize,
+        identity: &str, selector: &str) -> Result<Self, String> {
+        if !hex_identity(identity) || !hex_identity(selector) {
+            return Err("E_QUERY_SNAPSHOT expected exact snapshot and selector digests".to_string());
+        }
+        let path = path.as_ref().ok_or("E_QUERY_STORE query needs an authenticated --store and --store-key")?;
+        let key = key.as_ref().ok_or("E_QUERY_STORE query needs an authenticated --store and --store-key")?;
+        let secret = read_store_secret(world, key)
+            .ok_or("E_QUERY_STORE query key must be readable and contain exactly 32 bytes")?;
+        let mut directory = world.directory(path).map_err(|_: i64| -> String {
+            "E_QUERY_STORE query store is unavailable".to_string()
+        })?;
+        let (producer, actual_selector, root) = read_query_locator(&mut directory, &secret, capacity, identity)
+            .ok_or("E_QUERY_SNAPSHOT no authenticated pinned locator; build with --index first")?;
+        if actual_selector != selector {
+            return Err("E_QUERY_SNAPSHOT snapshot belongs to another source selection".to_string());
+        }
+        let producer_slot = sha256::hex_digest(&producer);
+        Ok(Self { directory, secret, producer, producer_slot,
+            identity: identity.to_string(), selector: selector.to_string(), root, capacity, container: None })
+    }
+    fn read_root(&mut self, identity: &str) -> Option<Vec<u8>> {
+        if identity != self.identity || !hex_identity(identity) { return None; }
+        let name = query_container_name(&self.producer_slot, identity);
+        let mut file = cache_file(&mut self.directory, &name)?;
+        let mut counts = QueryHeaderRead::new();
+        let manifest = read_query_manifest(&mut file, &self.secret, &self.producer_slot, identity,
+            self.capacity, &mut counts)?;
+        if manifest.producer != query_hex(&self.producer) || manifest.selector != self.selector
+            || manifest.root != self.root { return None; }
+        let bytes = manifest.encode();
+        self.container = Some(QueryContainerRead { file, manifest, producer: self.producer.clone() });
+        Some(bytes)
+    }
+}
+
+impl QueryAccess for QueryReader {
+    fn query_producer(&self) -> String { query_hex(&self.producer) }
+    fn query_bound_root(&self) -> Option<String> { Some(self.root.clone()) }
+    fn query_root(&mut self, identity: &str) -> Option<Vec<u8>> { self.read_root(identity) }
+    fn query_latest(&mut self, _selector: &str) -> Option<Vec<u8>> { None }
+    fn query_node(&mut self, snapshot: &str, extent: &QueryExtent) -> Option<Vec<u8>> {
+        if snapshot != self.identity { return None; }
+        if self.container.is_none() { let _ = self.read_root(snapshot)?; }
+        let container = self.container.as_mut()?;
+        if container.manifest.identity != snapshot { return None; }
+        container.node(&self.secret, extent, self.capacity).map(|payload| payload.into_bytes())
+    }
+    fn query_cursor(&self, question: &str, payload: &[u8]) -> Vec<u8> {
+        seal_query_cursor(&self.producer, &self.secret, question, payload)
+    }
+    fn open_query_cursor(&self, question: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+        authenticate_query_cursor(&self.producer, &self.secret, question, bytes)
+    }
+    fn invalidate_query_snapshot(&mut self, identity: &str, selector: &str) {
+        if identity != self.identity || selector != self.selector { return; }
+        self.container = None;
+        let container = query_container_name(&self.producer_slot, identity);
+        let locator = query_locator_name(identity);
+        let _ = self.directory.remove(&container);
+        let _ = self.directory.remove(&locator);
+        // Latest is replaced only under the ordinary writer lock.
+    }
+}
+
+fn invalidate_store_query_snapshot(store: &mut Store, identity: &str, selector: &str) {
+    if !hex_identity(identity) || !hex_identity(selector) || !store.writable() { return; }
+    let latest_matches = store.read_query_latest(selector)
+        .is_some_and(|bytes| sha256::hex_digest(&bytes) == identity);
+    let selected = match &store.query_container {
+        Some(container) => container.manifest.identity == identity,
+        None => false,
+    };
+    if selected { store.query_container = None; }
+    store.discard("semantic-container-v3", identity);
+    if latest_matches { store.discard("semantic-latest-v3", selector); }
+    let name = query_locator_name(identity);
+    let owned = match store.budget_entry(&name) {
+        Ok(Some(entry)) => entry.producer == store.producer_slot,
+        Ok(None) | Err(()) => false,
+    };
+    if owned { let _ = store.erase(&name); }
+}
+
+struct IoCounters {
+    overflow: bool,
+    read_attempts: usize,
+    authenticated_reads: usize,
+    authenticated_payload_bytes: usize,
+    authenticated_envelope_bytes: usize,
+    read_ns: usize,
+    pack_loads: usize,
+    pack_decode_bytes: usize,
+    pack_decode_ns: usize,
+    pack_retain_calls: usize,
+    pack_retain_ns: usize,
+    put_requests: usize,
+    seals: usize,
+    sealed_payload_bytes: usize,
+    seal_ns: usize,
+    pack_reseal_calls: usize,
+    pack_reseals: usize,
+    pack_reseal_payload_bytes: usize,
+    pack_reseal_ns: usize,
+    publish_requests: usize,
+    publish_attempts: usize,
+    published: usize,
+    published_payload_bytes: usize,
+    published_envelope_bytes: usize,
+    publish_ns: usize,
+    prepare_ns: usize,
+    metadata_ns: usize,
+    budget_headers: usize,
+    budget_header_bytes: usize,
+    budget_manifest_bytes: usize,
+    budget_container_authenticated: usize,
+    budget_container_extent_checks: usize,
+    stream_write_ns: usize,
+    stream_completed_write_bytes: usize,
+}
+
+impl IoCounters {
+    fn new() -> Self {
+        Self {
+            overflow: false,
+            read_attempts: 0usize,
+            authenticated_reads: 0usize,
+            authenticated_payload_bytes: 0usize,
+            authenticated_envelope_bytes: 0usize,
+            read_ns: 0usize,
+            pack_loads: 0usize,
+            pack_decode_bytes: 0usize,
+            pack_decode_ns: 0usize,
+            pack_retain_calls: 0usize,
+            pack_retain_ns: 0usize,
+            put_requests: 0usize,
+            seals: 0usize,
+            sealed_payload_bytes: 0usize,
+            seal_ns: 0usize,
+            pack_reseal_calls: 0usize,
+            pack_reseals: 0usize,
+            pack_reseal_payload_bytes: 0usize,
+            pack_reseal_ns: 0usize,
+            publish_requests: 0usize,
+            publish_attempts: 0usize,
+            published: 0usize,
+            published_payload_bytes: 0usize,
+            published_envelope_bytes: 0usize,
+            publish_ns: 0usize,
+            prepare_ns: 0usize,
+            metadata_ns: 0usize,
+            budget_headers: 0usize,
+            budget_header_bytes: 0usize,
+            budget_manifest_bytes: 0usize,
+            budget_container_authenticated: 0usize,
+            budget_container_extent_checks: 0usize,
+            stream_write_ns: 0usize,
+            stream_completed_write_bytes: 0usize,
+        }
+    }
+}
+
+struct IoStats {
+    overflow: bool,
+    rows: BTreeMap<String, IoCounters>,
+    accounted_ns: usize,
+    clock_failures: usize,
+}
+
+fn io_category(namespace: &str) -> &str {
+    if namespace.starts_with("native-") { "native" }
+    else if namespace == "semantic" || namespace.starts_with("semantic-") { "index" }
+    else {
+        match namespace {
+            "front" => "front",
+            "parse" => "parse",
+            "check" => "check",
+            "image" => "image",
+            "inputs-image" => "inputs-image",
+            "inputs-semantic" => "inputs-index",
+            "test" => "test",
+            "inputs-test" => "inputs-test",
+            "size-index" => "metadata",
+            _ => "other",
+        }
+    }
+}
+
+impl Store {
+    /// Additional ordinary-store attribution is opt-in and never changes an authentication domain.
+    pub fn enable_io_stats(&mut self) {
+        self.io_stats = Some(IoStats { overflow: false, rows: BTreeMap::new(), accounted_ns: 0usize, clock_failures: 0usize });
+    }
+    fn io_begin(&mut self) -> Option<(usize, usize)> {
+    let accounted = self.io_stats.as_ref()?.accounted_ns;
+    match self.clock.nanoseconds() {
+        Ok(now) => Some((now, accounted)),
+        Err(_) => {
+            let io = self.io_stats.as_mut().unwrap();
+            io.clock_failures = io_add(io.clock_failures, 1usize, &mut io.overflow);
+            None
+        }
+    }
+}
+    // Each completed nested span has already joined accounted_ns. Subtract it
+    // before recording this outer span, so phase durations never double-count.
+    fn io_end(&mut self, span: Option<(usize, usize)>) -> usize {
+    let Some((started, nested_before)) = span else { return 0usize; };
+    let now = self.clock.nanoseconds().ok();
+    let io = self.io_stats.as_mut().unwrap();
+    match io_interval(started, now, nested_before, io.accounted_ns) {
+        Some((elapsed, accounted)) => {
+            io.accounted_ns = accounted;
+            elapsed
+        }
+        None => {
+            io.clock_failures = io_add(io.clock_failures, 1usize, &mut io.overflow);
+            0usize
+        }
+    }
+}
+    fn io_row(&mut self, namespace: &str) -> Option<&mut IoCounters> {
+        let rows = &mut self.io_stats.as_mut()?.rows;
+        let category = io_category(namespace).to_string();
+        if !rows.contains_key(&category) { rows.insert(category.clone(), IoCounters::new()); }
+        rows.get_mut(&category)
+    }
+    /// Counters distinguish verified extents, completed buffers and publications.
+    /// They are not total physical I/O; seek lengths never count as bytes read.
+    pub fn io_report(&self) -> String {
+        let mut output = String::new();
+        let Some(io) = &self.io_stats else { return output; };
+        let mut overflow = io.overflow;
+        for (_, row) in &io.rows { if row.overflow { overflow = true; } }
+        let overflow = if overflow { 1usize } else { 0usize };
+        let pending = if self.write_state == 1u8 && self.dirty { 1usize } else { 0usize };
+        output.push_str(&format!("VELVALIA_STORE_IO {{\"category\":\"summary\",\"global_timing_failures\":{},\"global_counter_overflow\":{overflow},\"pending_checkpoint\":{pending},\"accounted_ns\":{}}}\n", io.clock_failures, io.accounted_ns));
+        for (category, row) in &io.rows {
+            output.push_str(&format!("VELVALIA_STORE_IO {{\"category\":\"{category}\""));
+            output.push_str(&format!(",\"read_attempts\":{}", row.read_attempts));
+            output.push_str(&format!(",\"authenticated_reads\":{}", row.authenticated_reads));
+            output.push_str(&format!(",\"authenticated_payload_bytes\":{}", row.authenticated_payload_bytes));
+            output.push_str(&format!(",\"authenticated_envelope_bytes\":{}", row.authenticated_envelope_bytes));
+            output.push_str(&format!(",\"read_ns\":{}", row.read_ns));
+            output.push_str(&format!(",\"pack_loads\":{}", row.pack_loads));
+            output.push_str(&format!(",\"pack_decode_bytes\":{}", row.pack_decode_bytes));
+            output.push_str(&format!(",\"pack_decode_ns\":{}", row.pack_decode_ns));
+            output.push_str(&format!(",\"pack_retain_calls\":{}", row.pack_retain_calls));
+            output.push_str(&format!(",\"pack_retain_ns\":{}", row.pack_retain_ns));
+            output.push_str(&format!(",\"put_requests\":{}", row.put_requests));
+            output.push_str(&format!(",\"seals\":{}", row.seals));
+            output.push_str(&format!(",\"sealed_payload_bytes\":{}", row.sealed_payload_bytes));
+            output.push_str(&format!(",\"seal_ns\":{}", row.seal_ns));
+            output.push_str(&format!(",\"pack_reseal_calls\":{}", row.pack_reseal_calls));
+            output.push_str(&format!(",\"pack_reseals\":{}", row.pack_reseals));
+            output.push_str(&format!(",\"pack_reseal_payload_bytes\":{}", row.pack_reseal_payload_bytes));
+            output.push_str(&format!(",\"pack_reseal_ns\":{}", row.pack_reseal_ns));
+            output.push_str(&format!(",\"publish_requests\":{}", row.publish_requests));
+            output.push_str(&format!(",\"publish_attempts\":{}", row.publish_attempts));
+            output.push_str(&format!(",\"published\":{}", row.published));
+            output.push_str(&format!(",\"published_payload_bytes\":{}", row.published_payload_bytes));
+            output.push_str(&format!(",\"published_envelope_bytes\":{}", row.published_envelope_bytes));
+            output.push_str(&format!(",\"publish_ns\":{}", row.publish_ns));
+            output.push_str(&format!(",\"prepare_ns\":{}", row.prepare_ns));
+            output.push_str(&format!(",\"metadata_ns\":{}", row.metadata_ns));
+            output.push_str(&format!(",\"budget_headers\":{}", row.budget_headers));
+            output.push_str(&format!(",\"budget_header_bytes\":{}", row.budget_header_bytes));
+            output.push_str(&format!(",\"budget_manifest_bytes\":{}", row.budget_manifest_bytes));
+            output.push_str(&format!(",\"budget_container_authenticated\":{}", row.budget_container_authenticated));
+            output.push_str(&format!(",\"budget_container_extent_checks\":{}", row.budget_container_extent_checks));
+            output.push_str(&format!(",\"stream_write_ns\":{}", row.stream_write_ns));
+            output.push_str(&format!(",\"stream_completed_write_bytes\":{}", row.stream_completed_write_bytes));
+            output.push_str("}\n");
+        }
+        output
+    }
+    fn atomic_publish_inner(&mut self, name: &str, bytes: &[u8]) -> bool {
+        let stamp = match self.clock.nanoseconds() { Ok(stamp) => stamp, Err(_) => return false };
+        let temporary: String = loop {
+            self.sequence = self.sequence.wrapping_add(1);
+            let name = format!(".tmp-{stamp}-{}", self.sequence);
+            match self.directory.create_directory(&name) {
+                Ok(()) => break name,
+                Err(17) => continue,
+                Err(_) => return false,
+            }
+        };
+        let mut written = false;
+        if let Ok(mut directory) = self.directory.open_directory(&temporary) {
+            if let Ok(mut file) = directory.create("entry") { written = file.write_all(bytes).is_ok(); }
+        }
+        let from = format!("{temporary}/entry");
+        let published = written && self.directory.rename(&from, name).is_ok();
+        let _ = self.directory.remove(&from);
+        let _ = self.directory.remove_directory(&temporary);
+        published
+    }
+    fn publish_named_inner(&mut self, namespace: &str, name: &str, bytes: &[u8]) {
+        let valid = owned_entry(name, &self.producer_slot);
+        if !valid || query_container_identity(name).is_some() || !self.writable() { return; }
+        match self.budget_entry(name) {
+            Ok(Some(_)) => { if !self.erase(name) { return; } }
+            Ok(None) => {}
+            Err(()) => return,
+        }
+        loop {
+            let fits = match self.budget_growth(name, bytes.len()) {
+                Ok(Some(size)) => size <= self.capacity, Ok(None) => false, Err(()) => return,
+            };
+            if fits { break; }
+            if !self.evict_oldest() {
+                if self.write_state != 1u8 { return; }
+                self.checkpoint();
+                if self.write_state != 1u8 { return; }
+                let fits = match self.budget_growth(name, bytes.len()) {
+                    Ok(Some(size)) => size <= self.capacity, Ok(None) => false, Err(()) => return,
+                };
+                if fits { break; }
+                return;
+            }
+        }
+        if self.atomic_publish(namespace, name, bytes) {
+            if !self.budget_remember(name, bytes.len()) { return; }
+            self.dirty = true;
+            self.writes += 1usize;
+            self.retained_bytes = self.budget_bytes() + self.index_bytes;
+        }
+    }
+}
+
+// Optional attribution must never add an arithmetic trap to an otherwise valid build.
+fn io_add(value: usize, extra: usize, overflow: &mut bool) -> usize {
+    match value.checked_add(extra) {
+        Some(total) => total,
+        None => { *overflow = true; (!0usize) }
+    }
+}
+
+// Exact exclusive interval arithmetic, independent of the clock effect.
+fn io_interval(started: usize, now: Option<usize>, nested_before: usize, accounted: usize)
+    -> Option<(usize, usize)> {
+    let duration = now?.checked_sub(started)?;
+    let nested = accounted.checked_sub(nested_before)?;
+    let exclusive = duration.checked_sub(nested)?;
+    Some((exclusive, accounted.checked_add(exclusive)?))
+}
+
+pub(crate) fn io_timing_contracts() {
+    let child = io_interval(20usize, Some(35usize), 0usize, 0usize).unwrap();
+    assert!(child == (15usize, 15usize));
+    let outer = io_interval(10usize, Some(60usize), 0usize, child.1).unwrap();
+    assert!(outer == (35usize, 50usize));
+    let sibling = io_interval(70usize, Some(80usize), outer.1, outer.1).unwrap();
+    assert!(sibling == (10usize, 60usize));
+    assert!(io_interval(10usize, None, 0usize, 0usize).is_none());
+    assert!(io_interval(10usize, Some(9usize), 0usize, 0usize).is_none());
+    assert!(io_interval(10usize, Some(20usize), 1usize, 0usize).is_none());
+    assert!(io_interval(10usize, Some(20usize), 0usize, 11usize).is_none());
+    assert!(io_interval(0usize, Some(20usize), (!0usize) - 5usize, (!0usize)).is_none());
+    let mut overflow = false;
+    assert!(io_add(40usize, 2usize, &mut overflow) == 42usize && !overflow);
+    assert!(io_add((!0usize), 1usize, &mut overflow) == (!0usize) && overflow);
+}
+
+#[derive(Clone)]
+pub struct QueryExtent {
+    pub digest: String,
+    pub offset: usize,
+    pub length: usize,
+}
+
+impl QueryExtent {
+    pub fn end(&self) -> Option<usize> { self.offset.checked_add(self.length) }
+    pub fn valid(&self, total: usize, before: usize) -> bool {
+        let maximum = 0x7fffffffffffffffusize;
+        if !hex_identity(&self.digest) || total > maximum || before > total
+            || self.offset < 490usize || self.offset > maximum
+            || self.length < 122usize || self.length > 32858usize { return false; }
+        match self.end() { Some(end) => end <= total && end <= before, None => false }
+    }
+    pub fn cache_key(&self) -> String {
+        format!("{}:{}:{}", self.digest, self.offset, self.length)
+    }
+}
+
+#[derive(Clone)]
+pub struct QueryManifest {
+    pub identity: String,
+    pub producer: String,
+    pub source: String,
+    pub checked_ir: String,
+    pub root: String,
+    pub selector: String,
+    pub facts: usize,
+    pub root_offset: usize,
+    pub root_length: usize,
+    pub total_bytes: usize,
+}
+
+impl QueryManifest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_word(&mut bytes, 3usize);
+        push_bytes(&mut bytes, self.producer.as_bytes());
+        push_bytes(&mut bytes, self.source.as_bytes());
+        push_bytes(&mut bytes, self.checked_ir.as_bytes());
+        push_bytes(&mut bytes, self.root.as_bytes());
+        push_bytes(&mut bytes, self.selector.as_bytes());
+        push_word(&mut bytes, self.facts);
+        push_word(&mut bytes, self.root_offset);
+        push_word(&mut bytes, self.root_length);
+        push_word(&mut bytes, self.total_bytes);
+        bytes
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 400usize { return None; }
+        let mut input = Reader::new(bytes);
+        if input.word()? != 3usize { return None; }
+        let producer = input.text()?;
+        let source = input.text()?;
+        let checked_ir = input.text()?;
+        let root = input.text()?;
+        let selector = input.text()?;
+        let facts = input.word()?;
+        let root_offset = input.word()?;
+        let root_length = input.word()?;
+        let total_bytes = input.word()?;
+        if !input.done() || !hex_identity(&producer) || !hex_identity(&source)
+            || !hex_identity(&checked_ir) || !hex_identity(&root) || !hex_identity(&selector) {
+            return None;
+        }
+        let result = Self { identity: sha256::hex_digest(bytes), producer, source, checked_ir,
+            root, selector, facts, root_offset, root_length, total_bytes };
+        let extent = result.root_extent();
+        if !extent.valid(total_bytes, total_bytes) || extent.end()? != total_bytes { return None; }
+        Some(result)
+    }
+    pub fn root_extent(&self) -> QueryExtent {
+        QueryExtent { digest: self.root.clone(), offset: self.root_offset, length: self.root_length }
+    }
+}
+
+struct QueryHeaderRead {
+    headers: usize,
+    manifest_bytes: usize,
+    authenticated: usize,
+    extent_checks: usize,
+}
+
+impl QueryHeaderRead {
+    fn new() -> Self {
+        Self { headers: 0usize, manifest_bytes: 0usize, authenticated: 0usize, extent_checks: 0usize }
+    }
+}
+
+fn query_container_name(producer: &str, identity: &str) -> String {
+    format!("semantic-container-v3-{producer}-{identity}")
+}
+
+fn entry_namespace(name: &str) -> Option<&str> {
+    entry_producer(name)?;
+    Some(&name[..name.len() - 130usize])
+}
+
+fn query_container_identity(name: &str) -> Option<&str> {
+    if entry_namespace(name)? != "semantic-container-v3" { return None; }
+    Some(&name[name.len() - 64usize..])
+}
+
+fn legacy_query_locator_identity(name: &str) -> Option<&str> {
+    if !name.starts_with("semantic-locator-") || name.len() != 81usize { return None; }
+    let identity = &name[17usize..];
+    if hex_identity(identity) { Some(identity) } else { None }
+}
+
+fn legacy_query_entry(name: &str) -> bool {
+    if legacy_query_locator_identity(name).is_some() { return true; }
+    match entry_namespace(name) {
+        Some(namespace) => matches!(namespace, "semantic-page" | "semantic-root" | "semantic-latest"),
+        None => false,
+    }
+}
+
+fn read_query_manifest(file: &mut File, secret: &[u8], slot: &str, identity: &str,
+    capacity: usize, counts: &mut QueryHeaderRead) -> Option<QueryManifest> {
+    if capacity < 490usize || !hex_identity(slot) || !hex_identity(identity) { return None; }
+    let mut header = vec![0u8; 90usize];
+    if !read_exact(file, &mut header) { return None; }
+    counts.headers += 1usize;
+    if reuse::payload_length(&header) != Some(400usize) { return None; }
+    let mut bytes = vec![0u8; 400usize];
+    if !read_exact(file, &mut bytes) { return None; }
+    counts.manifest_bytes += 400usize;
+    let manifest = QueryManifest::decode(&bytes)?;
+    if manifest.identity != identity { return None; }
+    let producer = query_digest(&manifest.producer)?;
+    if sha256::hex_digest(&producer) != slot { return None; }
+    let root = reuse::AuthenticatedRoot::new(&producer, secret, "semantic-container-v3", identity, &header)?;
+    if root.length() != 400usize { return None; }
+    let _verified = root.verify(bytes)?;
+    counts.authenticated += 1usize;
+    let physical = file.seek(0i64, 2u8).ok()?;
+    counts.extent_checks += 1usize;
+    if physical != manifest.total_bytes || physical > 0x7fffffffffffffffusize { return None; }
+    Some(manifest)
+}
+
+struct QueryContainerRead {
+    file: File,
+    manifest: QueryManifest,
+    producer: Vec<u8>,
+}
+
+impl QueryContainerRead {
+    fn node(&mut self, secret: &[u8], extent: &QueryExtent, capacity: usize) -> Option<reuse::VerifiedPayload> {
+        if !extent.valid(self.manifest.total_bytes, self.manifest.total_bytes)
+            || extent.length > capacity { return None; }
+        if self.file.seek(extent.offset as i64, 0u8).ok()? != extent.offset { return None; }
+        let mut header = vec![0u8; 90usize];
+        if !read_exact(&mut self.file, &mut header) { return None; }
+        let root = reuse::AuthenticatedRoot::new(&self.producer, secret, "semantic-node-v3", &extent.digest, &header)?;
+        let length = root.length();
+        if length < 32usize || length > 32768usize || length.checked_add(90usize)? != extent.length {
+            return None;
+        }
+        let mut bytes = vec![0u8; length];
+        if !read_exact(&mut self.file, &mut bytes) { return None; }
+        let payload = root.verify(bytes)?;
+        if sha256::hex_digest(payload.bytes()) != extent.digest { return None; }
+        Some(payload)
+    }
+}
+
+pub struct QueryContainerWriter<'a> {
+    store: &'a mut Store,
+    temporary: Directory,
+    file: File,
+    temporary_name: String,
+    reservation_name: String,
+    position: usize,
+    payload_bytes: usize,
+    failed: bool,
+}
+
+impl<'a> QueryContainerWriter<'a> {
+    fn reserve_inner(&mut self, total: usize) -> bool {
+        if self.failed || total > 0x7fffffffffffffffusize || self.store.write_state != 1u8 { return false; }
+        loop {
+            let size = self.store.budget_growth(&self.reservation_name, total);
+            let fits = match size {
+                Ok(Some(value)) => value <= self.store.capacity, Ok(None) => false, Err(()) => return false,
+            };
+            if fits { return true; }
+            if !self.store.evict_oldest() {
+                if self.store.write_state != 1u8 { return false; }
+                self.store.checkpoint();
+                if self.store.write_state != 1u8 { return false; }
+                let size = self.store.budget_growth(&self.reservation_name, total);
+                return match size {
+                    Ok(Some(value)) => value <= self.store.capacity, Ok(None) | Err(()) => false,
+                };
+            }
+        }
+    }
+    fn reserve(&mut self, total: usize) -> Result<(), String> {
+        let span = self.store.io_begin();
+        let accepted = self.reserve_inner(total);
+        let elapsed = self.store.io_end(span);
+        if let Some(row) = self.store.io_row("semantic-container-v3") {
+            row.prepare_ns = io_add(row.prepare_ns, elapsed, &mut row.overflow);
+        }
+        if accepted { Ok(()) }
+        else {
+            self.failed = true;
+            Err("E_QUERY_STORE container exceeds the authenticated store budget or writer is unavailable".to_string())
+        }
+    }
+    fn write_stream(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.failed { return Err("E_QUERY_STORE container stream is already refused".to_string()); }
+        let span = self.store.io_begin();
+        let result = self.file.write_all(bytes);
+        let elapsed = self.store.io_end(span);
+        if let Some(row) = self.store.io_row("semantic-container-v3") {
+            row.stream_write_ns = io_add(row.stream_write_ns, elapsed, &mut row.overflow);
+            if result.is_ok() {
+                row.stream_completed_write_bytes = io_add(row.stream_completed_write_bytes, bytes.len(), &mut row.overflow);
+            }
+        }
+        match result {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.failed = true;
+                Err("E_QUERY_STORE container stream write failed".to_string())
+            }
+        }
+    }
+    pub fn append_node(&mut self, payload: &[u8]) -> Result<QueryExtent, String> {
+        if self.failed || payload.len() < 32usize || payload.len() > 32768usize {
+            self.failed = true;
+            return Err("E_QUERY_INDEX node exceeds its bounded representation".to_string());
+        }
+        let length = payload.len().checked_add(90usize).ok_or("E_QUERY_INDEX node length overflow")?;
+        let end = self.position.checked_add(length).ok_or("E_QUERY_INDEX container length overflow")?;
+        self.reserve(end)?;
+        let digest = sha256::hex_digest(payload);
+        let span = self.store.io_begin();
+        let bytes = reuse::seal(&self.store.producer, &self.store.secret, "semantic-node-v3", &digest, payload);
+        let elapsed = self.store.io_end(span);
+        if let Some(row) = self.store.io_row("semantic-node-v3") {
+            row.seals = io_add(row.seals, 1usize, &mut row.overflow);
+            row.sealed_payload_bytes = io_add(row.sealed_payload_bytes, payload.len(), &mut row.overflow);
+            row.seal_ns = io_add(row.seal_ns, elapsed, &mut row.overflow);
+        }
+        if bytes.len() != length {
+            self.failed = true;
+            return Err("E_QUERY_INDEX node envelope length changed".to_string());
+        }
+        let offset = self.position;
+        self.write_stream(&bytes)?;
+        self.position = end;
+        self.payload_bytes = self.payload_bytes.checked_add(payload.len()).ok_or("E_QUERY_INDEX payload length overflow")?;
+        Ok(QueryExtent { digest, offset, length })
+    }
+    fn publish_inner(&mut self, name: &str, front: &[u8]) -> bool {
+        if self.failed || self.store.write_state != 1u8 || front.len() != 490usize { return false; }
+        if self.file.seek(0i64, 0u8).ok() != Some(0usize) { return false; }
+        if self.write_stream(front).is_err() { return false; }
+        if self.file.seek(0i64, 2u8).ok() != Some(self.position) { return false; }
+        let mut destination = name.as_bytes().to_vec();
+        destination.push(0u8);
+        self.temporary.__velvalia_rename(b"entry\0", &mut self.store.directory, &destination) == 0i64
+    }
+    pub fn finish(mut self, source: &str, checked_ir: &str, selector: &str,
+        facts: usize, root: &QueryExtent) -> Result<QueryManifest, String> {
+        if self.failed || !root.valid(self.position, self.position) || root.end() != Some(self.position) {
+            return Err("E_QUERY_INDEX root must be the last bounded container node".to_string());
+        }
+        let total = self.position;
+        self.reserve(total)?;
+        let manifest = QueryManifest { identity: String::new(), producer: self.store.query_producer(),
+            source: source.to_string(), checked_ir: checked_ir.to_string(), root: root.digest.clone(),
+            selector: selector.to_string(), facts, root_offset: root.offset, root_length: root.length,
+            total_bytes: self.position };
+        let payload = manifest.encode();
+        let manifest = QueryManifest::decode(&payload).ok_or("E_QUERY_INDEX invalid container manifest")?;
+        let span = self.store.io_begin();
+        let front = reuse::seal(&self.store.producer, &self.store.secret, "semantic-container-v3", &manifest.identity, &payload);
+        let elapsed = self.store.io_end(span);
+        if let Some(row) = self.store.io_row("semantic-container-v3") {
+            row.seals = io_add(row.seals, 1usize, &mut row.overflow);
+            row.sealed_payload_bytes = io_add(row.sealed_payload_bytes, payload.len(), &mut row.overflow);
+            row.seal_ns = io_add(row.seal_ns, elapsed, &mut row.overflow);
+        }
+        let name = query_container_name(&self.store.producer_slot, &manifest.identity);
+        let span = self.store.io_begin();
+        let published = self.publish_inner(&name, &front);
+        let elapsed = self.store.io_end(span);
+        if let Some(row) = self.store.io_row("semantic-container-v3") {
+            row.publish_requests = io_add(row.publish_requests, 1usize, &mut row.overflow);
+            row.publish_attempts = io_add(row.publish_attempts, 1usize, &mut row.overflow);
+            row.publish_ns = io_add(row.publish_ns, elapsed, &mut row.overflow);
+            if published {
+                row.published = io_add(row.published, 1usize, &mut row.overflow);
+                row.published_payload_bytes = io_add(row.published_payload_bytes, self.payload_bytes + 400usize, &mut row.overflow);
+                row.published_envelope_bytes = io_add(row.published_envelope_bytes, self.position, &mut row.overflow);
+            }
+        }
+        if !published { return Err("E_QUERY_STORE container publication failed".to_string()); }
+        if !self.store.budget_remember(&name, self.position) {
+            return Err("E_QUERY_STORE container accounting failed".to_string());
+        }
+        self.store.dirty = true;
+        self.store.writes += 1usize;
+        self.store.retained_bytes = self.store.budget_bytes() + self.store.index_bytes;
+        Ok(manifest)
+    }
+}
+
+impl<'a> Drop for QueryContainerWriter<'a> {
+    fn drop(&mut self) {
+        let span = self.store.io_begin();
+        let _ = self.temporary.remove("entry");
+        let _ = self.store.directory.remove_directory(&self.temporary_name);
+        let elapsed = self.store.io_end(span);
+        if let Some(row) = self.store.io_row("semantic-container-v3") {
+            row.publish_ns = io_add(row.publish_ns, elapsed, &mut row.overflow);
+        }
+    }
+}
+
+impl Store {
+    pub fn begin_query_container(&mut self) -> Result<QueryContainerWriter<'_>, String> {
+        if !self.writable() { return Err("E_QUERY_STORE container writer is unavailable".to_string()); }
+        let span = self.io_begin();
+        let staged = self.stage_query_container();
+        let elapsed = self.io_end(span);
+        if let Some(row) = self.io_row("semantic-container-v3") {
+            row.prepare_ns = io_add(row.prepare_ns, elapsed, &mut row.overflow);
+        }
+        let (temporary, file, temporary_name) = staged?;
+        let reservation_name = query_container_name(&self.producer_slot,
+            "0000000000000000000000000000000000000000000000000000000000000000");
+        let mut result = QueryContainerWriter { store: self, temporary, file, temporary_name,
+            reservation_name, position: 0usize, payload_bytes: 0usize, failed: false };
+        result.reserve(490usize)?;
+        let front = vec![0u8; 490usize];
+        result.write_stream(&front)?;
+        result.position = 490usize;
+        Ok(result)
+    }
+    fn stage_query_container(&mut self) -> Result<(Directory, File, String), String> {
+        let stamp = self.clock.nanoseconds().map_err(|_: i64| -> String {
+            "E_QUERY_STORE container staging clock is unavailable".to_string()
+        })?;
+        let temporary_name: String = loop {
+            self.sequence = self.sequence.wrapping_add(1usize);
+            let name = format!(".tmp-{stamp}-{}", self.sequence);
+            match self.directory.create_directory(&name) {
+                Ok(()) => break name,
+                Err(17) => continue,
+                Err(_) => return Err("E_QUERY_STORE cannot claim a container staging directory".to_string()),
+            }
+        };
+        let mut temporary = match self.directory.open_directory(&temporary_name) {
+            Ok(directory) => directory,
+            Err(_) => {
+                let _ = self.directory.remove_directory(&temporary_name);
+                return Err("E_QUERY_STORE cannot retain the container staging directory".to_string());
+            }
+        };
+        let file = match temporary.create_private("entry") {
+            Ok(file) => file,
+            Err(_) => {
+                let _ = self.directory.remove_directory(&temporary_name);
+                return Err("E_QUERY_STORE cannot create a private container stream".to_string());
+            }
+        };
+        Ok((temporary, file, temporary_name))
+    }
+    fn load_query_container(&mut self, identity: &str) -> Option<QueryContainerRead> {
+        if !hex_identity(identity) { return None; }
+        let name = query_container_name(&self.producer_slot, identity);
+        let span = self.io_begin();
+        let mut opened = false;
+        let result = match cache_file(&mut self.directory, &name) {
+            Some(mut file) => {
+                opened = true;
+                let mut counts = QueryHeaderRead::new();
+                match read_query_manifest(&mut file, &self.secret, &self.producer_slot, identity,
+                    self.capacity, &mut counts) {
+                    Some(manifest) if manifest.producer == query_hex(&self.producer) =>
+                        Some(QueryContainerRead { file, manifest, producer: self.producer.clone() }),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let elapsed = self.io_end(span);
+        if let Some(row) = self.io_row("semantic-container-v3") {
+            row.read_attempts = io_add(row.read_attempts, 1usize, &mut row.overflow);
+            row.read_ns = io_add(row.read_ns, elapsed, &mut row.overflow);
+            if result.is_some() {
+                row.authenticated_reads = io_add(row.authenticated_reads, 1usize, &mut row.overflow);
+                row.authenticated_payload_bytes = io_add(row.authenticated_payload_bytes, 400usize, &mut row.overflow);
+                row.authenticated_envelope_bytes = io_add(row.authenticated_envelope_bytes, 490usize, &mut row.overflow);
+            }
+        }
+        if opened && result.is_none() {
+            self.rejected += 1usize;
+            self.discard("semantic-container-v3", identity);
+        }
+        result
+    }
+}
+
+impl Store {
+    fn read_query_latest(&mut self, selector: &str) -> Option<Vec<u8>> {
+        if !hex_identity(selector) { return None; }
+        let name = format!("semantic-latest-v3-{}-{selector}", self.producer_slot);
+        let span = self.io_begin();
+        let mut opened = false;
+        let result = match cache_file(&mut self.directory, &name) {
+            Some(mut file) => {
+                opened = true;
+                read_envelope(&mut file, &self.producer, &self.secret, "semantic-latest-v3",
+                    selector, self.capacity.min(490usize))
+            }
+            None => None,
+        };
+        let elapsed = self.io_end(span);
+        if let Some(row) = self.io_row("semantic-latest-v3") {
+            row.read_attempts = io_add(row.read_attempts, 1usize, &mut row.overflow);
+            row.read_ns = io_add(row.read_ns, elapsed, &mut row.overflow);
+            if let Some(payload) = &result {
+                row.authenticated_reads = io_add(row.authenticated_reads, 1usize, &mut row.overflow);
+                row.authenticated_payload_bytes = io_add(row.authenticated_payload_bytes, payload.bytes().len(), &mut row.overflow);
+                row.authenticated_envelope_bytes = io_add(row.authenticated_envelope_bytes, payload.bytes().len() + 90usize, &mut row.overflow);
+            }
+        }
+        if opened && result.is_none() {
+            self.rejected += 1usize;
+            self.discard("semantic-latest-v3", selector);
+        }
+        let payload = result?;
+        if payload.bytes().len() != 400usize { return None; }
+        Some(payload.into_bytes())
+    }
+}

@@ -1,0 +1,102 @@
+//! The only unit with authority: it reads the model directory, the arguments
+//! and the clock, and writes the generated text and timing.
+//!
+//! Usage: llama CHECKPOINT TOKENIZER [STEPS] [PROMPT]
+//! Paths are relative to the granted model directory. Decoding is greedy.
+use crate::tokenizer;
+use crate::transformer;
+use crate::math;
+
+#[authority()]
+fn text(argument: &Vec<u8>) -> String {
+    String::from_utf8(argument.clone()).unwrap_or(String::new())
+}
+
+#[authority(read_directory_open, file_read, file_close)]
+fn read(models: &mut ReadDirectory, name: &str) -> Result<Vec<u8>, String> {
+    let mut file = match models.open(name) {
+        Ok(file) => file,
+        Err(errno) => return Err(format!("cannot open {}: errno {}", name, errno)),
+    };
+    match file.read_to_end() {
+        Ok(bytes) => Ok(bytes),
+        Err(errno) => Err(format!("cannot read {}: errno {}", name, errno)),
+    }
+}
+
+#[authority(clock_read)]
+fn now(clock: &mut Clock) -> usize {
+    clock.nanoseconds().unwrap_or(0)
+}
+
+#[authority(read_directory_open, file_read, file_close, clock_read, stdout_write)]
+fn generate(models: &mut ReadDirectory, clock: &mut Clock, output: &mut Stdout, args: &Vec<Vec<u8>>) -> Result<String, String> {
+    if args.len() < 2 {
+        return Err("usage: llama CHECKPOINT TOKENIZER [STEPS] [PROMPT]".to_string());
+    }
+    let started = now(clock);
+    let checkpoint = read(models, text(&args[0]).as_str())?;
+    let mut model = transformer::load(checkpoint.as_slice())?;
+    drop(checkpoint);
+    let vocabulary = read(models, text(&args[1]).as_str())?;
+    let tokens = tokenizer::parse(vocabulary.as_slice(), model.config.vocab_size)?;
+    let loaded = now(clock);
+
+    let mut steps = if args.len() > 2 {
+        match text(&args[2]).as_str().parse::<usize>() {
+            Ok(value) => value,
+            Err(_) => return Err("STEPS must be a non-negative integer".to_string()),
+        }
+    } else {
+        256
+    };
+    if steps == 0 || steps > model.config.seq_len {
+        steps = model.config.seq_len;
+    }
+    let prompt: Vec<u8> = if args.len() > 3 { args[3].clone() } else { Vec::new() };
+    let prompt_tokens = tokenizer::encode(&tokens, prompt.as_slice(), true);
+
+    let mut token = prompt_tokens[0];
+    let mut position = 0usize;
+    let mut first = 0usize;
+    while position < steps {
+        transformer::forward(&mut model, token, position);
+        let next = if position + 1 < prompt_tokens.len() {
+            prompt_tokens[position + 1]
+        } else {
+            math::argmax(model.state.logits.as_slice())
+        };
+        position += 1;
+        if next == tokenizer::BOS {
+            break;
+        }
+        let piece = tokenizer::printable(tokenizer::decode(&tokens, token, next));
+        output.write(piece.as_slice());
+        token = next;
+        if first == 0 {
+            first = now(clock);
+        }
+    }
+    output.write(b"\n");
+    let finished = now(clock);
+    let mut report = format!("load_ms {}\n", (loaded - started) / 1000000);
+    if position > 1 && finished > first {
+        // Like the reference, the rate counts tokens after the first one.
+        let micros = (finished - first) / 1000;
+        report.push_str(format!("decode_tokens {} decode_us {}\n", position - 1, micros).as_str());
+    }
+    Ok(report)
+}
+
+#[authority(world_arg_count, world_arg_len, world_arg_copy, read_directory_open, file_read, file_close, directory_close, clock_read, stdout_write, stderr_write)]
+pub fn main(mut arguments: Arguments, mut models: ReadDirectory, mut clock: Clock, mut output: Stdout, mut errors: Stderr) {
+    let args = arguments.args();
+    match generate(&mut models, &mut clock, &mut output, &args) {
+        Ok(report) => {
+            errors.write(report.as_bytes());
+        }
+        Err(problem) => {
+            errors.write(format!("llama: {}\n", problem).as_bytes());
+        }
+    }
+}

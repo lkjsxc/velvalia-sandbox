@@ -1,0 +1,772 @@
+//! HTTP request framing and connection persistence shared by the consumers.
+pub struct Request {
+    pub method: String,
+    pub authorization: Option<String>,
+    pub x_desk: Option<String>,
+    pub last_event_id: Option<String>,
+    pub path: String,
+    pub raw_path: String,
+    pub query: String,
+    pub head: bool,
+    pub body: usize,
+    pub keep_alive: bool,
+}
+fn lower(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' {
+        byte | (b'a' ^ b'A')
+    } else {
+        byte
+    }
+}
+fn same(bytes: &[u8], text: &[u8]) -> bool {
+    if bytes.len() != text.len() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if lower(bytes[index]) != text[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+fn token(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'!'
+        || byte == b'#'
+        || byte == b'$'
+        || byte == b'%'
+        || byte == b'&'
+        || byte == b'\''
+        || byte == b'*'
+        || byte == b'+'
+        || byte == b'-'
+        || byte == b'.'
+        || byte == b'^'
+        || byte == b'_'
+        || byte == 96u8
+        || byte == b'|'
+        || byte == b'~'
+}
+fn whitespace(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+fn trim(bytes: &[u8]) -> &[u8] {
+    let mut first = 0usize;
+    while first < bytes.len() {
+        if !whitespace(bytes[first]) {
+            break;
+        }
+        first += 1;
+    }
+    let mut end = bytes.len();
+    while end > 0usize {
+        let last = end - 1;
+        if last < first {
+            break;
+        }
+        if last >= bytes.len() {
+            break;
+        }
+        if !whitespace(bytes[last]) {
+            break;
+        }
+        end = last;
+    }
+    if first > end {
+        return &bytes[..0];
+    }
+    if end > bytes.len() {
+        return &bytes[..0];
+    }
+    &bytes[first..end]
+}
+fn split_delimiter<'a>(bytes: &'a [u8], delimiter: u8) -> (&'a [u8], &'a [u8], bool) {
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let next = index + 1;
+        if byte == delimiter {
+            if next <= bytes.len() {
+                return (&bytes[..index], &bytes[next..], true);
+            }
+        }
+        index = next;
+    }
+    (bytes, &bytes[..0], false)
+}
+fn all_tokens(bytes: &[u8]) -> bool {
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !token(bytes[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+fn comma_field(bytes: &[u8], start: usize) -> (&[u8], usize, bool) {
+    let mut end = start;
+    while end < bytes.len() {
+        let next = end + 1;
+        if bytes[end] == b',' {
+            if start <= end {
+                return (&bytes[start..end], next, true);
+            }
+        }
+        end = next;
+    }
+    if start <= bytes.len() {
+        (&bytes[start..], start, false)
+    } else {
+        (&bytes[..0], start, false)
+    }
+}
+fn valid_field_value(bytes: &[u8]) -> bool {
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if (byte < 32u8 && byte != b'\t') || byte == 127u8 {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+fn connection_options(bytes: &[u8]) -> Result<(bool, bool), u16> {
+    let mut close = false;
+    let mut keep_alive = false;
+    let mut start = 0usize;
+    loop {
+        let (option, next, found) = comma_field(bytes, start);
+        let option = trim(option);
+        if !all_tokens(option) {
+            return Err(400u16);
+        }
+        close = close || same(option, b"close");
+        keep_alive = keep_alive || same(option, b"keep-alive");
+        if !found {
+            return Ok((close, keep_alive));
+        }
+        start = next;
+    }
+}
+// The quotient and remainder of usize::MAX divided by ten.
+const MAX_TENS: usize = 1844674407370955161usize;
+const MAX_ONES: usize = 5usize;
+fn number(bytes: &[u8]) -> Result<usize, u16> {
+    if bytes.is_empty() {
+        return Err(400u16);
+    }
+    let mut value = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index] as usize;
+        if byte < 48usize {
+            return Err(400u16);
+        }
+        if byte > 57usize {
+            return Err(400u16);
+        }
+        let digit = byte - 48usize;
+        if value < MAX_TENS {
+            value = value * 10usize + digit;
+        } else {
+            if value > MAX_TENS {
+                return Err(400u16);
+            }
+            if digit > MAX_ONES {
+                return Err(400u16);
+            }
+            value = (MAX_TENS * 10usize) + digit;
+        }
+        index += 1;
+    }
+    Ok(value)
+}
+fn authority(bytes: &[u8]) -> bool {
+    if bytes.len() < 1 {
+        return false;
+    }
+    let port_mark: usize;
+    if bytes[0] == b'[' {
+        let mut index = 1usize;
+        while index < bytes.len() {
+            let byte = lower(bytes[index]);
+            if byte == b']' {
+                break;
+            }
+            if !((byte >= b'0' && byte <= b'9')
+                || (byte >= b'a' && byte <= b'f')
+                || byte == b':'
+                || byte == b'.')
+            {
+                return false;
+            }
+            index += 1;
+        }
+        if index == 1 {
+            return false;
+        }
+        if index >= bytes.len() {
+            return false;
+        }
+        port_mark = index + 1;
+    } else {
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b':' {
+                break;
+            }
+            if !((byte >= b'a' && byte <= b'z')
+                || (byte >= b'A' && byte <= b'Z')
+                || (byte >= b'0' && byte <= b'9')
+                || byte == b'.'
+                || byte == b'-'
+                || byte == b'_')
+            {
+                return false;
+            }
+            index += 1;
+        }
+        if index == 0 {
+            return false;
+        }
+        port_mark = index;
+    }
+    if port_mark >= bytes.len() {
+        return true;
+    }
+    if bytes[port_mark] != b':' {
+        return false;
+    }
+    let mut index = port_mark + 1;
+    if index >= bytes.len() {
+        return false;
+    }
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+fn hex(byte: u8) -> Option<u8> {
+    if byte >= b'0' && byte <= b'9' {
+        return Some(byte & 15u8);
+    }
+    match lower(byte) {
+        b'a' => Some(10u8),
+        b'b' => Some(11u8),
+        b'c' => Some(12u8),
+        b'd' => Some(13u8),
+        b'e' => Some(14u8),
+        b'f' => Some(15u8),
+        _ => None,
+    }
+}
+fn request_text(bytes: Vec<u8>) -> Result<String, u16> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(400u16),
+    }
+}
+fn after_authority(bytes: &[u8]) -> Result<&[u8], u16> {
+    let mut end = 0usize;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte == b'/' || byte == b'?' {
+            if !authority(&bytes[..end]) {
+                return Err(400u16);
+            }
+            return Ok(&bytes[end..]);
+        }
+        end += 1;
+    }
+    if !authority(bytes) {
+        return Err(400u16);
+    }
+    Ok(&bytes[..0])
+}
+fn decode_path(path: &[u8]) -> Result<String, u16> {
+    let mut decoded = Vec::<u8>::new();
+    let mut index = 1usize;
+    while index < path.len() {
+        let mut byte = path[index];
+        if byte == b'#' {
+            return Err(400u16);
+        }
+        let next = index + 1;
+        if byte == b'%' {
+            if next >= path.len() {
+                return Err(400u16);
+            }
+            let first = hex(path[next]).ok_or(400u16)?;
+            let second = next + 1;
+            if second >= path.len() {
+                return Err(400u16);
+            }
+            let high = ((first as usize) << 4usize) as u8;
+            byte = high | hex(path[second]).ok_or(400u16)?;
+            index = second + 1;
+        } else {
+            index = next;
+        }
+        if byte < 32u8 || byte == b'\\' || byte == 127u8 {
+            return Err(400u16);
+        }
+        decoded.push(byte);
+    }
+    request_text(decoded)
+}
+fn valid_query(query: &[u8]) -> bool {
+    let mut index = 0usize;
+    while index < query.len() {
+        let byte = query[index];
+        if byte <= 32u8 || byte == 127u8 || byte == b'#' {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+fn decode_target(origin: &[u8]) -> Result<(String, String, String), u16> {
+    let (raw, query, found) = split_delimiter(origin, b'?');
+    if !valid_query(query) {
+        return Err(400u16);
+    }
+    let path = decode_path(raw)?;
+    let raw_path = if raw.is_empty() { "/".to_string() }
+        else { request_text(raw.to_vec())? };
+    let query = if found { request_text(query.to_vec())? } else { String::new() };
+    Ok((path, raw_path, query))
+}
+fn target_path(target: &[u8]) -> Result<(String, String, String), u16> {
+    if target.len() >= 7 {
+        if &target[..7] == b"http://" {
+            return decode_target(after_authority(&target[7..])?);
+        }
+    }
+    if target.len() < 1 {
+        return Err(400u16);
+    }
+    if target[0] != b'/' {
+        return Err(400u16);
+    }
+    decode_target(target)
+}
+fn crlf<'a>(bytes: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), u16> {
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\n' {
+            return Err(400u16);
+        }
+        let next = index + 1;
+        if byte == b'\r' {
+            if next >= bytes.len() {
+                return Err(400u16);
+            }
+            if bytes[next] != b'\n' {
+                return Err(400u16);
+            }
+            let rest = next + 1;
+            if rest > bytes.len() {
+                return Err(400u16);
+            }
+            return Ok((&bytes[..index], &bytes[rest..]));
+        }
+        index = next;
+    }
+    Err(400u16)
+}
+fn allowed(method: &[u8], methods: &str) -> bool {
+    let bytes = methods.as_bytes();
+    let mut start = 0usize;
+    loop {
+        let (allowed, next, found) = comma_field(bytes, start);
+        if method == trim(allowed) {
+            return true;
+        }
+        if !found {
+            return false;
+        }
+        start = next;
+    }
+}
+pub fn parse(bytes: &[u8]) -> Result<Request, u16> {
+    parse_with_methods(bytes, "GET, HEAD")
+}
+pub fn parse_with_methods(bytes: &[u8], methods: &str) -> Result<Request, u16> {
+    let (line, headers) = crlf(bytes)?;
+    let (method, rest, has_target) = split_delimiter(line, b' ');
+    if !has_target || method.is_empty() {
+        return Err(400u16);
+    }
+    let mut method_index = 0usize;
+    while method_index < method.len() {
+        if !token(method[method_index]) {
+            return Err(400u16);
+        }
+        method_index += 1;
+    }
+    let (request_target, version, has_version) = split_delimiter(rest, b' ');
+    if !has_version || request_target.is_empty() {
+        return Err(400u16);
+    }
+    let mut index = 0usize;
+    while index < request_target.len() {
+        let byte = request_target[index];
+        if byte <= 32u8 || byte >= 127u8 {
+            return Err(400u16);
+        }
+        index += 1;
+    }
+    if version != b"HTTP/1.1" && version != b"HTTP/1.0" {
+        if version.len() == 8 {
+            if &version[..5] == b"HTTP/"
+                && version[5] >= b'0'
+                && version[5] <= b'9'
+                && version[6] == b'.'
+                && version[7] >= b'0'
+                && version[7] <= b'9'
+            {
+                return Err(505u16);
+            }
+        }
+        return Err(400u16);
+    }
+    let head = method == b"HEAD";
+    let supported = allowed(method, methods);
+    let mut host = false;
+    let mut length = None;
+    let mut transfer = false;
+    let mut expectation = false;
+    let mut authorization = None;
+    let mut x_desk = None;
+    let mut last_event_id = None;
+    let mut close = false;
+    let mut keep_alive = false;
+    let mut fields = headers;
+    loop {
+        let (field, rest) = crlf(fields)?;
+        if field.is_empty() {
+            if !rest.is_empty() {
+                return Err(400u16);
+            }
+            break;
+        }
+        let (name, value, has_value) = split_delimiter(field, b':');
+        if !has_value || name.is_empty() {
+            return Err(400u16);
+        }
+        let mut index = 0usize;
+        while index < name.len() {
+            if !token(name[index]) {
+                return Err(400u16);
+            }
+            index += 1;
+        }
+        let value = trim(value);
+        if !valid_field_value(value) {
+            return Err(400u16);
+        }
+        if same(name, b"host") {
+            if host || !authority(value) {
+                return Err(400u16);
+            }
+            host = true;
+        } else if same(name, b"content-length") {
+            if length.is_some() {
+                return Err(400u16);
+            }
+            length = Some(number(value)?);
+        } else if same(name, b"transfer-encoding") {
+            transfer = true;
+        } else if same(name, b"expect") {
+            expectation = true;
+        } else if same(name, b"authorization") {
+            if authorization.is_some() { return Err(400u16); }
+            authorization = Some(request_text(value.to_vec())?);
+        } else if same(name, b"x-desk") {
+            if x_desk.is_some() { return Err(400u16); }
+            x_desk = Some(request_text(value.to_vec())?);
+        } else if same(name, b"last-event-id") {
+            if last_event_id.is_some() { return Err(400u16); }
+            last_event_id = Some(request_text(value.to_vec())?);
+        } else if same(name, b"connection") {
+            let (found_close, found_keep_alive) = connection_options(value)?;
+            close = close || found_close;
+            keep_alive = keep_alive || found_keep_alive;
+        }
+        fields = rest;
+    }
+    if version == b"HTTP/1.1" && !host {
+        return Err(400u16);
+    }
+    if transfer && length.is_some() {
+        return Err(400u16);
+    }
+    // Reject before reading a body that the sender may withhold until 100 Continue.
+    if expectation {
+        return Err(417u16);
+    }
+    if !supported {
+        return Err(405u16);
+    }
+    if transfer {
+        return Err(501u16);
+    }
+    let (path, raw_path, query) = target_path(request_target)?;
+    Ok(Request {
+        method: request_text(method.to_vec())?,
+        authorization,
+        x_desk,
+        last_event_id,
+        path,
+        raw_path,
+        query,
+        head,
+        body: length.unwrap_or(0usize),
+        keep_alive: !close && (version == b"HTTP/1.1" || keep_alive),
+    })
+}
+pub fn header_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > bytes.len() {
+        return None;
+    }
+    let mut index = start;
+    while bytes.len() - index >= 4 {
+        if &bytes[index..index + 4] == b"\r\n\r\n" {
+            return Some(index + 4);
+        }
+        index += 1;
+    }
+    None
+}
+
+#[test]
+fn request_text_checks_utf8() {
+    assert!(request_text(b"\xff"[..].to_vec()) == Err(400u16));
+    assert!(request_text("π".as_bytes().to_vec()) == Ok("π".to_string()));
+}
+
+#[test]
+fn ordinary_requests() {
+    let cases:Vec<(String,String,bool,usize)>=vec![
+        ("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),"".to_string(),false,0usize),
+        ("HEAD /ir.md?view=1 HTTP/1.1\r\nhOsT:\t127.0.0.1:8000 \r\n\r\n".to_string(),"ir.md".to_string(),true,0usize),
+        ("GET /%6canguage.md HTTP/1.0\r\n\r\n".to_string(),"language.md".to_string(),false,0usize),
+        ("GET http://localhost:80/direction.md?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),"direction.md".to_string(),false,0usize),
+        ("GET http://[::1]:80/file HTTP/1.1\r\nHost: [::1]\r\n\r\n".to_string(),"file".to_string(),false,0usize),
+        ("GET http://localhost HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),"".to_string(),false,0usize),
+        ("GET http://localhost?view=1 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),"".to_string(),false,0usize),
+        ("GET /file%23name%20with%20spaces HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12345\r\n\r\n".to_string(),"file#name with spaces".to_string(),false,12345usize),
+        ("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\n".to_string(),"".to_string(),false,18446744073709551615usize),
+        ("GET /%2e%2e/AGENTS.md HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),"../AGENTS.md".to_string(),false,0usize),
+        ("GET /%CF%80 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),"π".to_string(),false,0usize),
+    ];
+    for (input, path, head, body) in cases {
+        let request = parse(input.as_bytes()).unwrap();
+        assert!(request.path == path && request.head == head && request.body == body);
+    }
+}
+#[test]
+fn malformed_requests() {
+    let cases: Vec<(String, u16)> = vec![
+        ("GET / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n".to_string(), 417u16),
+        (
+            "GET http://localhost?view=1#fragment HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+            400u16,
+        ),
+        ("GET / HTTP/1.1\r\n\r\n".to_string(), 400u16),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n".to_string(),
+            400u16,
+        ),
+        ("GET / HTTP/1.1\r\nHost:\r\n\r\n".to_string(), 400u16),
+        (
+            "GET / HTTP/1.1\r\nHost: user@host\r\n\r\n".to_string(),
+            400u16,
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: host:bad\r\n\r\n".to_string(),
+            400u16,
+        ),
+        ("GET  / HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+        ("GET / bad HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+        ("GET / HTTP/2.0\r\nHost: a\r\n\r\n".to_string(), 505u16),
+        ("GET / HTTP/1.1\nHost: a\n\n".to_string(), 400u16),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\n continuation\r\n\r\n".to_string(),
+            400u16,
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nBad Header: value\r\n\r\n".to_string(),
+            400u16,
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nValue: \0\r\n\r\n".to_string(),
+            400u16,
+        ),
+        ("POST / HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 405u16),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_string(),
+            501u16,
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n"
+                .to_string(),
+            400u16,
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+                .to_string(),
+            400u16,
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n".to_string(),
+            400u16,
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551616\r\n\r\n".to_string(),
+            400u16,
+        ),
+        ("GET /% HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+        ("GET /%E?raw=1 HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+        ("GET http://[::1]:/ HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+        ("GET /%GG HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+        ("GET /%00 HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+        ("GET /%FF HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+        (
+            "GET /path#fragment HTTP/1.1\r\nHost: a\r\n\r\n".to_string(),
+            400u16,
+        ),
+        ("GET ?query HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), 400u16),
+    ];
+    for (input, status) in cases {
+        assert!(matches!(parse(input.as_bytes()),Err(found) if found==status));
+    }
+}
+#[test]
+fn header_chunks_and_growth() {
+    let mut request = "GET /language.md HTTP/1.1\r\nHost: localhost\r\nX-Large: ".to_string();
+    for _index in 0usize..257usize {
+        request.push('x');
+    }
+    request.push_str("\r\n\r\n");
+    let bytes = request.as_bytes();
+    assert_eq!(parse(bytes).unwrap().path, "language.md");
+    for chunk in vec![1usize, 2usize, 3usize, 7usize, 127usize, 256usize] {
+        let mut accumulated: Vec<u8> = Vec::new();
+        let mut position = 0usize;
+        while position < bytes.len() {
+            let next = if bytes.len() - position > chunk {
+                position + chunk
+            } else {
+                bytes.len()
+            };
+            let start = if accumulated.len() > 3 {
+                accumulated.len() - 3
+            } else {
+                0
+            };
+            accumulated.extend_from_slice(&bytes[position..next]);
+            position = next;
+            if position < bytes.len() {
+                assert!(header_end(&accumulated, start).is_none());
+            } else {
+                assert_eq!(header_end(&accumulated, start), Some(bytes.len()));
+            }
+        }
+    }
+}
+
+#[test]
+fn connection_persistence() {
+    let cases: Vec<(String, bool)> = vec![
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_string(), true),
+        ("GET / HTTP/1.0\r\n\r\n".to_string(), false),
+        ("HEAD / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n".to_string(), true),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: Close\r\n\r\n".to_string(), false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade, keep-alive\r\n\r\n".to_string(), true),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, CLOSE\r\n\r\n".to_string(), false),
+        ("GET / HTTP/1.0\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n".to_string(), false),
+        ("GET / HTTP/1.0\r\nConnection: , keep-alive,\r\n\r\n".to_string(), true),
+    ];
+    for (input, keep_alive) in cases {
+        assert_eq!(parse(input.as_bytes()).unwrap().keep_alive, keep_alive);
+    }
+    assert!(matches!(
+        parse(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: keep alive\r\n\r\n"),
+        Err(400u16)
+    ));
+}
+
+#[test]
+fn application_write_methods() {
+    let request = parse_with_methods(
+        b"POST /entries HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n",
+        "GET, HEAD, POST, PUT").unwrap();
+    assert!(request.method == "POST" && request.path == "entries");
+    assert!(request.body == 16usize && request.keep_alive && !request.head);
+    assert!(matches!(parse(
+        b"POST /entries HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n"),
+        Err(405u16)));
+    assert!(matches!(parse_with_methods(
+        b"DELETE /entries/1 HTTP/1.1\r\nHost: localhost\r\n\r\n", "GET, HEAD, POST, PUT"),
+        Err(405u16)));
+}
+
+#[test]
+fn authorization_field() {
+    let request = parse(b"GET / HTTP/1.1\r\nHost: a\r\naUtHoRiZaTiOn:  Bearer token\t\r\n\r\n").unwrap();
+    assert!(request.authorization == Some("Bearer token".to_string()));
+    assert!(matches!(parse(b"GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer a\r\nauthorization: Bearer b\r\n\r\n"), Err(400u16)));
+    assert!(matches!(parse(b"GET / HTTP/1.1\r\nHost: a\r\nAuthorization: \xff\r\n\r\n"), Err(400u16)));
+}
+
+#[test]
+fn root_and_query_are_application_input() {
+    let root = parse(b"GET /?q=read+file%26x HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(root.path.is_empty() && root.query == "q=read+file%26x");
+    let document = parse(b"GET /language.md?unused=yes HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(document.path == "language.md" && document.query == "unused=yes");
+    let decoded = parse(b"GET /docs/%73tart?x=y HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(decoded.path == "docs/start" && decoded.query == "x=y");
+}
+
+#[test]
+fn raw_path_retains_route_spelling() {
+    let encoded = parse(b"GET /docs/%73tart?q=cat HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(encoded.path == "docs/start" && encoded.raw_path == "/docs/%73tart");
+    assert!(encoded.query == "q=cat");
+    let slash = parse(b"GET /docs%2fstart HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(slash.path == "docs/start" && slash.raw_path == "/docs%2fstart");
+    let absolute = parse(b"GET http://localhost/assets/%73ite.css?x=y HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(absolute.raw_path == "/assets/%73ite.css" && absolute.path == "assets/site.css");
+    let root = parse(b"GET http://localhost?q=x HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(root.path.is_empty() && root.raw_path == "/" && root.query == "q=x");
+}
+
+#[test]
+fn desk_header_is_explicit_and_unambiguous() {
+    let request = parse_with_methods(b"POST /say HTTP/1.1\r\nHost: local\r\nX-Desk: 1\r\nContent-Length: 0\r\n\r\n", "GET, POST").unwrap();
+    assert!(request.x_desk.as_ref().unwrap() == "1");
+    let absent = parse_with_methods(b"POST /say HTTP/1.1\r\nHost: local\r\n\r\n", "GET, POST").unwrap();
+    assert!(absent.x_desk.is_none());
+    assert!(matches!(parse_with_methods(b"POST /say HTTP/1.1\r\nHost: local\r\nX-Desk: 1\r\nX-Desk: 0\r\n\r\n", "POST"), Err(400u16)));
+}
+
+#[test]
+fn event_cursor_header_is_unique() {
+    let request = parse_with_methods(b"GET /events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 123.456\r\n\r\n", "GET").unwrap();
+    assert!(request.last_event_id.as_ref().unwrap() == "123.456");
+    assert!(parse_with_methods(b"GET /events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1.2\r\nlast-event-id: 1.2\r\n\r\n", "GET").is_err());
+}

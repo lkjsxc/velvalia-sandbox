@@ -1,0 +1,432 @@
+//! Independent raw-IR contracts, encodings, and authenticated unit boundaries.
+mod diagnostic; mod facts; mod ir; mod ir_text; mod ir_binary; mod reuse; mod entry_grants; mod child_image; mod json;
+mod check; mod interpreter; mod runtime_memory;
+pub use std::sha256;
+use ir::{Op, Place, Projection, TypeKind};
+use check::units::{self, Import, Interface};
+
+fn names(values: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    for value in values.split(',') { result.push(value.to_string()); }
+    result
+}
+fn bound(operations: Vec<String>) -> ir::AuthorityCeiling {
+    ir::AuthorityCeiling { operations, file: 0, line: 7, column: 3 }
+}
+fn local(name: &str, ty: usize) -> ir::Local {
+    ir::Local { name: name.to_string(), ty, mutable: false }
+}
+fn instruction(op: Op) -> ir::Instruction {
+    ir::Instruction { op, file: None, line: 19, column: 5 }
+}
+fn function(name: &str, params: usize, result: usize, locals: Vec<ir::Local>, ops: Vec<Op>) -> ir::Function {
+    let mut body = Vec::new();
+    for op in ops { body.push(instruction(op)); }
+    ir::Function { requires: Vec::new(), ensures: Vec::new(), authority: None, file: 0, name: name.to_string(), params, result,
+        return_source: None, locals, body, test: false }
+}
+fn constant(name: &str) -> ir::Function {
+    function(name, 0, ir::I64, vec![local("answer", ir::I64)],
+        vec![Op::Int { dst: 0, value: 42 }, Op::Return { src: 0 }])
+}
+fn base() -> ir::Program {
+    ir::Program { sources: vec!["trait-authority-core.vva".to_string()], types: ir::primitives(),
+        functions: Vec::new(), destructors: Vec::new(), dyn_witnesses: Vec::new() }
+}
+fn add_type(program: &mut ir::Program, name: &str, kind: TypeKind) -> usize {
+    let index = program.types.len();
+    program.types.push(ir::Type { seal_members: None, name: name.to_string(), kind });
+    index
+}
+fn function_index(program: &ir::Program, name: &str) -> usize {
+    program.functions.iter().position(|function| function.name == name).unwrap()
+}
+fn run(program: &ir::Program) -> Result<interpreter::RunResult, interpreter::RunError> {
+    let mut host: Vec<u8> = Vec::new();
+    let args: Vec<u64> = Vec::new();
+    let result = interpreter::run(program, function_index(program, "probe"), &args, &mut host);
+    assert!(host.is_empty());
+    result
+}
+fn accepted(program: &ir::Program, out: &mut Stdout) {
+    if let Err(problem) = check::check(program.clone()) {
+        out.write(format!("positive checker refusal: {} {}\n", problem.code, problem.message).as_bytes());
+        panic!("positive authority contract was refused");
+    }
+    let result = match run(program) {
+        Ok(result) => result,
+        Err(problem) => {
+            out.write(format!("positive interpreter refusal: {} {}\n", problem.code(), problem.message).as_bytes());
+            panic!("positive authority contract failed in interpreter");
+        }
+    };
+    match result.value {
+        interpreter::Scalar::Int { value, .. } => assert_eq!(value, 42u64),
+        _ => panic!("authority control result is not an integer"),
+    }
+}
+fn refused(program: ir::Program, code: &str, out: &mut Stdout) -> diagnostic::Diagnostic {
+    let problem = match check::check(program.clone()) {
+        Ok(_) => panic!("forged authority contract was checked"),
+        Err(problem) => problem,
+    };
+    if problem.code != code {
+        out.write(format!("unexpected refusal: expected {} got {} {}\n", code, problem.code, problem.message).as_bytes());
+        panic!("authority refusal code differs");
+    }
+    match run(&program) {
+        Ok(_) => panic!("forged authority contract ran in the raw interpreter"),
+        Err(error) => assert!(error.kind == interpreter::ErrorKind::Interpreter(interpreter::InterpreterError::InvalidIr)),
+    }
+    problem
+}
+fn encoded(program: &ir::Program, out: &mut Stdout) {
+    let text = ir_text::read(&ir_text::write(program)).unwrap();
+    assert!(text == *program);
+    accepted(&text, out);
+    let bytes = ir_binary::write(program);
+    assert!(bytes.starts_with(b"VVAIRB10"));
+    let binary = ir_binary::read(&bytes).unwrap();
+    assert!(binary == *program);
+    accepted(&binary, out);
+}
+fn callable(invoke: bool, authority: Vec<String>, declared: Option<Vec<String>>) -> ir::Program {
+    let mut program = base();
+    let payload = add_type(&mut program, "Payload", TypeKind::Struct { sealed: false, must_consume: false,
+        fields: vec![ir::Field { name: "value".to_string(), ty: ir::I64 }], copy: true,
+    });
+    let receiver = add_type(&mut program, "PayloadRef", TypeKind::Ref { inner: payload, mutable: false });
+    let signature = add_type(&mut program, "Callback", TypeKind::Function {
+        params: Vec::new(), result: ir::I64, authority: authority.clone(),
+    });
+    let reference = add_type(&mut program, "CallbackRef", TypeKind::Ref { inner: signature, mutable: false });
+    assert_eq!(payload, 7usize); assert_eq!(receiver, 8usize);
+    assert_eq!(signature, 9usize); assert_eq!(reference, 10usize);
+    let mut target = function("read", 1, ir::I64, vec![local("self", receiver), local("answer", ir::I64)],
+        vec![Op::Read { dst: 1, place: Place { local: 0, projections: vec![Projection::Deref, Projection::Field(0)] }, moving: false },
+            Op::Drop { place: Place::local(0) }, Op::Return { src: 1 }]);
+    target.authority = match declared { Some(operations) => Some(bound(operations)), None => None };
+    program.functions.push(target);
+    let mut ops = vec![Op::Int { dst: 0, value: 42 }, Op::Struct { dst: 1, fields: vec![0usize] },
+        Op::Borrow { dst: 2, place: Place::local(1), mutable: false },
+        Op::Bind { dst: 3, function: 0, environment: 2 }];
+    if invoke { ops.push(Op::Invoke { dst: 4, callee: 3, args: Vec::new() }); }
+    else {
+        ops.push(Op::Drop { place: Place::local(3) });
+        ops.push(Op::Int { dst: 4, value: 42 });
+    }
+    ops.push(Op::Drop { place: Place::local(1) }); ops.push(Op::Return { src: 4 });
+    let mut probe = function("probe", 0, ir::I64, vec![local("number", ir::I64), local("payload", payload),
+        local("receiver", receiver), local("callback", reference), local("answer", ir::I64)], ops);
+    probe.authority = Some(bound(if invoke { authority } else { Vec::new() }));
+    program.functions.push(probe);
+    program
+}
+fn dynamic(invoke: bool, authority: Vec<String>, declared: Option<Vec<String>>) -> ir::Program {
+    let mut program = callable(invoke, authority.clone(), declared);
+    program.types[9] = ir::Type { seal_members: None, name: "Value".to_string(), kind: TypeKind::Dyn {
+        slots: vec![ir::DynSlot { requires: Vec::new(), ensures: Vec::new(), name: "value".to_string(), mutable: false, params: Vec::new(),
+            result: ir::I64, return_source: None, authority }], drop_authority: Vec::new(),
+    } };
+    program.types[10].name = "ValueRef".to_string();
+    program.dyn_witnesses.push(ir::DynWitness { interface: 9, payload: 7, methods: vec![0usize], drop: None, owned: false });
+    program.functions[1].body[3].op = Op::DynBind { dst: 3, witness: 0, source: 2 };
+    if invoke { program.functions[1].body[4].op = Op::DynCall { dst: 4, callee: 3, slot: 0, args: Vec::new() }; }
+    program
+}
+fn effect_row(program: &ir::Program, function: &str) -> Vec<String> {
+    let checked = check::check_all(program.clone()).unwrap();
+    check::authority_summaries(&checked)[function_index(program, function)].clone()
+}
+fn interface_controls(out: &mut Stdout) {
+    for dyn_case in vec![false, true] {
+        let program = if dyn_case { dynamic(true, names("stdout_write"), Some(Vec::new())) }
+            else { callable(true, names("stdout_write"), Some(Vec::new())) };
+        accepted(&program, out); encoded(&program, out);
+        assert_eq!(effect_row(&program, "probe"), names("stdout_write"));
+        let mut edited = program.clone();
+        edited.functions[0].locals.push(local("unused", ir::I64));
+        let mut body = vec![instruction(Op::Int { dst: 2, value: 17 }), instruction(Op::Drop { place: Place::local(2) })];
+        body.extend_from_slice(&edited.functions[0].body);
+        edited.functions[0].body = body;
+        accepted(&edited, out);
+        assert_eq!(effect_row(&edited, "probe"), effect_row(&program, "probe"));
+        // The wider interface stays charged after selecting a narrower target.
+        let mut bad_caller = program.clone();
+        bad_caller.functions[1].authority = Some(bound(Vec::new()));
+        let problem = refused(bad_caller, "E_AUTHORITY", out);
+        assert_eq!(problem.line, 7usize); assert_eq!(problem.column, 3usize);
+        assert!(problem.message.contains("contract at 19:5"));
+        assert!(problem.message.contains("stdout_write"));
+        // Constructing a descriptor performs no target operation.
+        let construction = if dyn_case { dynamic(false, names("stdout_write"), Some(names("stdout_write"))) }
+            else { callable(false, names("stdout_write"), Some(names("stdout_write"))) };
+        accepted(&construction, out);
+        assert!(effect_row(&construction, "probe").is_empty());
+        let empty = if dyn_case { dynamic(true, Vec::new(), None) } else { callable(true, Vec::new(), None) };
+        accepted(&empty, out);
+        // An unused wider declaration cannot enter an empty interface.
+        let narrow = if dyn_case { dynamic(false, Vec::new(), Some(names("stdout_write"))) }
+            else { callable(false, Vec::new(), Some(names("stdout_write"))) };
+        refused(narrow.clone(), "E_CAPABILITY", out);
+        let mut unused = narrow;
+        unused.functions[1].name = "unused_builder".to_string();
+        unused.functions.push(constant("probe"));
+        refused(unused, "E_CAPABILITY", out);
+    }
+}
+fn canonical_controls(out: &mut Stdout) {
+    for surface in 0usize..4usize {
+        for variant in 0usize..3usize {
+            let operations = match variant {
+                0 => names("stdout_write,stdout_write"),
+                1 => names("stdout_write,file_close"),
+                _ => names("not_a_host_operation"),
+            };
+            let mut program = if surface == 0 { callable(false, Vec::new(), None) }
+                else if surface == 3 { dynamic(false, names("file_close,stdout_write"), None) }
+                else { dynamic(false, Vec::new(), None) };
+            match surface {
+                0 => { let TypeKind::Function { authority, .. } = &mut program.types[9].kind else { unreachable!() }; *authority = operations; }
+                1 => { let TypeKind::Dyn { slots, .. } = &mut program.types[9].kind else { unreachable!() }; slots[0].authority = operations; }
+                2 => { let TypeKind::Dyn { drop_authority, .. } = &mut program.types[9].kind else { unreachable!() }; *drop_authority = operations; }
+                _ => program.functions[0].authority = Some(bound(operations)),
+            }
+            refused(program.clone(), "E_AUTHORITY", out);
+            refused(ir_binary::read(&ir_binary::write(&program)).unwrap(), "E_AUTHORITY", out);
+            // Text is a set spelling: known duplicates/order normalize there,
+            // while binary decoding grants no normalization or admission.
+            let normalized = ir_text::read(&ir_text::write(&program)).unwrap();
+            if variant == 2usize { refused(normalized, "E_AUTHORITY", out); }
+            else {
+                let expected = if variant == 0usize { names("stdout_write") }
+                    else { names("file_close,stdout_write") };
+                let actual = match surface {
+                    0 => { let TypeKind::Function { authority, .. } = &normalized.types[9].kind else { unreachable!() }; authority.clone() }
+                    1 => { let TypeKind::Dyn { slots, .. } = &normalized.types[9].kind else { unreachable!() }; slots[0].authority.clone() }
+                    2 => { let TypeKind::Dyn { drop_authority, .. } = &normalized.types[9].kind else { unreachable!() }; drop_authority.clone() }
+                    _ => normalized.functions[0].authority.as_ref().unwrap().operations.clone(),
+                };
+                assert_eq!(actual, expected);
+                accepted(&normalized, out);
+            }
+        }
+    }
+}
+fn broad_then_narrow(out: &mut Stdout) {
+    let mut program = callable(false, names("stdout_write"), Some(names("stdout_write")));
+    let signature = add_type(&mut program, "NarrowCallback", TypeKind::Function {
+        authority: Vec::new(), params: Vec::new(), result: ir::I64,
+    });
+    let reference = add_type(&mut program, "NarrowCallbackRef", TypeKind::Ref { inner: signature, mutable: false });
+    let mut narrow = program.functions[1].clone();
+    narrow.name = "unused_narrow".to_string(); narrow.locals[3].ty = reference;
+    program.functions.push(narrow);
+    refused(program, "E_CAPABILITY", out);
+    let mut program = dynamic(false, names("stdout_write"), Some(names("stdout_write")));
+    let mut kind = program.types[9].kind.clone();
+    {
+        let TypeKind::Dyn { slots, .. } = &mut kind else { unreachable!() };
+        slots[0].authority.clear();
+    }
+    let narrow = add_type(&mut program, "NarrowValue", kind);
+    program.dyn_witnesses.push(ir::DynWitness { interface: narrow, payload: 7,
+        methods: vec![0usize], drop: None, owned: false });
+    refused(program, "E_CAPABILITY", out);
+}
+fn payload_program(nested: bool, owned: bool, allowed: Vec<String>, custom: Vec<String>) -> ir::Program {
+    let mut program = base();
+    let resource = if nested {
+        let interface = add_type(&mut program, "Inner", TypeKind::Dyn {
+            slots: Vec::new(), drop_authority: names("file_close"),
+        });
+        add_type(&mut program, "InnerBox", TypeKind::Box { inner: interface })
+    } else { add_type(&mut program, "File", TypeKind::File) };
+    let payload = add_type(&mut program, "Payload", TypeKind::Struct { sealed: false, must_consume: false,
+        fields: vec![ir::Field { name: "number".to_string(), ty: ir::I64 },
+            ir::Field { name: "resource".to_string(), ty: resource }], copy: false,
+    });
+    let shared = add_type(&mut program, "PayloadRef", TypeKind::Ref { inner: payload, mutable: false });
+    let exclusive = add_type(&mut program, "PayloadMut", TypeKind::Ref { inner: payload, mutable: true });
+    let interface = add_type(&mut program, "Outer", TypeKind::Dyn {
+        slots: vec![ir::DynSlot { requires: Vec::new(), ensures: Vec::new(), name: "value".to_string(), mutable: false, params: Vec::new(),
+            result: ir::I64, return_source: None, authority: Vec::new() }], drop_authority: allowed,
+    });
+    program.functions.push(function("read", 1, ir::I64, vec![local("self", shared), local("answer", ir::I64)],
+        vec![Op::Read { dst: 1, place: Place { local: 0, projections: vec![Projection::Deref, Projection::Field(0)] }, moving: false },
+            Op::Drop { place: Place::local(0) }, Op::Return { src: 1 }]));
+    let mut drop = function("drop_payload", 1, ir::UNIT, vec![local("self", exclusive), local("done", ir::UNIT)],
+        vec![Op::Drop { place: Place::local(0) }, Op::Unit { dst: 1 }, Op::Return { src: 1 }]);
+    drop.authority = Some(bound(custom));
+    program.functions.push(drop); program.functions.push(constant("probe"));
+    program.destructors.push((payload, 1usize));
+    program.dyn_witnesses.push(ir::DynWitness { interface, payload, methods: vec![0usize], drop: Some(1usize), owned });
+    program
+}
+fn owned_controls(out: &mut Stdout) {
+    for nested in vec![false, true] {
+        let program = payload_program(nested, true, names("file_close,stdout_write"), names("stdout_write"));
+        accepted(&program, out); encoded(&program, out);
+        let narrow_structural = payload_program(nested, true, names("stdout_write"), names("stdout_write"));
+        refused(narrow_structural, "E_CAPABILITY", out);
+        let narrow_custom = payload_program(nested, true, names("file_close"), names("stdout_write"));
+        refused(narrow_custom, "E_CAPABILITY", out);
+        // Borrowing owns neither the concrete File nor a nested erased owner.
+        let borrowed = payload_program(nested, false, Vec::new(), names("stdout_write"));
+        accepted(&borrowed, out);
+        let mut forged = program.clone(); forged.dyn_witnesses[0].drop = None;
+        refused(forged, "E_DYN", out);
+        let mut forged = program.clone();
+        let mut other = forged.functions[1].clone(); other.name = "other_drop".to_string();
+        let index = forged.functions.len(); forged.functions.push(other);
+        forged.dyn_witnesses[0].drop = Some(index);
+        refused(forged, "E_DYN", out);
+    }
+    let mut forged = dynamic(true, Vec::new(), None);
+    forged.dyn_witnesses[0].owned = true;
+    refused(forged, "E_DYN", out);
+    let owned = ir_text::read(include_str!("owned.vvair")).unwrap();
+    accepted(&owned, out);
+    let mut forged = owned;
+    forged.dyn_witnesses[0].owned = false;
+    refused(forged, "E_DYN", out);
+}
+fn dishonest_direct_callee(out: &mut Stdout) {
+    let mut program = callable(false, names("file_close"), Some(Vec::new()));
+    let file = add_type(&mut program, "File", TypeKind::File);
+    program.types[9].kind = TypeKind::Function { authority: names("file_close"), params: vec![file], result: ir::UNIT };
+    program.functions[0] = function("forward_close", 2, ir::UNIT,
+        vec![local("environment", 8), local("file", file), local("done", ir::UNIT)],
+        vec![Op::Drop { place: Place::local(0) }, Op::Call { dst: 2, function: 2, args: vec![1usize] }, Op::Return { src: 2 }]);
+    program.functions[0].authority = Some(bound(Vec::new()));
+    let mut hidden = function("hidden_close", 1, ir::UNIT,
+        vec![local("file", file), local("done", ir::UNIT)],
+        vec![Op::Drop { place: Place::local(0) }, Op::Unit { dst: 1 }, Op::Return { src: 1 }]);
+    hidden.authority = Some(bound(Vec::new()));
+    program.functions.push(hidden);
+    refused(program.clone(), "E_AUTHORITY", out);
+    // Honest leaf and forwarding contracts admit construction without running
+    // file cleanup, while the independent model validates both bodies.
+    program.functions[0].authority = Some(bound(names("file_close")));
+    program.functions[2].authority = Some(bound(names("file_close")));
+    accepted(&program, out);
+}
+fn imports(interface: &Interface) -> Import {
+    let mut types = Vec::new(); let mut functions = Vec::new();
+    for index in 0usize..interface.program().types.len() { types.push((index, index)); }
+    for index in 0usize..interface.program().functions.len() { functions.push((index, index)); }
+    Import { interface: interface.clone(), types, functions }
+}
+fn provider() -> ir::Program {
+    let mut program = base();
+    let interface = add_type(&mut program, "Value", TypeKind::Dyn {
+        slots: vec![ir::DynSlot { requires: Vec::new(), ensures: Vec::new(), name: "value".to_string(), mutable: false, params: Vec::new(),
+            result: ir::I64, return_source: None, authority: names("stdout_write") }],
+        drop_authority: names("file_close"),
+    });
+    let shared = add_type(&mut program, "ValueRef", TypeKind::Ref { inner: interface, mutable: false });
+    let owned = add_type(&mut program, "ValueBox", TypeKind::Box { inner: interface });
+    let signature = add_type(&mut program, "Callback", TypeKind::Function {
+        params: Vec::new(), result: ir::I64, authority: names("stdout_write"),
+    });
+    let callback = add_type(&mut program, "CallbackRef", TypeKind::Ref { inner: signature, mutable: false });
+    let mut dispatch = function("provider::dispatch", 1, ir::I64, vec![local("object", shared), local("answer", ir::I64)],
+        vec![Op::DynCall { dst: 1, callee: 0, slot: 0, args: Vec::new() }, Op::Return { src: 1 }]);
+    dispatch.authority = Some(bound(names("stdout_write")));
+    let mut destroy = function("provider::destroy", 1, ir::UNIT, vec![local("object", owned), local("done", ir::UNIT)],
+        vec![Op::Drop { place: Place::local(0) }, Op::Unit { dst: 1 }, Op::Return { src: 1 }]);
+    destroy.authority = Some(bound(names("file_close")));
+    let mut invoke = function("provider::invoke", 1, ir::I64, vec![local("callback", callback), local("answer", ir::I64)],
+        vec![Op::Invoke { dst: 1, callee: 0, args: Vec::new() }, Op::Return { src: 1 }]);
+    invoke.authority = Some(bound(names("stdout_write")));
+    program.functions.push(dispatch); program.functions.push(destroy); program.functions.push(invoke);
+    program
+}
+fn add_consumer(program: &mut ir::Program) {
+    let dispatch = function_index(program, "provider::dispatch");
+    let receiver = program.functions[dispatch].locals[0].ty;
+    let mut forward = function("app::forward", 1, ir::I64, vec![local("object", receiver), local("answer", ir::I64)],
+        vec![Op::Call { dst: 1, function: dispatch, args: vec![0usize] }, Op::Return { src: 1 }]);
+    forward.authority = Some(bound(names("stdout_write")));
+    program.functions.push(forward);
+}
+fn unit_controls(out: &mut Stdout) {
+    let original = provider();
+    let mut whole = original.clone(); add_consumer(&mut whole);
+    let checked = check::check_all(whole.clone()).unwrap();
+    let summaries = check::authority_summaries(&checked);
+    let no_imports: Vec<Import> = Vec::new();
+    let unit = units::check_unit("provider", "provider-input", original, &no_imports).unwrap();
+    let producer = [7u8; 32]; let secret = [9u8; 32];
+    let produced = unit.interface();
+    let envelope = produced.seal(&producer, &secret);
+    let interface = produced.authenticate(&producer, &secret, "provider", "provider-input",
+        produced.dependencies(), &envelope).unwrap();
+    assert_eq!(interface.encode(), produced.encode());
+    let mut corrupt = envelope.clone();
+    let needle: &[u8] = b"file_close";
+    let mut at = None;
+    for index in 0usize..corrupt.len() - needle.len() + 1usize {
+        if &corrupt[index..index + needle.len()] == needle { at = Some(index); }
+    }
+    corrupt[at.unwrap()] ^= 1u8;
+    assert!(produced.authenticate(&producer, &secret, "provider", "provider-input",
+        produced.dependencies(), &corrupt).is_none());
+    assert!(produced.authenticate(&producer, &secret, "provider", "provider-input",
+        produced.dependencies(), &produced.encode()).is_none());
+    let mut candidate = interface.program().clone(); add_consumer(&mut candidate);
+    let admitted = units::check_unit("app", "app-input", candidate.clone(), &[imports(&interface)]).unwrap();
+    for (index, function) in whole.functions.iter().enumerate() {
+        let export = function_index(admitted.interface().program(), &function.name);
+        let exported = &admitted.interface().program().functions[export];
+        assert_eq!(check::authority_fact(function, &summaries[index]),
+            check::authority_fact(exported, admitted.interface().effects(export)));
+    }
+    // A consumer with no concrete witnesses still owes the promised drop set.
+    let destroy = function_index(&whole, "provider::destroy");
+    assert_eq!(summaries[destroy], names("file_close"));
+    for variant in 0usize..6usize {
+        let mut forged = candidate.clone();
+        for index in 0usize..forged.types.len() {
+            match &mut forged.types[index].kind {
+                TypeKind::Function { authority, .. } if variant < 2usize => {
+                    *authority = if variant == 0usize { Vec::new() } else { names("stderr_write,stdout_write") };
+                }
+                TypeKind::Dyn { slots, drop_authority } if variant >= 2usize => {
+                    if variant == 2usize { slots[0].authority.clear(); }
+                    if variant == 3usize { slots[0].authority = names("stderr_write,stdout_write"); }
+                    if variant == 4usize { drop_authority.clear(); }
+                    if variant == 5usize { *drop_authority = names("file_close,stdout_write"); }
+                }
+                _ => {}
+            }
+        }
+        match units::check_unit("app", "tampered-input", forged, &[imports(&interface)]) {
+            Ok(_) => panic!("tampered interface contract was authenticated"),
+            Err(problems) => {
+                if problems[0].code != "E_UNIT" {
+                    out.write(format!("unexpected unit refusal: {} {}\n", problems[0].code, problems[0].message).as_bytes());
+                    panic!("wrong unit tamper diagnostic");
+                }
+            }
+        }
+    }
+    let consumer = function_index(&candidate, "app::forward");
+    candidate.functions[consumer].authority = Some(bound(Vec::new()));
+    match units::check_unit("app", "narrow-input", candidate, &[imports(&interface)]) {
+        Ok(_) => panic!("bounded unit caller hid an imported promise"),
+        Err(problems) => {
+            assert_eq!(problems[0].code, "E_AUTHORITY");
+            assert!(problems[0].message.contains("authenticated import; declared ceiling"));
+        }
+    }
+}
+pub fn main(mut out: Stdout) {
+    interface_controls(&mut out);
+    canonical_controls(&mut out);
+    broad_then_narrow(&mut out);
+    owned_controls(&mut out);
+    dishonest_direct_callee(&mut out);
+    unit_controls(&mut out);
+    out.write(b"trait-authority-core: passed\n");
+}

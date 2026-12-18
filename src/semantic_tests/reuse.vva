@@ -1,0 +1,302 @@
+//! Content identities, authenticated proof reuse, and untrusted entry attacks.
+use crate::{check, ir, ir_text, reuse};
+
+fn hex(bytes: &[u8]) -> String {
+    let alphabet = b"0123456789abcdef";
+    let mut result = String::new();
+    for byte in bytes {
+        result.push(alphabet[(*byte >> 4u8) as usize] as char);
+        result.push(alphabet[(*byte & 15u8) as usize] as char);
+    }
+    result
+}
+fn small() -> ir::Program {
+    let mut functions = Vec::new();
+    for index in 0..2 {
+        functions.push(ir::Function { requires: Vec::new(), ensures: Vec::new(), authority: None,
+            file: 0, name: if index == 0 { "probe".to_string() } else { "other".to_string() },
+            params: 0, result: ir::I64, return_source: None, test: false,
+            locals: vec![ir::Local { name: "value".to_string(), ty: ir::I64, mutable: false }],
+            body: vec![
+                ir::Instruction { file: None, line: 2 + index * 3, column: 3, op: ir::Op::Int { dst: 0, value: index as i64 } },
+                ir::Instruction { file: None, line: 3 + index * 3, column: 3, op: ir::Op::Return { src: 0 } },
+            ],
+        });
+    }
+    ir::Program { sources: vec!["reuse-fixture.vva".to_string()], types: ir::primitives(), functions, dyn_witnesses: Vec::new(), destructors: Vec::new() }
+}
+fn records() -> reuse::Records { reuse::Records::new(&[0x11u8; 32], &[0x22u8; 32]) }
+fn replay(previous: &reuse::Records) -> reuse::Records {
+    let mut records = records();
+    for pending in previous.pending() {
+        assert!(records.load(&pending.namespace, &pending.key, &pending.bytes));
+    }
+    records
+}
+fn hmac_standard_vectors() {
+    assert_eq!(
+        hex(&reuse::hmac(&[0x0bu8; 20], b"Hi There")),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    );
+    assert_eq!(
+        hex(&reuse::hmac(b"Jefe", b"what do ya want for nothing?")),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    );
+    assert_eq!(
+        hex(&reuse::hmac(&vec![0xaau8; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+    );
+}
+fn authentication_binds_every_input_and_rejects_damage() {
+    let producer = [0x11u8; 32];
+    let secret = [0x22u8; 32];
+    let payload: &[u8] = b"native bytes or a checked verdict";
+    let encoded = reuse::seal(&producer, &secret, "native-linux-x86_64-default", "input-closure", payload);
+    assert_eq!(
+        reuse::authenticate(&producer, &secret, "native-linux-x86_64-default", "input-closure", &encoded),
+        Some(payload.to_vec()),
+    );
+    assert!(reuse::authenticate(&[0x12u8; 32], &secret, "native-linux-x86_64-default", "input-closure", &encoded).is_none());
+    assert!(reuse::authenticate(&producer, &[0x23u8; 32], "native-linux-x86_64-default", "input-closure", &encoded).is_none());
+    assert!(reuse::authenticate(&producer, &secret, "check", "input-closure", &encoded).is_none());
+    assert!(reuse::authenticate(&producer, &secret, "native-another-target-default", "input-closure", &encoded).is_none());
+    assert!(reuse::authenticate(&producer, &secret, "native-linux-x86_64-profile", "input-closure", &encoded).is_none());
+    assert!(reuse::authenticate(&producer, &secret, "native-linux-x86_64-default", "different-input", &encoded).is_none());
+    for end in 0..encoded.len() {
+        assert!(reuse::authenticate(&producer, &secret, "native-linux-x86_64-default", "input-closure", &encoded[..end]).is_none());
+    }
+    for index in 0..encoded.len() {
+        let mut changed = encoded.clone();
+        changed[index] ^= 1u8;
+        assert!(reuse::authenticate(&producer, &secret, "native-linux-x86_64-default", "input-closure", &changed).is_none());
+    }
+    let mut appended = encoded.clone();
+    appended.push(0u8);
+    assert!(reuse::authenticate(&producer, &secret, "native-linux-x86_64-default", "input-closure", &appended).is_none());
+    let mut hostile_length = encoded.clone();
+    for index in 18..26 { hostile_length[index] = 255u8; }
+    assert!(reuse::authenticate(&producer, &secret, "native-linux-x86_64-default", "input-closure", &hostile_length).is_none());
+    assert!(reuse::seal(&producer, &[1u8; 31], "check", "input", b"ok").is_empty());
+    assert!(reuse::authenticate(&producer, &[1u8; 31], "check", "input", &encoded).is_none());
+}
+fn authenticated_roots_bind_the_owned_snapshot() {
+    let producer = [0x11u8; 32];
+    let secret = [0x22u8; 32];
+    let payload: &[u8] = b"the exact owned snapshot authenticated by this root";
+    let encoded = reuse::seal(&producer, &secret, "test", "key", payload);
+    let header = reuse::header_size();
+    assert_eq!(reuse::payload_length(&encoded[..header]), Some(payload.len()));
+    assert!(reuse::payload_length(&encoded[..header - 1]).is_none());
+    assert!(reuse::payload_length(&encoded[..header + 1]).is_none());
+    let root = reuse::AuthenticatedRoot::new(&producer, &secret, "test", "key", &encoded[..header]).unwrap();
+    assert_eq!(root.length(), payload.len());
+    assert_eq!(root.verify(payload.to_vec()).unwrap().into_bytes(), payload.to_vec());
+    for end in 0usize..header {
+        assert!(reuse::AuthenticatedRoot::new(&producer, &secret, "test", "key", &encoded[..end]).is_none());
+    }
+    for index in 0usize..header {
+        let mut changed = encoded[..header].to_vec();
+        changed[index] ^= 1u8;
+        assert!(reuse::AuthenticatedRoot::new(&producer, &secret, "test", "key", &changed).is_none());
+    }
+    for count in 0usize..payload.len() {
+        let root = reuse::AuthenticatedRoot::new(&producer, &secret, "test", "key", &encoded[..header]).unwrap();
+        assert!(root.verify(payload[..count].to_vec()).is_none());
+    }
+    let mut swapped = payload.to_vec();
+    swapped[0] ^= 1u8;
+    let root = reuse::AuthenticatedRoot::new(&producer, &secret, "test", "key", &encoded[..header]).unwrap();
+    assert!(root.verify(swapped).is_none());
+    let mut appended = payload.to_vec();
+    appended.push(0u8);
+    let root = reuse::AuthenticatedRoot::new(&producer, &secret, "test", "key", &encoded[..header]).unwrap();
+    assert!(root.verify(appended).is_none());
+    assert!(reuse::AuthenticatedRoot::new(&producer, &secret, "test", "different", &encoded[..header]).is_none());
+    assert!(reuse::AuthenticatedRoot::new(&producer, &[0x23u8; 32], "test", "key", &encoded[..header]).is_none());
+    let empty = reuse::seal(&producer, &secret, "test", "empty", b"");
+    let root = reuse::AuthenticatedRoot::new(&producer, &secret, "test", "empty", &empty).unwrap();
+    assert!(root.verify(Vec::new()).unwrap().bytes().is_empty());
+}
+fn snapshot(producer: &[u8], secret: &[u8], namespace: &str, key: &str, encoded: &[u8]) -> reuse::VerifiedPayload {
+    let header = reuse::header_size();
+    reuse::AuthenticatedRoot::new(producer, secret, namespace, key, &encoded[..header])
+        .unwrap().verify(encoded[header..].to_vec()).unwrap()
+}
+fn identities_track_body_and_shared_contracts() {
+    let original = small();
+    let keys = reuse::Keys::new(&original);
+    let mut relocated = original.clone();
+    relocated.sources[0] = "relocated.vva".to_string();
+    assert_ne!(keys.graph(), reuse::Keys::new(&relocated).graph());
+    let text = ir_text::write(&original);
+    assert_eq!(text, ir_text::write(&ir_text::read(&text).unwrap()));
+    let mut changed = original.clone();
+    changed.functions[1].body[0].op = ir::Op::Int { dst: 0, value: 7 };
+    let body = reuse::Keys::new(&changed);
+    assert_eq!(keys.graph(), body.graph());
+    assert_eq!(keys.function(0), body.function(0));
+    assert!(keys.function(1) != body.function(1));
+    assert!(keys.program() != body.program());
+    changed = original.clone();
+    changed.functions[1].body[0].line += 1;
+    let location = reuse::Keys::new(&changed);
+    assert_eq!(keys.graph(), location.graph());
+    assert!(keys.function(1) != location.function(1));
+    changed = original.clone();
+    changed.functions[1].locals[0].name = "renamed".to_string();
+    let local = reuse::Keys::new(&changed);
+    assert_eq!(keys.graph(), local.graph());
+    assert!(keys.function(1) != local.function(1));
+    changed = original.clone();
+    changed.functions[1].result = ir::U64;
+    let signature = reuse::Keys::new(&changed);
+    assert!(keys.graph() != signature.graph());
+    assert!(keys.function(0) != signature.function(0));
+    changed = original.clone();
+    changed.functions[1].return_source = Some(ir::ReturnSource::Static);
+    assert!(keys.graph() != reuse::Keys::new(&changed).graph());
+    changed = original.clone();
+    changed.functions[1].return_source = Some(ir::ReturnSource::Leaves(Vec::new()));
+    assert!(keys.graph() != reuse::Keys::new(&changed).graph());
+    changed = original.clone();
+    changed.types[ir::I64].name = "other spelling".to_string();
+    assert!(keys.graph() != reuse::Keys::new(&changed).graph());
+    changed = original.clone();
+    changed.destructors.push((ir::I64, 1usize));
+    assert!(keys.graph() != reuse::Keys::new(&changed).graph());
+    changed = original.clone();
+    changed.functions = vec![original.functions[1].clone(), original.functions[0].clone()];
+    assert!(keys.graph() != reuse::Keys::new(&changed).graph());
+}
+fn cached_verdicts_reuse_only_unchanged_bodies() {
+    let original = small();
+    let prepared = reuse::Prepared::new(original.clone());
+    let mut cold = records();
+    let first = check::check_all_cached(prepared, &mut cold).unwrap();
+    assert_eq!(first.program(), &original);
+    assert_eq!(cold.hits, 0usize);
+    assert_eq!(cold.misses, 0usize);
+    assert_eq!(cold.writes, 0usize);
+    let prepared = reuse::Prepared::new(original.clone());
+    for key in prepared.keys().all() { cold.put("check", key, b"ok"); }
+    let mut warm = replay(&cold);
+    let second = check::check_all_cached(prepared, &mut warm).unwrap();
+    assert_eq!(second.program(), first.program());
+    assert_eq!(second.keys().unwrap().program(), first.keys().unwrap().program());
+    assert_eq!(warm.hits, 0usize);
+    assert_eq!(warm.misses, 0usize);
+    assert_eq!(warm.writes, 0usize);
+    // Both a changed, out-of-range return and a live but uninitialized
+    // return have structurally valid shared graphs. Preseed every EXACT key.
+    for variant in 0usize..2usize {
+        let mut changed = original.clone();
+        if variant == 0usize { changed.functions[1].body[1].op = ir::Op::Return { src: 10 }; }
+        else { changed.functions[1].body.remove(0usize); }
+        let expected = check::check_all(changed.clone()).err().unwrap();
+        let prepared = reuse::Prepared::new(changed.clone());
+        let mut seeded = records();
+        for key in prepared.keys().all() { seeded.put("check", key, b"ok"); }
+        let mut loaded = replay(&seeded);
+        assert_eq!(check::check_all_cached(prepared, &mut loaded).err().unwrap(), expected);
+        assert_eq!(loaded.hits, 0usize);
+        assert_eq!(loaded.misses, 0usize);
+        let prepared = reuse::Prepared::new(changed);
+        assert_eq!(check::recheck_all_cached(first.checked(), prepared, &mut loaded).err().unwrap(), expected);
+        assert_eq!(loaded.hits, 0usize);
+    }
+}
+fn shared_shape_is_checked_before_any_body_reuse() {
+    let mut malformed = small();
+    malformed.functions[0].params = 2;
+    let expected = check::check_all(malformed.clone()).err().unwrap();
+    let prepared = reuse::Prepared::new(malformed);
+    let mut known = records();
+    for key in prepared.keys().all() { known.put("check", key, b"ok"); }
+    let actual = check::check_all_cached(prepared, &mut known).err().unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(known.hits, 0usize);
+    assert_eq!(known.misses, 0usize);
+}
+fn malformed_payloads_and_other_domains_do_not_admit_bodies() {
+    let mut original = small();
+    original.functions[0].body[1].op = ir::Op::Return { src: 4 };
+    let expected = check::check_all(original.clone()).err().unwrap();
+    let prepared = reuse::Prepared::new(original);
+    let mut known = records();
+    known.put("check", prepared.keys().function(0), b"not a successful verdict");
+    known.put("native", prepared.keys().function(0), b"ok");
+    let actual = check::check_all_cached(prepared, &mut known).err().unwrap();
+    assert_eq!(actual, expected);
+    let mut empty = reuse::Records::disabled();
+    empty.put("check", "anything", b"ok");
+    assert!(empty.get("check", "anything").is_none());
+    assert!(!empty.load("check", "anything", b"forged"));
+    assert!(empty.pending().is_empty());
+    assert_eq!(empty.writes, 0usize);
+    let mut damaged = records();
+    assert!(!damaged.load("check", "anything", b"forged"));
+    assert_eq!(damaged.rejected, 1usize);
+    assert!(damaged.get("check", "anything").is_none());
+}
+fn authenticated_packs_bind_the_graph_and_reuse_changed_bodies() {
+    let producer = [0x11u8; 32]; let secret = [0x22u8; 32];
+    let program = small(); let prepared = reuse::Prepared::new(program.clone());
+    let group = prepared.keys().graph().to_string();
+    let mut cold = reuse::Records::packed(&producer, &secret, "check", &group);
+    assert!(check::check_all_cached(reuse::Prepared::new(program.clone()), &mut cold).is_ok());
+    for key in prepared.keys().all() { cold.put("check", key, b"ok"); }
+    assert_eq!(cold.writes, 2usize);
+    assert!(cold.pending().is_empty());
+    let pack = cold.sealed_pack().unwrap();
+    let mut warm = reuse::Records::packed(&producer, &secret, "check", &group);
+    assert!(warm.load_pack(&pack.bytes));
+    assert!(check::check_all_cached(reuse::Prepared::new(program.clone()), &mut warm).is_ok());
+    assert_eq!(warm.hits, 0usize); assert!(warm.sealed_pack().is_none());
+    for key in reuse::Keys::new(&program).all() { assert_eq!(warm.get("check", key).unwrap().as_slice(), b"ok"); }
+    let mut changed = program;
+    changed.functions[0].body[0].op = ir::Op::Int { dst: 0, value: 9 };
+    let prepared = reuse::Prepared::new(changed);
+    warm.put("check", prepared.keys().function(0usize), b"ok");
+    assert!(check::check_all_cached(prepared, &mut warm).is_ok());
+    assert_eq!(warm.writes, 1usize); assert!(warm.sealed_pack().is_some());
+    let mut wrong = reuse::Records::packed(&producer, &secret, "check", "other graph");
+    assert!(!wrong.load_pack(&pack.bytes));
+    let mut wrong = reuse::Records::packed(&producer, &secret, "native", &group);
+    assert!(!wrong.load_pack(&pack.bytes));
+    let mut verified = reuse::Records::packed(&producer, &secret, "check", &group);
+    assert!(verified.load_verified_pack(snapshot(&producer, &secret, "check", &group, &pack.bytes)));
+    assert!(check::check_all_cached(reuse::Prepared::new(small()), &mut verified).is_ok());
+    assert_eq!(verified.hits, 0usize);
+    for key in reuse::Keys::new(&small()).all() { assert_eq!(verified.get("check", key).unwrap().as_slice(), b"ok"); }
+    let mut wrong = reuse::Records::packed(&producer, &secret, "check", "other graph");
+    assert!(!wrong.load_verified_pack(snapshot(&producer, &secret, "check", &group, &pack.bytes)));
+    let mut wrong = reuse::Records::packed(&producer, &secret, "native", &group);
+    assert!(!wrong.load_verified_pack(snapshot(&producer, &secret, "check", &group, &pack.bytes)));
+    let mut wrong = reuse::Records::packed(&[0x12u8; 32], &secret, "check", &group);
+    assert!(!wrong.load_verified_pack(snapshot(&producer, &secret, "check", &group, &pack.bytes)));
+    let mut wrong = reuse::Records::packed(&producer, &[0x23u8; 32], "check", &group);
+    assert!(!wrong.load_verified_pack(snapshot(&producer, &secret, "check", &group, &pack.bytes)));
+    for end in 0..pack.bytes.len() {
+        let mut reader = reuse::Records::packed(&producer, &secret, "check", &group);
+        assert!(!reader.load_pack(&pack.bytes[..end]));
+    }
+    let mut damaged = pack.bytes.clone();
+    damaged[reuse::header_size() + 8] ^= 255u8;
+    assert!(!warm.load_pack(&damaged));
+    let mut payload = reuse::authenticate(&producer, &secret, "check", &group, &pack.bytes).unwrap();
+    for index in 8..16 { payload[index] = 255u8; }
+    let forged_count = reuse::seal(&producer, &secret, "check", &group, &payload);
+    assert!(!warm.load_pack(&forged_count));
+}
+pub fn run() -> usize {
+    hmac_standard_vectors();
+    authentication_binds_every_input_and_rejects_damage();
+    authenticated_roots_bind_the_owned_snapshot();
+    identities_track_body_and_shared_contracts();
+    cached_verdicts_reuse_only_unchanged_bodies();
+    shared_shape_is_checked_before_any_body_reuse();
+    malformed_payloads_and_other_domains_do_not_admit_bodies();
+    crate::native::cache_contracts();
+    authenticated_packs_bind_the_graph_and_reuse_changed_bodies();
+    9usize
+}

@@ -1,0 +1,684 @@
+//! In-process authored syntax for a single embedded file. Nothing here is
+//! loaded from disk or supplies an admission result. The existing lossless
+//! parser wire is used only inside a fixed local layout, with its stamp intact.
+//! An ordinary pack and its absolute key never enter this module.
+use super::*;
+
+pub(crate) struct Site {
+    pub(crate) key: Vec<u8>,
+    start: Stamp,
+    file: FileId,
+    bytes: usize,
+    // Oldest ancestor first. These are the only pre-existing module edges.
+    ancestors: Vec<ModuleId>,
+}
+
+// Require the ordinary authored-parser phase on both sides of the call.
+// Expansion, provider state, recovery and cross-file provenance are excluded.
+pub(crate) fn supported(p: &Program) -> bool {
+    !p.resolved && p.declarations.is_empty() && p.function_owners.is_empty()
+        && p.array_length_constants.is_empty() && p.for_patterns.is_empty()
+        && p.source_includes.is_empty()
+        && !p.macros_expanded && p.macro_input.is_none() && p.macro_inputs.is_empty()
+        && p.macro_aliases.is_empty() && p.macro_pattern_aliases.is_empty()
+        && p.pattern_exports.is_empty() && p.macro_captures.is_empty()
+        && p.macro_identifier_uses.is_empty() && p.macro_definitions.is_empty()
+        && p.macro_invocations.is_empty() && p.macro_expansions.is_empty()
+        && p.macro_parse_writes.is_empty() && p.macro_providers.is_empty()
+        && p.macro_use_modules.is_empty() && p.macro_pattern_bindings.is_empty()
+}
+
+// The caller selects the embedded mount. A path alone cannot select it.
+// The loader has already appended this file and mount, and owns discovery,
+// includes, module contents and diagnostics after the parser returns.
+pub(crate) fn site(p: &Program, text: &str, file: FileId, scope: ModuleId) -> Option<Site> {
+    let descriptor = p.files.get(file)?;
+    let loaded = p.loaded_modules.last()?;
+    if file + 1usize != p.files.len()
+        || descriptor.crate_root != 1usize || descriptor.byte_len != text.len()
+        || loaded.scope != scope || loaded.file != file || !descriptor.path.starts_with("$std/")
+        || !supported(p) || p.types.len() < 2usize
+        || !matches!(&p.types[0usize].kind, Type::Infer)
+        || !matches!(&p.types[1usize].kind, Type::Tuple(items) if items.is_empty()) {
+        return None;
+    }
+    let mut ancestors = Vec::new();
+    let mut at = scope;
+    loop {
+        let info = p.scopes.get(at)?;
+        if info.crate_root != 1usize { return None; }
+        ancestors.push(at);
+        let Some(parent) = info.parent else { break; };
+        if parent >= at { return None; }
+        at = parent;
+    }
+    if at != 1usize || p.scopes[at].path != "$std"
+        || p.scopes[0usize].crate_root != 0usize { return None; }
+    let mut chain = ancestors;
+    let mut ancestors = Vec::new();
+    while let Some(id) = chain.pop() { ancestors.push(id); }
+    let root = p.loaded_modules.iter().find(|m| m.scope == at)?;
+    if p.files.get(root.file)?.path != "$std/lib.vva" { return None; }
+    // Same executable, same immutable library. Bind the actual selected bytes
+    // too. No user file ID, declaration count or scope number enters the key.
+    let mut key = b"F1a-local-1"[..].to_vec();
+    put_bool(&mut key, &p.configuration.debug_assertions);
+    put_bool(&mut key, &p.configuration.doc);
+    put_bool(&mut key, &p.configuration.doctest);
+    put_bool(&mut key, &p.core_prelude(scope));
+    put_bool(&mut key, &p.core_prelude(0usize));
+    put_string(&mut key, &descriptor.path);
+    put_string(&mut key, &loaded.alternate);
+    put_usize(&mut key, &ancestors.len());
+    for ancestor in &ancestors { put_string(&mut key, &p.scopes[*ancestor].path); }
+    put_vec_u8(&mut key, text.as_bytes());
+    Some(Site { key, start: Stamp::new(p), file, bytes: text.len(), ancestors })
+}
+
+// Type 0 (inference) and 1 (unit) are shared parser slots. They are copied
+// only as a scratch prefix, never encoded or appended. Scope 0 of the scratch
+// layout names the library root, followed by the path to the current mount.
+fn scratch(p: &Program, site: &Site) -> Program {
+    let mut local = Program::default();
+    local.types = p.types[..2usize].to_vec();
+    let mut parent = None;
+    for id in &site.ancestors {
+        let index = local.scopes.len();
+        local.scopes.push(ModuleScope {
+            parent, path: p.scopes[*id].path.clone(), crate_root: 0usize,
+        });
+        parent = Some(index);
+    }
+    local
+}
+
+#[derive(Clone, Copy)]
+struct Arena {
+    start: usize,
+    end: usize,
+    base: usize,
+}
+impl Arena {
+    fn get(&self, old: usize) -> Option<usize> {
+        if old >= self.end { return None; }
+        self.base.checked_add(old.checked_sub(self.start)?)
+    }
+    fn id(&self, id: &mut usize) -> Option<()> {
+        *id = self.get(*id)?;
+        Some(())
+    }
+    fn optional(&self, id: &mut Option<usize>) -> Option<()> {
+        if let Some(value) = id { self.id(value)?; }
+        Some(())
+    }
+    fn list(&self, ids: &mut [usize]) -> Option<()> {
+        for i in 0usize..ids.len() { self.id(&mut ids[i])?; }
+        Some(())
+    }
+}
+
+struct Relocation {
+    generated: Vec<(String, String)>,
+    file: (FileId, FileId),
+    bytes: usize,
+    ancestors: Vec<(ModuleId, ModuleId)>,
+    scopes: Arena,
+    types: Arena,
+    exprs: Arena,
+    patterns: Arena,
+    blocks: Arena,
+    functions: Arena,
+    structs: Arena,
+    enums: Arena,
+    traits: Arena,
+    impls: Arena,
+    uses: Arena,
+    modules: Arena,
+    aliases: Arena,
+    constants: Arena,
+}
+
+impl Relocation {
+    fn new(site: &Site, local: Stamp, end: Stamp, encoding: bool) -> Self {
+        let (start, base) = if encoding { (site.start, local) } else { (local, site.start) };
+        let mut ancestors = Vec::new();
+        for (index, id) in site.ancestors.iter().enumerate() {
+            ancestors.push(if encoding { (*id, index) } else { (index, *id) });
+        }
+        Self {
+            generated: Vec::new(),
+            file: if encoding { (site.file, 0usize) } else { (0usize, site.file) },
+            bytes: site.bytes, ancestors,
+            scopes: Arena { start: start.scopes, end: end.scopes, base: base.scopes },
+            types: Arena { start: start.types, end: end.types, base: base.types },
+            exprs: Arena { start: start.exprs, end: end.exprs, base: base.exprs },
+            patterns: Arena { start: start.patterns, end: end.patterns, base: base.patterns },
+            blocks: Arena { start: start.blocks, end: end.blocks, base: base.blocks },
+            functions: Arena { start: start.functions, end: end.functions, base: base.functions },
+            structs: Arena { start: start.structs, end: end.structs, base: base.structs },
+            enums: Arena { start: start.enums, end: end.enums, base: base.enums },
+            traits: Arena { start: start.traits, end: end.traits, base: base.traits },
+            impls: Arena { start: start.impls, end: end.impls, base: base.impls },
+            uses: Arena { start: start.uses, end: end.uses, base: base.uses },
+            modules: Arena { start: start.modules, end: end.modules, base: base.modules },
+            aliases: Arena { start: start.aliases, end: end.aliases, base: base.aliases },
+            constants: Arena { start: start.constants, end: end.constants, base: base.constants },
+        }
+    }
+    fn span(&self, span: &mut Span) -> Option<()> {
+        if span.file != self.file.0 || span.start > span.end || span.end > self.bytes { return None; }
+        span.file = self.file.1;
+        Some(())
+    }
+    fn scope(&self, id: &mut ModuleId) -> Option<()> {
+        if *id >= self.scopes.start { return self.scopes.id(id); }
+        for (before, after) in &self.ancestors {
+            if *id == *before { *id = *after; return Some(()); }
+        }
+        None
+    }
+    fn visibility(&self, value: &mut Visibility) -> Option<()> {
+        if let Visibility::Restricted(scope) = value { self.scope(scope)?; }
+        Some(())
+    }
+    fn ty(&self, id: &mut TypeId) -> Option<()> {
+        if *id < 2usize { return Some(()); }
+        self.types.id(id)
+    }
+    fn type_option(&self, id: &mut Option<TypeId>) -> Option<()> {
+        if let Some(value) = id { self.ty(value)?; }
+        Some(())
+    }
+    fn type_list(&self, ids: &mut [TypeId]) -> Option<()> {
+        for i in 0usize..ids.len() { self.ty(&mut ids[i])?; }
+        Some(())
+    }
+    // The ordinary parser takes these identities from the position of a
+    // newly produced type or expression. Recreate both spellings from that
+    // row, then use the same pair for the associated generic or pattern.
+    fn producer(&mut self, index: usize, name: &str, ty: bool) -> Option<()> {
+        let (prefix, arena) = if ty { ("$impl:", self.types) } else { ("$let_else", self.exprs) };
+        if !name.starts_with(prefix) { return Some(()); }
+        let old = arena.start.checked_add(index)?;
+        let from = format!("{prefix}{old}");
+        if name != from.as_str() { return None; }
+        self.generated.push((from, format!("{prefix}{}", arena.get(old)?)));
+        Some(())
+    }
+    fn name(&self, name: &mut String) -> Option<()> {
+        if !name.starts_with("$impl:") && !name.starts_with("$let_else") { return Some(()); }
+        for (from, to) in &self.generated {
+            if *name == *from { *name = to.clone(); return Some(()); }
+        }
+        None
+    }
+    fn path(&self, path: &mut Path) -> Option<()> {
+        if path.declaration.is_some() { return None; }
+        self.name(&mut path.name)?;
+        if let Some(part) = &mut path.qualification {
+            self.ty(&mut part.receiver)?;
+            self.type_option(&mut part.trait_ty)?;
+            self.span(&mut part.member_span)?;
+        }
+        self.type_list(&mut path.args)?;
+        for i in 0usize..path.bindings.len() {
+            let binding = &mut path.bindings[i];
+            self.ty(&mut binding.value)?;
+            self.span(&mut binding.span)?;
+        }
+        Some(())
+    }
+    fn type_node(&mut self, position: usize, node: &mut TypeNode) -> Option<()> {
+        self.scope(&mut node.scope)?;
+        self.blocks.optional(&mut node.block)?;
+        self.span(&mut node.span)?;
+        // Trait regions are an elaboration product. No source typing can
+        // cross this boundary, including function or implementation owners.
+        if node.trait_region.is_some() { return None; }
+        match &mut node.kind {
+            Type::Infer | Type::Never => {}
+            Type::Path(path) => {
+                self.producer(position, &path.name, true)?;
+                self.path(path)?;
+            }
+            Type::Ref { inner, .. } | Type::Slice(inner) | Type::Array { inner, .. } => self.ty(inner)?,
+            Type::Dyn(types) | Type::Tuple(types) => self.type_list(types)?,
+            Type::Function { params, result, .. } => {
+                self.type_list(params)?;
+                self.ty(result)?;
+            }
+        }
+        Some(())
+    }
+    fn item(&self, item: &mut Item) -> Option<()> {
+        match item {
+            Item::Function(id) => self.functions.id(id),
+            Item::Struct(id) => self.structs.id(id),
+            Item::Enum(id) => self.enums.id(id),
+            Item::Trait(id) => self.traits.id(id),
+            Item::Impl(id) => self.impls.id(id),
+            Item::Use(id) => self.uses.id(id),
+            Item::Module(id) => self.modules.id(id),
+            Item::Alias(id) => self.aliases.id(id),
+            Item::Constant(id) => self.constants.id(id),
+            Item::MacroInvocation(_) => None,
+        }
+    }
+    fn params(&self, params: &mut [Param]) -> Option<()> {
+        for i in 0usize..params.len() {
+            let param = &mut params[i];
+            self.ty(&mut param.ty)?;
+            self.span(&mut param.span)?;
+        }
+        Some(())
+    }
+    fn expr(&mut self, position: usize, node: &mut ExprNode) -> Option<()> {
+        self.scope(&mut node.scope)?;
+        self.blocks.optional(&mut node.block)?;
+        self.span(&mut node.span)?;
+        match &mut node.kind {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_)
+            | Expr::Char(_) | Expr::Bytes(_) | Expr::FilePath | Expr::Continue => {}
+            Expr::Path(path) => {
+                self.producer(position, &path.name, false)?;
+                self.path(path)?;
+            }
+            Expr::Tuple(args) | Expr::Array(args) => self.exprs.list(args)?,
+            Expr::Macro { name, args, .. } => {
+                if matches!(name.as_str(), "include" | "include_str" | "include_bytes" | "env" | "option_env") {
+                    return None;
+                }
+                self.exprs.list(args)?;
+            }
+            Expr::Repeat { value, count } => { self.exprs.id(value)?; self.exprs.id(count)?; }
+            Expr::Unary { value, .. } | Expr::Borrow { value, .. } | Expr::Field { value, .. }
+            | Expr::Try(value) | Expr::Diverge(value) => self.exprs.id(value)?,
+            Expr::Binary { left, right, .. } => { self.exprs.id(left)?; self.exprs.id(right)?; }
+            Expr::Assign { place, value, .. } => { self.exprs.id(place)?; self.exprs.id(value)?; }
+            Expr::Cast { value, ty } => { self.exprs.id(value)?; self.ty(ty)?; }
+            Expr::Call { callee, args } => { self.exprs.id(callee)?; self.exprs.list(args)?; }
+            Expr::Method { receiver, types, args, .. } => {
+                self.exprs.id(receiver)?;
+                self.type_list(types)?;
+                self.exprs.list(args)?;
+            }
+            Expr::Index { value, index } => { self.exprs.id(value)?; self.exprs.id(index)?; }
+            Expr::Struct { path, fields, base } => {
+                self.path(path)?;
+                for i in 0usize..fields.len() { self.exprs.id(&mut fields[i].1)?; }
+                self.exprs.optional(base)?;
+            }
+            Expr::Block(body) | Expr::Loop { body } => self.blocks.id(body)?,
+            Expr::If { condition, then_block, otherwise } => {
+                self.exprs.id(condition)?;
+                self.blocks.id(then_block)?;
+                self.exprs.optional(otherwise)?;
+            }
+            Expr::IfLet { pattern, value, then_block, otherwise } => {
+                self.patterns.id(pattern)?;
+                self.exprs.id(value)?;
+                self.blocks.id(then_block)?;
+                self.exprs.optional(otherwise)?;
+            }
+            Expr::While { condition, body } => { self.exprs.id(condition)?; self.blocks.id(body)?; }
+            Expr::WhileLet { pattern, value, body } => {
+                self.patterns.id(pattern)?;
+                self.exprs.id(value)?;
+                self.blocks.id(body)?;
+            }
+            Expr::For { pattern, iterator, body } => {
+                self.patterns.id(pattern)?;
+                self.exprs.id(iterator)?;
+                self.blocks.id(body)?;
+            }
+            Expr::Match { value, arms } => {
+                self.exprs.id(value)?;
+                for i in 0usize..arms.len() {
+                    let arm = &mut arms[i];
+                    self.patterns.id(&mut arm.pattern)?;
+                    self.exprs.optional(&mut arm.guard)?;
+                    self.exprs.id(&mut arm.value)?;
+                    self.span(&mut arm.span)?;
+                }
+            }
+            Expr::Closure { params, patterns, result, body, .. } => {
+                self.params(params)?;
+                self.patterns.list(patterns)?;
+                self.type_option(result)?;
+                self.exprs.id(body)?;
+            }
+            Expr::Return(value) | Expr::Break(value) => self.exprs.optional(value)?,
+            Expr::Range { start, end, .. } => { self.exprs.optional(start)?; self.exprs.optional(end)?; }
+            Expr::MacroInvocation(_) => return None,
+        }
+        Some(())
+    }
+    fn pattern(&self, node: &mut PatternNode) -> Option<()> {
+        self.scope(&mut node.scope)?;
+        self.blocks.optional(&mut node.block)?;
+        self.span(&mut node.span)?;
+        match &mut node.kind {
+            Pattern::Wild | Pattern::Rest => {}
+            Pattern::Bind { name, .. } => self.name(name)?,
+            Pattern::Path(path) => self.path(path)?,
+            Pattern::Literal(id) => self.exprs.id(id)?,
+            Pattern::Range { start, end, .. } => { self.exprs.optional(start)?; self.exprs.optional(end)?; }
+            Pattern::Tuple(ids) | Pattern::Slice(ids) | Pattern::Or(ids) => self.patterns.list(ids)?,
+            Pattern::At { binding, inner } => { self.patterns.id(binding)?; self.patterns.id(inner)?; }
+            Pattern::Variant { path, fields } => { self.path(path)?; self.patterns.list(fields)?; }
+            Pattern::Struct { path, fields, .. } => {
+                self.path(path)?;
+                for i in 0usize..fields.len() { self.patterns.id(&mut fields[i].1)?; }
+            }
+            Pattern::Ref { inner, .. } => self.patterns.id(inner)?,
+            Pattern::MacroInvocation(_) => return None,
+        }
+        Some(())
+    }
+    fn block(&self, index: usize, block: &mut Block) -> Option<()> {
+        self.scope(&mut block.scope)?;
+        if let Some(parent) = block.parent {
+            if parent >= self.blocks.start.checked_add(index)? { return None; }
+        }
+        self.blocks.optional(&mut block.parent)?;
+        self.exprs.optional(&mut block.tail)?;
+        self.span(&mut block.span)?;
+        for i in 0usize..block.statements.len() {
+            match &mut block.statements[i] {
+                Stmt::Let { pattern, ty, value, span } => {
+                    self.patterns.id(pattern)?;
+                    self.type_option(ty)?;
+                    self.exprs.optional(value)?;
+                    self.span(span)?;
+                }
+                Stmt::Expr { value, .. } => self.exprs.id(value)?,
+                Stmt::Item(item) => self.item(item)?,
+                Stmt::MacroInvocation(_) => return None,
+            }
+        }
+        Some(())
+    }
+    fn attrs(&self, attrs: &mut [Attribute]) -> Option<()> {
+        for i in 0usize..attrs.len() { self.span(&mut attrs[i].span)?; }
+        Some(())
+    }
+    fn header(&self, generics: &mut [GenericParam], predicates: &mut [WherePredicate]) -> Option<()> {
+        for i in 0usize..generics.len() {
+            let param = &mut generics[i];
+            self.name(&mut param.name)?;
+            self.type_list(&mut param.bounds)?;
+            self.type_option(&mut param.default)?;
+            self.span(&mut param.span)?;
+        }
+        for i in 0usize..predicates.len() {
+            let predicate = &mut predicates[i];
+            self.ty(&mut predicate.target)?;
+            self.type_list(&mut predicate.bounds)?;
+            self.span(&mut predicate.span)?;
+        }
+        Some(())
+    }
+    fn fields(&self, fields: &mut [Field]) -> Option<()> {
+        for i in 0usize..fields.len() {
+            let field = &mut fields[i];
+            self.ty(&mut field.ty)?;
+            self.visibility(&mut field.public)?;
+            self.span(&mut field.span)?;
+        }
+        Some(())
+    }
+    fn associated(&self, types: &mut [AssociatedType]) -> Option<()> {
+        for i in 0usize..types.len() {
+            let member = &mut types[i];
+            if member.member_expansion.is_some() { return None; }
+            self.header(&mut member.generics, &mut member.predicates)?;
+            self.type_list(&mut member.bounds)?;
+            self.type_option(&mut member.value)?;
+            self.span(&mut member.span)?;
+        }
+        Some(())
+    }
+    fn declarations(&self, p: &mut Program) -> Option<()> {
+        for i in 0usize..p.functions.len() {
+            let f = &mut p.functions[i];
+            self.header(&mut f.generics, &mut f.predicates)?;
+            for j in 0usize..f.outlives.len() {
+                let relation = &mut f.outlives[j];
+                self.span(&mut relation.target.span)?;
+                for k in 0usize..relation.bounds.len() { self.span(&mut relation.bounds[k].span)?; }
+                self.span(&mut relation.span)?;
+            }
+            self.params(&mut f.params)?;
+            self.ty(&mut f.result)?;
+            self.blocks.optional(&mut f.body)?;
+            self.attrs(&mut f.attrs)?;
+            self.visibility(&mut f.public)?;
+            self.span(&mut f.span)?;
+        }
+        for i in 0usize..p.structs.len() {
+            let s = &mut p.structs[i];
+            self.header(&mut s.generics, &mut s.predicates)?;
+            self.fields(&mut s.fields)?;
+            self.attrs(&mut s.attrs)?;
+            self.visibility(&mut s.public)?;
+            self.span(&mut s.span)?;
+        }
+        for i in 0usize..p.enums.len() {
+            let e = &mut p.enums[i];
+            self.header(&mut e.generics, &mut e.predicates)?;
+            for j in 0usize..e.variants.len() {
+                let v = &mut e.variants[j];
+                self.fields(&mut v.fields)?;
+                self.exprs.optional(&mut v.discriminant)?;
+                self.span(&mut v.span)?;
+            }
+            self.attrs(&mut e.attrs)?;
+            self.visibility(&mut e.public)?;
+            self.span(&mut e.span)?;
+        }
+        for i in 0usize..p.traits.len() {
+            let t = &mut p.traits[i];
+            self.header(&mut t.generics, &mut t.predicates)?;
+            self.type_list(&mut t.bounds)?;
+            self.functions.list(&mut t.methods)?;
+            self.associated(&mut t.associated)?;
+            for j in 0usize..t.constants.len() {
+                self.ty(&mut t.constants[j].ty)?;
+                self.span(&mut t.constants[j].span)?;
+            }
+            self.visibility(&mut t.public)?;
+            self.span(&mut t.span)?;
+        }
+        for i in 0usize..p.impls.len() {
+            let implementation = &mut p.impls[i];
+            self.header(&mut implementation.generics, &mut implementation.predicates)?;
+            self.ty(&mut implementation.target)?;
+            self.type_option(&mut implementation.trait_ty)?;
+            self.functions.list(&mut implementation.methods)?;
+            self.associated(&mut implementation.associated)?;
+            self.constants.list(&mut implementation.constants)?;
+            self.span(&mut implementation.span)?;
+            if let Some(authored) = &mut implementation.authored {
+                if !authored.macro_members.is_empty() || !authored.refused_members.is_empty() { return None; }
+                self.span(&mut authored.header)?;
+                self.span(&mut authored.close)?;
+                for j in 0usize..authored.methods.len() { self.span(&mut authored.methods[j])?; }
+            }
+        }
+        for i in 0usize..p.uses.len() {
+            let import = &mut p.uses[i];
+            if import.generated_at.is_some() { return None; }
+            self.blocks.optional(&mut import.block)?;
+            self.visibility(&mut import.public)?;
+            self.span(&mut import.span)?;
+            if let Some(site) = &mut import.statement { self.span(site)?; }
+        }
+        for i in 0usize..p.modules.len() {
+            let module = &mut p.modules[i];
+            if module.generated_at.is_some() { return None; }
+            self.scopes.id(&mut module.scope)?;
+            for j in 0usize..module.items.len() { self.item(&mut module.items[j])?; }
+            self.visibility(&mut module.public)?;
+            self.span(&mut module.span)?;
+        }
+        for i in 0usize..p.aliases.len() {
+            let alias = &mut p.aliases[i];
+            self.header(&mut alias.generics, &mut alias.predicates)?;
+            self.ty(&mut alias.ty)?;
+            self.visibility(&mut alias.public)?;
+            self.span(&mut alias.span)?;
+        }
+        for i in 0usize..p.constants.len() {
+            let constant = &mut p.constants[i];
+            self.type_option(&mut constant.owner)?;
+            self.ty(&mut constant.ty)?;
+            self.exprs.id(&mut constant.value)?;
+            self.visibility(&mut constant.public)?;
+            self.span(&mut constant.span)?;
+        }
+        self.attrs(&mut p.attrs)
+    }
+    // All sparse keys are owned by a new arena row. No sparse prefix writes
+    // are allowed. The decoder also checks uniqueness before we reach here.
+    fn sparse(&self, p: &Program, out: &mut Program) -> Option<()> {
+        for (id, pairs) in &p.function_patterns {
+            if *id < self.functions.start { continue; }
+            let mut changed = pairs.clone();
+            for i in 0usize..changed.len() {
+                if changed[i].0 >= p.functions.get(*id)?.params.len() { return None; }
+                self.patterns.id(&mut changed[i].1)?;
+            }
+            out.function_patterns.insert(self.functions.get(*id)?, changed);
+        }
+        for (id, value) in &p.impl_traits {
+            if *id < self.types.start { continue; }
+            let mut form = value.clone();
+            self.type_list(&mut form.bounds)?;
+            self.functions.optional(&mut form.result)?;
+            out.impl_traits.insert(self.types.get(*id)?, form);
+        }
+        for (id, value) in &p.constant_arguments {
+            if *id >= self.types.start { out.constant_arguments.insert(self.types.get(*id)?, value.clone()); }
+        }
+        for (id, value) in &p.value_argument_lists {
+            if *id >= self.types.start { out.value_argument_lists.insert(self.types.get(*id)?, value.clone()); }
+        }
+        for (id, span) in &p.array_length_spans {
+            if *id < self.types.start { continue; }
+            let mut changed = *span;
+            self.span(&mut changed)?;
+            out.array_length_spans.insert(self.types.get(*id)?, changed);
+        }
+        for id in &p.relaxed_bounds {
+            if *id >= self.types.start { out.relaxed_bounds.insert(self.types.get(*id)?); }
+        }
+        Some(())
+    }
+    fn rows(&mut self, p: &mut Program, prefix: Stamp, items: &mut [Item]) -> Option<()> {
+        for i in 0usize..p.no_std.len() {
+            self.scope(&mut p.no_std[i].0)?;
+            self.span(&mut p.no_std[i].1)?;
+        }
+        for i in prefix.scopes..p.scopes.len() {
+            let scope = &mut p.scopes[i];
+            let parent = scope.parent.as_mut()?;
+            if *parent >= self.scopes.start.checked_add(i - prefix.scopes)?
+                || scope.crate_root != self.ancestors.get(0usize)?.0 { return None; }
+            self.scope(parent)?;
+            self.scope(&mut scope.crate_root)?;
+        }
+        for i in prefix.types..p.types.len() { self.type_node(i - prefix.types, &mut p.types[i])?; }
+        for i in 0usize..p.exprs.len() { self.expr(i - 0usize, &mut p.exprs[i])?; }
+        for i in 0usize..p.patterns.len() { self.pattern(&mut p.patterns[i])?; }
+        for i in 0usize..p.blocks.len() { self.block(i, &mut p.blocks[i])?; }
+        self.declarations(p)?;
+        for i in 0usize..items.len() { self.item(&mut items[i])?; }
+        Some(())
+    }
+}
+
+// Copy only this file's suffix. The live Program stays available to the
+// ordinary path even if a newly encountered form is outside the codec.
+pub(crate) fn capture(p: &Program, site: &Site, report: &ParseReport) -> Option<Vec<u8>> {
+    if !report.diagnostics.is_empty() || !report.blocked.is_empty()
+        || !report.recovery.is_empty() || !supported(p) { return None; }
+    let mut local = scratch(p, site);
+    let prefix = Stamp::new(&local);
+    let mut map = Relocation::new(site, prefix, Stamp::new(p), true);
+    let start = site.start;
+    local.no_std = p.no_std[start.no_std..].to_vec();
+    local.scopes.extend_from_slice(&p.scopes[start.scopes..]);
+    local.types.extend_from_slice(&p.types[start.types..]);
+    local.exprs = p.exprs[start.exprs..].to_vec();
+    local.patterns = p.patterns[start.patterns..].to_vec();
+    local.blocks = p.blocks[start.blocks..].to_vec();
+    local.functions = p.functions[start.functions..].to_vec();
+    local.structs = p.structs[start.structs..].to_vec();
+    local.enums = p.enums[start.enums..].to_vec();
+    local.traits = p.traits[start.traits..].to_vec();
+    local.impls = p.impls[start.impls..].to_vec();
+    local.uses = p.uses[start.uses..].to_vec();
+    local.modules = p.modules[start.modules..].to_vec();
+    local.aliases = p.aliases[start.aliases..].to_vec();
+    local.constants = p.constants[start.constants..].to_vec();
+    local.attrs = p.attrs[start.attrs..].to_vec();
+    let mut items = report.items.clone();
+    map.rows(&mut local, prefix, &mut items)?;
+    map.sparse(p, &mut local)?;
+    super::encode(&local, &prefix, &ParseReport {
+        items, diagnostics: Vec::new(), blocked: Vec::new(), recovery: Vec::new(),
+    })
+}
+
+// Only the process-owned entry selected by the exact current key can call
+// this path. Parse into scratch, then validate and relocate every edge before
+// appending. A failed late item or sparse-key check leaves the loader intact.
+pub(crate) fn install(p: &mut Program, site: &Site, data: &[u8]) -> Option<ParseReport> {
+    if site.start != Stamp::new(p) { return None; }
+    let mut local = scratch(p, site);
+    let prefix = Stamp::new(&local);
+    // The ordinary wire reader intentionally accepts other body bases. This
+    // private use requires the canonical local layout, including zero bases.
+    let mut header = b"VVAPARSE2"[..].to_vec();
+    prefix.write(&mut header);
+    if !data.starts_with(&header) { return None; }
+    let mut report = super::restore(&mut local, &prefix, data)?;
+    if !supported(&local) || !report.blocked.is_empty() { return None; }
+    let mut map = Relocation::new(site, prefix, Stamp::new(&local), false);
+    let mut sparse = Program::default();
+    map.sparse(&local, &mut sparse)?;
+    map.rows(&mut local, prefix, &mut report.items)?;
+
+    for value in local.no_std { p.no_std.push(value); }
+    for (i, value) in local.scopes.into_iter().enumerate() {
+        if i >= prefix.scopes { p.scopes.push(value); }
+    }
+    for (i, value) in local.types.into_iter().enumerate() {
+        if i >= prefix.types { p.types.push(value); }
+    }
+    for value in local.exprs { p.exprs.push(value); }
+    for value in local.patterns { p.patterns.push(value); }
+    for value in local.blocks { p.blocks.push(value); }
+    for value in local.functions { p.functions.push(value); }
+    for value in local.structs { p.structs.push(value); }
+    for value in local.enums { p.enums.push(value); }
+    for value in local.traits { p.traits.push(value); }
+    for value in local.impls { p.impls.push(value); }
+    for value in local.uses { p.uses.push(value); }
+    for value in local.modules { p.modules.push(value); }
+    for value in local.aliases { p.aliases.push(value); }
+    for value in local.constants { p.constants.push(value); }
+    for value in local.attrs { p.attrs.push(value); }
+    for (id, value) in sparse.function_patterns { p.function_patterns.insert(id, value); }
+    for (id, value) in sparse.impl_traits { p.impl_traits.insert(id, value); }
+    for (id, value) in sparse.constant_arguments { p.constant_arguments.insert(id, value); }
+    for (id, value) in sparse.value_argument_lists { p.value_argument_lists.insert(id, value); }
+    for (id, value) in sparse.array_length_spans { p.array_length_spans.insert(id, value); }
+    for id in sparse.relaxed_bounds { p.relaxed_bounds.insert(id); }
+    Some(report)
+}
+
+mod tests;
+
+/// Key, rollback and producer-position contracts for the codec.
+pub(crate) fn contracts() -> usize { tests::run(); 1usize }

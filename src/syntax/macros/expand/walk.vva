@@ -1,0 +1,414 @@
+//! One depth-first syntax traversal is shared by normal expansion and replay.
+use super::*;
+use super::super::ImplementationMembers;
+
+fn absent(kind: &str) -> Diagnostic {
+    error(Span::default(), "E_MACRO_EXPANSION", &format!("expanded {kind} edge is absent"))
+}
+impl Expander {
+    pub(super) fn program(&mut self, program: &mut Program) -> Result<(), Diagnostic> {
+        let items = std::mem::replace(&mut program.items, Vec::new());
+        program.items = self.items(program, items)?;
+        let mut at = 0usize;
+        while at < program.modules.len() { self.item_node(program, Item::Module(at))?; at += 1usize; }
+        at = 0usize;
+        while at < program.functions.len() { self.item_node(program, Item::Function(at))?; at += 1usize; }
+        at = 0usize;
+        while at < program.constants.len() { self.item_node(program, Item::Constant(at))?; at += 1usize; }
+        at = 0usize;
+        while at < program.enums.len() { self.item_node(program, Item::Enum(at))?; at += 1usize; }
+        Ok(())
+    }
+    pub(super) fn item_node(&mut self, program: &mut Program, item: Item) -> Result<(), Diagnostic> {
+        match item {
+            Item::Function(id) => {
+                if !self.visited.insert((3usize, id)) { return Ok(()); }
+                let body = program.functions.get(id).ok_or_else(|| absent("function"))?.body;
+                let patterns = program.function_patterns.get(&id).cloned();
+                if let Some(patterns) = patterns {
+                    for (_, pattern) in patterns {
+                        self.pattern_node(program, pattern)?;
+                        if body.is_none() && !matches!(program.patterns[pattern].kind,
+                            Pattern::Wild | Pattern::Bind { mutable: false, by_ref: false, .. } | Pattern::MacroInvocation(_)) {
+                            return Err(error(program.patterns[pattern].span, "E_UNSUPPORTED",
+                                "a function without a body requires a simple parameter binding"));
+                        }
+                    }
+                }
+                if let Some(body) = body { self.block_node(program, body)?; }
+            }
+            Item::Module(id) => {
+                if !self.visited.insert((4usize, id)) { return Ok(()); }
+                if id >= program.modules.len() { return Err(absent("module")); }
+                let items = std::mem::replace(&mut program.modules[id].items, Vec::new());
+                program.modules[id].items = self.items(program, items)?;
+            }
+            Item::Constant(id) => {
+                if !self.visited.insert((5usize, id)) { return Ok(()); }
+                let value = program.constants.get(id).ok_or_else(|| absent("constant"))?.value;
+                self.expression_node(program, value)?;
+            }
+            Item::Enum(id) => {
+                if !self.visited.insert((6usize, id)) { return Ok(()); }
+                let variants = program.enums.get(id).ok_or_else(|| absent("enum"))?.variants.clone();
+                for variant in variants {
+                    if let Some(value) = variant.discriminant { self.expression_node(program, value)?; }
+                }
+            }
+            Item::Impl(id) => {
+                self.implementation(program, id)?;
+            }
+            Item::Trait(id) => {
+                let methods = program.traits.get(id).ok_or_else(|| absent("trait"))?.methods.clone();
+                for method in methods { self.item_node(program, Item::Function(method))?; }
+            }
+            Item::MacroInvocation(_) => return Err(absent("item invocation consumer")),
+            Item::Struct(_) | Item::Use(_) | Item::Alias(_) => {}
+        }
+        Ok(())
+    }
+    fn implementation(&mut self, program: &mut Program, id: usize) -> Result<(), Diagnostic> {
+        if !self.visited.insert((7usize, id)) { return Ok(()); }
+        let value = program.impls.get(id).cloned().ok_or_else(|| absent("implementation"))?;
+        let Some(syntax) = value.authored else {
+            return self.member_bodies(program, &value.methods, &value.constants);
+        };
+        if syntax.macro_members.is_empty() {
+            return self.member_bodies(program, &value.methods, &value.constants);
+        }
+        let target = program.types.get(value.target).ok_or_else(|| absent("implementation target"))?;
+        let (scope, block) = (target.scope, target.block);
+        let constant_owner = if value.generics.is_empty() && value.predicates.is_empty() {
+            Some(value.target)
+        } else { None };
+        let trait_impl = value.trait_ty.is_some();
+        let input = ImplementationMembers {
+            methods: value.methods, constants: value.constants,
+            associated: value.associated, macros: syntax.macro_members,
+        };
+        let output = self.implementation_members(program, input, scope, block, constant_owner, trait_impl)?;
+        let value = &mut program.impls[id];
+        value.methods = output.methods;
+        value.associated = output.associated;
+        value.constants = output.constants;
+        Ok(())
+    }
+    fn member_bodies(&mut self, program: &mut Program, methods: &[usize], constants: &[usize])
+        -> Result<(), Diagnostic> {
+        for id in methods { self.item_node(program, Item::Function(*id))?; }
+        for id in constants { self.item_node(program, Item::Constant(*id))?; }
+        Ok(())
+    }
+    fn implementation_members(&mut self, program: &mut Program, input: ImplementationMembers,
+        scope: ModuleId, block: Option<BlockId>, constant_owner: Option<TypeId>, trait_impl: bool)
+        -> Result<ImplementationMembers, Diagnostic> {
+        let mut output = ImplementationMembers::default();
+        let (mut methods, mut associated, mut constants) = (0usize, 0usize, 0usize);
+        for member in input.macros {
+            if member.methods_before < methods || member.methods_before > input.methods.len()
+                || member.associated_before < associated || member.associated_before > input.associated.len()
+                || member.constants_before < constants || member.constants_before > input.constants.len() {
+                return Err(absent("implementation member slot"));
+            }
+            let prefix_methods = &input.methods[methods..member.methods_before];
+            let prefix_associated = &input.associated[associated..member.associated_before];
+            let prefix_constants = &input.constants[constants..member.constants_before];
+            self.member_bodies(program, prefix_methods, prefix_constants)?;
+            output.methods.extend_from_slice(prefix_methods);
+            output.associated.extend_from_slice(prefix_associated);
+            output.constants.extend_from_slice(prefix_constants);
+            methods = member.methods_before;
+            associated = member.associated_before;
+            constants = member.constants_before;
+            let call = member.invocation;
+            let saved = self.attempt(program);
+            let parsed = self.parse_impl_member(program, call, scope, block, constant_owner, trait_impl);
+            if let Some(expanded) = self.prepared(program, call, saved, parsed, None)? {
+                let expanded = self.implementation_members(program, expanded, scope, block, constant_owner, trait_impl)?;
+                output.methods.extend_from_slice(&expanded.methods);
+                output.associated.extend_from_slice(&expanded.associated);
+                output.constants.extend_from_slice(&expanded.constants);
+            }
+        }
+        self.member_bodies(program, &input.methods[methods..], &input.constants[constants..])?;
+        output.methods.extend_from_slice(&input.methods[methods..]);
+        output.associated.extend_from_slice(&input.associated[associated..]);
+        output.constants.extend_from_slice(&input.constants[constants..]);
+        Ok(output)
+    }
+    fn parse_impl_member(&self, program: &mut Program, call: usize, scope: ModuleId,
+        block: Option<BlockId>, constant_owner: Option<TypeId>, trait_impl: bool)
+        -> Result<ImplementationMembers, Diagnostic> {
+        let invocation = self.invocation(program, call)?;
+        if invocation.position != MacroPosition::ImplMember || invocation.destination != scope || invocation.block != block {
+            return Err(error(invocation.span, "E_MACRO_EXPANSION", "macro invocation has a different implementation destination"));
+        }
+        let (tokens, expansion) = self.begin(program, call, &invocation)?;
+        let members = super::super::implementation_members(program, &tokens, &invocation, expansion, constant_owner, trait_impl)?;
+        program.macro_expansions[expansion].end = crate::ast::macros::inventory(program);
+        Ok(members)
+    }
+    fn parse_statement(&self, program: &mut Program, call: usize, block: BlockId)
+        -> Result<(usize, Vec<Stmt>, Option<ExprId>, bool), Diagnostic> {
+        let invocation = self.invocation(program, call)?;
+        let MacroPosition::Statement { semicolon, .. } = invocation.position else {
+            return Err(error(invocation.span, "E_MACRO_EXPANSION", "macro invocation is not a statement"));
+        };
+        if invocation.block != Some(block) || block >= program.blocks.len()
+            || program.blocks[block].scope != invocation.destination {
+            return Err(error(invocation.span, "E_MACRO_EXPANSION", "statement macro destination block differs"));
+        }
+        let (tokens, expansion) = self.begin(program, call, &invocation)?;
+        let (statements, tail) = super::super::statements(program, &tokens, &invocation, expansion)?;
+        program.macro_expansions[expansion].end = crate::ast::macros::inventory(program);
+        Ok((expansion, statements, tail, semicolon))
+    }
+    fn statement(&mut self, program: &mut Program, call: usize, block: BlockId, first: usize)
+        -> Result<(Vec<Stmt>, bool), Diagnostic> {
+        if self.failed.contains(&call) { return Ok((vec![Stmt::MacroInvocation(call)], false)); }
+        let saved = self.attempt(program);
+        let parsed = self.parse_statement(program, call, block);
+        let Some((expansion, statements, tail, semicolon)) = self.prepared(program, call, saved, parsed, None)? else {
+            return Ok((vec![Stmt::MacroInvocation(call)], false));
+        };
+        // A later empty splice can expose this output as the containing block's
+        // tail. Keep it in statement form until that complete sequence is known.
+        let (statements, tail, empty) = self.sequence(program, block, first, statements, tail,
+            semicolon, false)?;
+        program.macro_expansions[expansion].splice = Some(MacroSplice {
+            block, first, count: statements.len(), tail,
+        });
+        Ok((statements, empty))
+    }
+    fn sequence(&mut self, program: &mut Program, block: BlockId, first: usize, input: Vec<Stmt>,
+        tail: Option<ExprId>, semi: bool, terminal: bool) -> Result<(Vec<Stmt>, Option<ExprId>, bool), Diagnostic> {
+        let expansions = program.macro_expansions.len();
+        let mut output = Vec::new();
+        let mut result_tail = None;
+        // An empty invocation with an authored semicolon remains a barrier even
+        // though it contributes no statement nodes. Empty brace calls do not.
+        let mut empty = false;
+        for statement in input {
+            if let Stmt::MacroInvocation(call) = statement {
+                let (statements, nested_empty) = self.statement(program, call, block, first + output.len())?;
+                if !statements.is_empty() { empty = false; }
+                for statement in statements { output.push(statement); }
+                if nested_empty { empty = true; }
+            } else {
+                match &statement {
+                    Stmt::Let { pattern, value, .. } => {
+                        self.pattern_node(program, *pattern)?;
+                        if let Some(value) = value { self.expression_node(program, *value)?; }
+                    }
+                    Stmt::Expr { value, .. } => self.expression_node(program, *value)?,
+                    Stmt::Item(item) => self.item_node(program, *item)?,
+                    Stmt::MacroInvocation(_) => {}
+                }
+                output.push(statement);
+                empty = false;
+            }
+        }
+        if let Some(value) = tail {
+            self.expression_node(program, value)?;
+            if semi { output.push(Stmt::Expr { value, semicolon: true }); }
+            else if terminal { result_tail = Some(value); }
+            else { output.push(Stmt::Expr { value, semicolon: false }); }
+            empty = false;
+        }
+        if result_tail.is_none() && !empty {
+            let value = match output.last() {
+                Some(Stmt::Expr { value, semicolon: false }) => Some(*value),
+                _ => None,
+            };
+            if let Some(value) = value {
+                if semi {
+                    output.pop();
+                    output.push(Stmt::Expr { value, semicolon: true });
+                } else if terminal {
+                    let position = first + output.len() - 1usize;
+                    output.pop();
+                    result_tail = Some(value);
+                    // Earlier and nested splices that produced this statement
+                    // now produce the tail. Trailing empty splices move with
+                    // the shortened statement sequence, without gaining a tail.
+                    for index in expansions..program.macro_expansions.len() {
+                        if let Some(splice) = &mut program.macro_expansions[index].splice {
+                            if splice.block != block { continue; }
+                            if splice.count != 0usize && splice.first <= position
+                                && splice.first + splice.count == position + 1usize {
+                                splice.count -= 1usize;
+                                splice.tail = Some(value);
+                            } else if splice.count == 0usize && splice.first == position + 1usize {
+                                splice.first = position;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if semi && output.is_empty() && result_tail.is_none() { empty = true; }
+        Ok((output, result_tail, empty))
+    }
+    fn block_node(&mut self, program: &mut Program, id: BlockId) -> Result<(), Diagnostic> {
+        if !self.visited.insert((1usize, id)) { return Ok(()); }
+        if id >= program.blocks.len() { return Err(absent("block")); }
+        let input = std::mem::replace(&mut program.blocks[id].statements, Vec::new());
+        let tail = program.blocks[id].tail.take();
+        let (statements, tail, _) = self.sequence(program, id, 0usize, input, tail, false, true)?;
+        program.blocks[id].statements = statements;
+        program.blocks[id].tail = tail;
+        Ok(())
+    }
+    fn export_pattern(&mut self, program: &mut Program, source: PatternId) -> Result<(), Diagnostic> {
+        let records: Vec<usize> = program.pattern_exports.iter().enumerate()
+            .filter_map(|(id, export)| if export.source == source { Some(id) } else { None }).collect();
+        for record in records {
+            let export = program.pattern_exports[record].clone();
+            let mut pending = vec![source];
+            let mut bindings: Vec<(PatternId, String, bool)> = Vec::new();
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut complete = true;
+            while let Some(id) = pending.pop() {
+                match &program.patterns[id].kind {
+                    Pattern::MacroInvocation(_) => { complete = false; }
+                    Pattern::Bind { name, mutable, .. } => {
+                        if seen.insert(name.clone()) { bindings.push((id, name.clone(), *mutable)); }
+                    }
+                    Pattern::Tuple(fields) | Pattern::Slice(fields) | Pattern::Variant { fields, .. } => {
+                        let mut at = fields.len(); while at > 0usize { at -= 1usize; pending.push(fields[at]); }
+                    }
+                    Pattern::Struct { fields, .. } => {
+                        let mut at = fields.len(); while at > 0usize { at -= 1usize; pending.push(fields[at].1); }
+                    }
+                    Pattern::Ref { inner, .. } => pending.push(*inner),
+                    Pattern::At { binding, inner } => { pending.push(*inner); pending.push(*binding); }
+                    Pattern::Or(arms) => { if let Some(first) = arms.first() { pending.push(*first); } }
+                    _ => {},
+                }
+            }
+            if !complete { continue; }
+            let outer = program.patterns[export.outer].clone();
+            let result = program.exprs[export.result].clone();
+            let mut output = Vec::new();
+            let mut patterns = Vec::new();
+            let mut sources = Vec::new();
+            for (source, name, mutable) in bindings {
+                sources.push(source);
+                let expression = program.exprs.len();
+                program.exprs.push(ExprNode { kind: Expr::Path(Path { qualification: None,
+                    bindings: Vec::new(), declaration: None, name: name.clone(), args: Vec::new() }), ..result.clone() });
+                output.push(expression);
+                let pattern = program.patterns.len();
+                program.patterns.push(PatternNode { kind: Pattern::Bind { name, mutable, by_ref: false, ref_mut: false },
+                    span: program.patterns[source].span, ..outer.clone() });
+                patterns.push(pattern);
+            }
+            program.exprs[export.result].kind = Expr::Tuple(output);
+            program.patterns[export.outer].kind = Pattern::Tuple(patterns);
+            program.pattern_exports[record].sources = sources;
+        }
+        Ok(())
+    }
+    pub(super) fn pattern_node(&mut self, program: &mut Program, id: PatternId) -> Result<(), Diagnostic> {
+        if !self.visited.insert((2usize, id)) { return Ok(()); }
+        let node = program.patterns.get(id).cloned().ok_or_else(|| absent("pattern"))?;
+        match node.kind {
+            Pattern::MacroInvocation(call) => {
+                if let Some(expanded) = self.pattern(program, call)? {
+                    program.macro_pattern_aliases.push(crate::ast::macros::MacroPatternAlias {
+                        pattern: id, original: node, expanded, invocation: call });
+                    program.patterns[id] = program.patterns[expanded].clone();
+                    let binding = program.macro_pattern_bindings.get(&expanded).copied();
+                    if let Some(binding) = binding {
+                        program.macro_pattern_bindings.insert(id, binding);
+                    }
+                }
+            }
+            Pattern::Literal(value) => self.expression_node(program, value)?,
+            Pattern::Range { start, end, .. } => {
+                if let Some(value) = start { self.expression_node(program, value)?; }
+                if let Some(value) = end { self.expression_node(program, value)?; }
+            }
+            Pattern::Tuple(values) | Pattern::Slice(values) | Pattern::Variant { fields: values, .. } | Pattern::Or(values) => {
+                for value in values { self.pattern_node(program, value)?; }
+            }
+            Pattern::Struct { fields, .. } => { for (_, value) in fields { self.pattern_node(program, value)?; } }
+            Pattern::Ref { inner, .. } => self.pattern_node(program, inner)?,
+            Pattern::At { binding, inner } => { self.pattern_node(program, binding)?; self.pattern_node(program, inner)?; }
+            Pattern::Wild | Pattern::Rest | Pattern::Bind { .. } | Pattern::Path(_) => {}
+        }
+        self.export_pattern(program, id)?;
+        Ok(())
+    }
+    pub(super) fn expression_node(&mut self, program: &mut Program, id: ExprId) -> Result<(), Diagnostic> {
+        if !self.visited.insert((0usize, id)) { return Ok(()); }
+        let node = program.exprs.get(id).cloned().ok_or_else(|| absent("expression"))?;
+        match node.kind.clone() {
+            Expr::MacroInvocation(call) => {
+                if let Some(expanded) = self.expression(program, call)? {
+                    program.macro_aliases.push(MacroAlias { expression: id, original: node, expanded, invocation: call });
+                    program.exprs[id] = program.exprs[expanded].clone();
+                }
+            }
+            Expr::Tuple(values) | Expr::Array(values) | Expr::Macro { args: values, .. } => {
+                for value in values { self.expression_node(program, value)?; }
+            }
+            Expr::Repeat { value, count } => { self.expression_node(program, value)?; self.expression_node(program, count)?; }
+            Expr::Unary { value, .. } | Expr::Borrow { value, .. } | Expr::Cast { value, .. }
+            | Expr::Field { value, .. } | Expr::Try(value) | Expr::Diverge(value) => self.expression_node(program, value)?,
+            Expr::Binary { left, right, .. } => { self.expression_node(program, left)?; self.expression_node(program, right)?; }
+            Expr::Assign { place, value, .. } => { self.expression_node(program, place)?; self.expression_node(program, value)?; }
+            Expr::Index { value, index } => { self.expression_node(program, value)?; self.expression_node(program, index)?; }
+            Expr::Call { callee, args } => {
+                self.expression_node(program, callee)?;
+                for value in args { self.expression_node(program, value)?; }
+            }
+            Expr::Method { receiver, args, .. } => {
+                self.expression_node(program, receiver)?;
+                for value in args { self.expression_node(program, value)?; }
+            }
+            Expr::Struct { fields, base, .. } => {
+                for (_, value) in fields { self.expression_node(program, value)?; }
+                if let Some(value) = base { self.expression_node(program, value)?; }
+            }
+            Expr::Block(body) | Expr::Loop { body } => self.block_node(program, body)?,
+            Expr::If { condition, then_block, otherwise } => {
+                self.expression_node(program, condition)?; self.block_node(program, then_block)?;
+                if let Some(value) = otherwise { self.expression_node(program, value)?; }
+            }
+            Expr::IfLet { pattern, value, then_block, otherwise } => {
+                self.pattern_node(program, pattern)?; self.expression_node(program, value)?; self.block_node(program, then_block)?;
+                if let Some(value) = otherwise { self.expression_node(program, value)?; }
+            }
+            Expr::While { condition, body } => { self.expression_node(program, condition)?; self.block_node(program, body)?; }
+            Expr::WhileLet { pattern, value, body } => {
+                self.pattern_node(program, pattern)?; self.expression_node(program, value)?; self.block_node(program, body)?;
+            }
+            Expr::For { pattern, iterator, body } => {
+                self.pattern_node(program, pattern)?; self.expression_node(program, iterator)?; self.block_node(program, body)?;
+            }
+            Expr::Match { value, arms } => {
+                self.expression_node(program, value)?;
+                for arm in arms {
+                    self.pattern_node(program, arm.pattern)?;
+                    if let Some(guard) = arm.guard { self.expression_node(program, guard)?; }
+                    self.expression_node(program, arm.value)?;
+                }
+            }
+            Expr::Closure { patterns, body, .. } => {
+                for pattern in patterns { self.pattern_node(program, pattern)?; }
+                self.expression_node(program, body)?;
+            }
+            Expr::Return(value) | Expr::Break(value) => {
+                if let Some(value) = value { self.expression_node(program, value)?; }
+            }
+            Expr::Range { start, end, .. } => {
+                if let Some(value) = start { self.expression_node(program, value)?; }
+                if let Some(value) = end { self.expression_node(program, value)?; }
+            }
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::FilePath
+            | Expr::Char(_) | Expr::Bytes(_) | Expr::Path(_) | Expr::Continue => {}
+        }
+        Ok(())
+    }
+}

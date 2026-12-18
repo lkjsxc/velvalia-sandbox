@@ -1,0 +1,134 @@
+//! Inference preserves both the trait and family application. Equations may
+//! normalize a unique structural implementation but never establish its bounds.
+use super::*;
+
+impl Infer<'_, '_> {
+    pub(super) fn family_projection(&mut self, receiver: Variable, declaration: a::DeclarationId,
+        trait_arguments: &[Variable], member: &str, family_arguments: &[Variable],
+        mut environment: BTreeMap<String, Variable>, alias: &str, span: a::Span) -> Result<Variable> {
+        let a::Item::Trait(owner) = self.source.declarations[declaration].item else { return Ok(self.blocked()); };
+        let member_definition = self.source.traits[owner].associated.iter().find(|item| item.name == member).cloned();
+        let Some(member_definition) = member_definition else { return Ok(self.blocked()); };
+        if member_definition.generics.len() != family_arguments.len() { return Ok(self.blocked()); }
+        for position in 0..family_arguments.len() {
+            environment.insert(member_definition.generics[position].name.clone(), family_arguments[position]);
+        }
+        let mut arguments = trait_arguments.to_vec();
+        arguments.extend_from_slice(family_arguments);
+        let value = self.qualified_projection(receiver, declaration, &arguments, member, span);
+        self.associated_bound_headers(receiver, value, declaration, &arguments, member, alias, &mut environment)?;
+        Ok(value)
+    }
+
+    pub(super) fn named_family_projection(&mut self, id: a::TypeId, path: &a::Path, family: &[Variable],
+        environment: &BTreeMap<String, Variable>, span: a::Span) -> Result<Option<Variable>> {
+        let Some(separator) = path.name.rfind("::") else { return Ok(None); };
+        let prefix = path.name.as_str()[..separator].to_string();
+        let member = path.name.as_str()[separator + 2usize..].to_string();
+        let Some(receiver) = environment.get(&prefix).copied() else { return Ok(None); };
+        let mut selected: Option<(a::DeclarationId, Vec<Variable>, BTreeMap<String, Variable>)> = None;
+        if prefix == "Self" {
+            for index in 0..self.source.impls.len() {
+                if !environment.contains_key(&format!("$family::implementation:{index}")) { continue; }
+                let Some(bound) = self.source.impls[index].trait_ty else { continue; };
+                let a::Type::Path(path) = self.source.types[bound].kind.clone() else { continue; };
+                selected = self.trait_application(receiver, &path, environment)?;
+            }
+            if selected.is_none() {
+                for declaration in &self.source.declarations {
+                    let a::Item::Trait(owner) = declaration.item else { continue; };
+                    if !environment.contains_key(&format!("$family::trait:{owner}")) { continue; }
+                    let mut arguments = Vec::new();
+                    for parameter in &self.source.traits[owner].generics {
+                        if !parameter.lifetime { arguments.push(*environment.get(&parameter.name).unwrap()); }
+                    }
+                    let index = self.source.declarations.iter().position(|item| item.item == a::Item::Trait(owner)).unwrap();
+                    selected = Some((index, arguments, environment.clone()));
+                }
+            }
+        }
+        if prefix == "Self" {
+            if let Some((declaration, arguments, mut declared)) = selected.clone() {
+                let a::Item::Trait(owner) = self.source.declarations[declaration].item else { return Ok(None); };
+                let mut own_member = false;
+                for item in &self.source.traits[owner].associated { own_member = own_member || item.name == member; }
+                if !own_member {
+                    let lookup = format!("$family::self-lookup:{owner}:{member}");
+                    if let Some(previous) = environment.get(&lookup).copied() {
+                        if self.same_projection_receiver(previous, receiver) {
+                            return Err(err(span, "E_RECURSION", "associated type owner depends on itself"));
+                        }
+                    }
+                    for (key, value) in environment {
+                        if key.as_str().starts_with("$family::self-lookup:") { declared.insert(key.clone(), *value); }
+                    }
+                    selected = None;
+                    let ancestors: Vec<usize> = Vec::new();
+                    let mut pending = vec![(declaration, arguments, declared, ancestors)];
+                    let mut seen: Vec<(a::DeclarationId, Vec<Variable>)> = Vec::new();
+                    while let Some((declaration, arguments, mut declared, mut ancestors)) = pending.pop() {
+                        if seen.iter().any(|(owner, previous)| *owner == declaration && self.same_trait_arguments(previous, &arguments)) { continue; }
+                        seen.push((declaration, arguments.clone()));
+                        let a::Item::Trait(owner) = self.source.declarations[declaration].item else { continue; };
+                        let definition = self.source.traits[owner].clone();
+                        let mut declares_member = false;
+                        for item in &definition.associated { declares_member = declares_member || item.name == member; }
+                        if declares_member {
+                            if selected.is_some() {
+                                return Err(err(span, "E_TRAIT", "associated type name is ambiguous between supertraits"));
+                            }
+                            selected = Some((declaration, arguments, declared.clone()));
+                        }
+                        if ancestors.contains(&owner) { continue; }
+                        ancestors.push(owner);
+                        declared.insert(format!("$family::self-lookup:{owner}:{member}"), receiver);
+                        for bound in crate::generics::self_supertraits(self.source, owner) {
+                            let a::Type::Path(path) = self.source.types[bound].kind.clone() else { continue; };
+                            let Some(parent_owner) = crate::generics::bound_identity(self.source, &path).declaration() else { continue; };
+                            if !crate::generics::self_member_reachable(self.source, parent_owner, &member) { continue; }
+                            if let Some((parent, arguments, mut environment)) = self.trait_application(receiver, &path, &declared)? {
+                                for (key, value) in &declared {
+                                    if key.as_str().starts_with("$family::self-lookup:") { environment.insert(key.clone(), *value); }
+                                }
+                                pending.push((parent, arguments, environment, ancestors.clone()));
+                            }
+                        }
+                    }
+                    if selected.is_none() {
+                        return Err(err(span, "E_TRAIT",
+                            "associated type is not declared by the enclosing trait or its supertraits"));
+                    }
+                }
+            }
+        }
+        if selected.is_none() {
+            let headers = self.trait_headers.clone();
+            for (target, bound, arguments, declared) in headers {
+                if !self.same_projection_receiver(target, receiver) { continue; }
+                let a::Type::Path(path) = self.source.types[bound].kind.clone() else { continue; };
+                let Some(declaration) = path.declaration else { continue; };
+                let a::Item::Trait(owner) = self.source.declarations[declaration].item else { continue; };
+                let mut declares_member = false;
+                for item in &self.source.traits[owner].associated { declares_member = declares_member || item.name == member; }
+                if !declares_member { continue; }
+                if let Some((previous, previous_arguments, _)) = &selected {
+                    if *previous != declaration || !self.same_trait_arguments(previous_arguments, &arguments) { return Ok(Some(self.blocked())); }
+                }
+                selected = Some((declaration, arguments, declared));
+            }
+        }
+        let Some((declaration, arguments, mut declared)) = selected else { return Ok(None); };
+        let guarded = declared.clone();
+        for (key, _) in &guarded {
+            if key.as_str().starts_with("$family::self-lookup:") { declared.remove(key); }
+        }
+        let a::Item::Trait(owner) = self.source.declarations[declaration].item else { return Ok(None); };
+        let member_owner = match self.definition.family_members.get(&id) {
+            Some(Some(previous)) if *previous == owner => Some(owner),
+            None => Some(owner),
+            _ => None,
+        };
+        self.definition.family_members.insert(id, member_owner);
+        Ok(Some(self.family_projection(receiver, declaration, &arguments, &member, family, declared, &path.name, span)?))
+    }
+}

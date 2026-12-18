@@ -1,0 +1,572 @@
+//! Bounded direct facts from source claims and independently checked IR.
+use crate::{authority, ir, native, semantic};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Facts { pub records: BTreeMap<String, Vec<String>> }
+pub fn key(kind: &str, identity: &str) -> String { format!("{kind}\t{identity}") }
+impl Facts {
+    fn new() -> Self { Self { records: BTreeMap::new() } }
+    fn add(&mut self, kind: &str, identity: &str, line: String) {
+        let key = key(kind, identity);
+        if !self.records.contains_key(&key) { self.records.insert(key.clone(), Vec::new()); }
+        self.records.get_mut(&key).unwrap().push(line);
+    }
+    fn empty(&mut self, kind: &str, identity: &str) {
+        let key = key(kind, identity);
+        if !self.records.contains_key(&key) { self.records.insert(key, Vec::new()); }
+    }
+}
+pub fn fact(identity: &str, level: &str, kind: &str, value: &str) -> String {
+    format!("{}\tlevel={level}\tfact={kind}\t{value}", semantic::quote(identity))
+}
+fn chunks(value: &str) -> Vec<String> {
+    let bytes = value.as_bytes();
+    let mut result = Vec::new(); let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = (start + 1024usize).min(bytes.len());
+        while end > start && end < bytes.len() && bytes[end] & 192u8 == 128u8 { end -= 1usize; }
+        result.push(value[start..end].to_string()); start = end;
+    }
+    if result.is_empty() { result.push(String::new()); }
+    result
+}
+// Keep shared DAG nodes as references: expanding them into nested source
+// expressions could make a linear checked contract produce exponential text.
+fn specification(clause: &ir::SpecClause) -> String {
+    let mut text = String::new();
+    for (index, node) in clause.nodes.iter().enumerate() {
+        let expression = match node {
+            ir::SpecOp::Bool(value) => format!("{value}"),
+            ir::SpecOp::Int(value) => format!("{value}"),
+            ir::SpecOp::Usize(value) => format!("{value}usize"),
+            ir::SpecOp::ParamLen(index) => format!("arg{index}.len()"),
+            ir::SpecOp::ParamOwnedLen(index) => format!("old(arg{index}.len())"),
+            ir::SpecOp::ResultOwnedLen => "result.len()".to_string(),
+            ir::SpecOp::ResultLen => "result.len()".to_string(),
+            ir::SpecOp::Param(index) => format!("arg{index}"),
+            ir::SpecOp::Result => "result".to_string(),
+            ir::SpecOp::Not(value) => format!("!n{value}"),
+            ir::SpecOp::Binary { op, left, right } => format!("n{left} {} n{right}", op.as_str()),
+        };
+        text.push_str(&format!("n{index} = {expression}; "));
+    }
+    text.push_str(&format!("yield n{}", clause.nodes.len() - 1usize));
+    text
+}
+fn specification_facts(identity: &str, kind: &str, clauses: &[ir::SpecClause], proofs: &BTreeSet<usize>) -> Vec<String> {
+    let mut result = Vec::new();
+    for (index, clause) in clauses.iter().enumerate() {
+        let text = specification(clause);
+        let parts = chunks(&text);
+        let total = parts.len();
+        let truth = if proofs.contains(&index) { "statically-proven" } else { "not-statically-proven" };
+        for (part, text) in parts.iter().enumerate() {
+            result.push(fact(identity, "checked-ir", "contract",
+                &format!("kind={kind} clause={index:016x} nodes={} fragment=checked enforcement=runtime truth={truth} parameters=entry chunk={part:016x} chunks={total} text={} complete={}",
+                    clause.nodes.len(), semantic::quote(text), part + 1usize == total)));
+        }
+    }
+    result
+}
+
+fn bound_names(direction: crate::check::BoundDirection) -> (&'static str, &'static str) {
+    match direction {
+        crate::check::BoundDirection::Lower => ("lower-bound", "minimum"),
+        crate::check::BoundDirection::Upper => ("upper-bound", "maximum"),
+    }
+}
+
+fn signed_result_facts(result: &mut Facts, proved: &mut BTreeSet<usize>,
+    checked: &crate::check::CheckedProgram, index: usize, identity: &str, source: &str) {
+    let function = &checked.program().functions[index];
+    if !function.ensures.iter().any(|clause: &ir::SpecClause| crate::check::signed_result_bound(clause).is_some()) { return; }
+    let Some(range) = crate::check::signed_result_range(checked, index) else { return; };
+    for (clause, spec) in function.ensures.iter().enumerate() {
+        let Some((lower, bound)) = crate::check::signed_result_bound(spec) else { continue; };
+        let (endpoint, established) = if lower {
+            if range.interval.minimum < bound { continue; }
+            ("minimum", range.interval.minimum)
+        } else {
+            if range.interval.maximum > bound { continue; }
+            ("maximum", range.interval.maximum)
+        };
+        proved.insert(clause);
+        for site in &range.returns {
+            let proof = fact(identity, "checked-ir", "contract-proof",
+                &format!("kind=ensures clause={clause:016x} rule=guard-refined-signed-result-range scope=checked-instance bound={bound} {endpoint}={established} return-site={site:016x} enforcement=runtime"));
+            result.add("contracts", identity, proof.clone());
+            result.add("contracts", source, proof);
+        }
+    }
+}
+
+fn source_signature(item: &semantic::Item) -> Vec<String> {
+    let signature = std::str::trim_ascii(item.signature.as_str());
+    let parts = chunks(signature);
+    let total = parts.len();
+    let mut result = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        // Preserve single-chunk spelling; sort longer signatures by fixed-width index.
+        let detail = if total == 1usize {
+            format!("kind={} text={} bytes={} complete=true", item.kind, semantic::quote(part), signature.len())
+        } else {
+            format!("kind={} chunk={index:016x} chunks={total} text={} bytes={} complete={}",
+                item.kind, semantic::quote(part), signature.len(), index + 1usize == total)
+        };
+        let detail = if item.generated_from.is_empty() { detail } else {
+            format!("{detail} origin=generated definition={} expansion={} source-projection=false", semantic::quote(&item.generated_from), item.generated_expansion)
+        };
+        result.push(fact(&item.identity, "source-claim", "signature", &detail));
+    }
+    result
+}
+fn join(values: &BTreeSet<String>) -> String {
+    let mut result = String::new();
+    for value in values {
+        if !result.is_empty() { result.push(','); }
+        result.push_str(value);
+    }
+    result
+}
+fn numbers(values: &[u64]) -> String {
+    let mut result = "[".to_string();
+    for (index, value) in values.iter().enumerate() {
+        if index != 0usize { result.push(','); }
+        result.push_str(&format!("{value}"));
+    }
+    result.push(']'); result
+}
+fn edge(result: &mut Facts, kind: &str, from: &str, to: &str, level: &str, detail: &str) {
+    result.add(kind, from, fact(to, level, kind, detail));
+    result.add(&format!("@{kind}"), from, to.to_string());
+}
+/// Conservative host operations of each admitted instance, including cleanup.
+pub fn reachable_effects(checked: &crate::check::CheckedProgram) -> Vec<BTreeSet<String>> {
+    let mut result = Vec::new();
+    for operations in crate::check::authority_summaries(checked) {
+        let mut names = BTreeSet::new();
+        for operation in operations {
+            if ir::authority_operation(&operation) { names.insert(operation); }
+        }
+        result.push(names);
+    }
+    result
+}
+
+/// The exact checked contract of one function instance.
+struct Contract {
+    parameters: Vec<String>,
+    result: String,
+    origins: Option<ir::ReturnSource>,
+    effects: BTreeSet<String>,
+    requires: Vec<ir::SpecClause>,
+    ensures: Vec<ir::SpecClause>,
+}
+impl Contract {
+    fn same_specification_types(&self, other: &Contract, clauses: &[ir::SpecClause]) -> bool {
+        for clause in clauses {
+            for node in &clause.nodes {
+                let same_type = match node {
+                    ir::SpecOp::Param(index) | ir::SpecOp::ParamLen(index) | ir::SpecOp::ParamOwnedLen(index) =>
+                        self.parameters[*index] == other.parameters[*index],
+                    ir::SpecOp::Result | ir::SpecOp::ResultLen | ir::SpecOp::ResultOwnedLen =>
+                        self.result == other.result,
+                    ir::SpecOp::Bool(_) | ir::SpecOp::Int(_) | ir::SpecOp::Usize(_)
+                    | ir::SpecOp::Not(_) | ir::SpecOp::Binary { .. } => true,
+                };
+                if !same_type { return false; }
+            }
+        }
+        true
+    }
+
+    fn same_specifications(&self, other: &Contract) -> Option<bool> {
+        if !ir::same_spec_clauses(&self.requires, &other.requires)
+            || !ir::same_spec_clauses(&self.ensures, &other.ensures) {
+            return Some(false);
+        }
+        // Positional observations are meaningful only at the checked type.
+        if !self.same_specification_types(other, &self.requires)
+            || !self.same_specification_types(other, &self.ensures) {
+            return None;
+        }
+        Some(true)
+    }
+}
+/// Contracts keyed by checked instance identity, with the source-claim owner.
+pub struct Contracts { instances: BTreeMap<String, (String, Contract)> }
+pub fn contracts(catalog: &semantic::Catalog, checked: &crate::check::CheckedProgram) -> Result<Contracts, String> {
+    let program = checked.program();
+    let type_ids = crate::meaning::verified::type_identities(checked)?;
+    let effects = reachable_effects(checked);
+    let mut instances: BTreeMap<String, (String, Contract)> = BTreeMap::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        let mut parameters: Vec<String> = Vec::new();
+        for local in 0usize..function.params { parameters.push(type_ids[function.locals[local].ty].clone()); }
+        let contract = Contract { parameters, result: type_ids[function.result].clone(),
+            origins: function.return_source.clone(), effects: effects[index].clone(),
+            requires: function.requires.clone(), ensures: function.ensures.clone() };
+        instances.insert(catalog.instance_ids[index].clone(), (catalog.instance_sources[index].clone(), contract));
+    }
+    Ok(Contracts { instances })
+}
+pub fn predicate(name: &str) -> bool {
+    matches!(name, "same-signature" | "same-return-origins" | "same-effect-summary" | "contracts-unchanged")
+}
+/// None means the instance pair cannot be compared under this predicate.
+fn same(predicate: &str, old: &Contract, new: &Contract) -> Option<bool> {
+    let signature = old.parameters == new.parameters && old.result == new.result;
+    match predicate {
+        "same-signature" => Some(signature),
+        // Origin projections index the declared parameter and result types.
+        "same-return-origins" => if old.origins != new.origins { Some(false) } else if signature { Some(true) } else { None },
+        "same-effect-summary" => Some(old.effects == new.effects),
+        "contracts-unchanged" => old.same_specifications(new),
+        _ => None,
+    }
+}
+/// PROVEN requires one exact equal contract for every checked instance on both
+/// sides. Any unequal instance is VIOLATED; incomplete coverage is UNKNOWN.
+pub fn require(predicate: &str, identity: &str, before: &Contracts, after: &Contracts) -> (String, String) {
+    let mut old_ids: BTreeSet<String> = BTreeSet::new();
+    let mut new_ids: BTreeSet<String> = BTreeSet::new();
+    for (id, (source, _)) in &before.instances { if source == identity { old_ids.insert(id.clone()); } }
+    for (id, (source, _)) in &after.instances { if source == identity { new_ids.insert(id.clone()); } }
+    let mut incomparable = false;
+    for id in &old_ids {
+        if !new_ids.contains(id) { continue; }
+        let old = &before.instances.get(id).unwrap().1;
+        let new = &after.instances.get(id).unwrap().1;
+        match same(predicate, old, new) {
+            Some(false) => {
+                let mut detail = format!("instance={}", semantic::quote(id));
+                if predicate == "same-effect-summary" {
+                    detail.push_str(&format!(" before={} after={}", semantic::quote(&join(&old.effects)), semantic::quote(&join(&new.effects))));
+                }
+                return ("VIOLATED".to_string(), detail);
+            }
+            None => incomparable = true,
+            Some(true) => {}
+        }
+    }
+    if old_ids.is_empty() && new_ids.is_empty() {
+        return ("UNKNOWN".to_string(), "reason=no-checked-instance".to_string());
+    }
+    if old_ids != new_ids {
+        return ("UNKNOWN".to_string(), format!("reason=instance-coverage-changed before={} after={}", old_ids.len(), new_ids.len()));
+    }
+    if incomparable {
+        let reason = if predicate == "contracts-unchanged" { "observed-type-changed" } else { "signature-changed" };
+        return ("UNKNOWN".to_string(), format!("reason={reason}"));
+    }
+    ("PROVEN".to_string(), format!("instances={}", old_ids.len()))
+}
+pub fn build(catalog: &semantic::Catalog, checked: &crate::check::CheckedProgram) -> Result<Facts, String> {
+    build_emitted(catalog, checked, &BTreeMap::new())
+}
+pub fn build_emitted(catalog: &semantic::Catalog, checked: &crate::check::CheckedProgram, native_sizes: &BTreeMap<String, usize>) -> Result<Facts, String> {
+    let mut result = Facts::new();
+    result.add("meta", "crate", fact("crate", "source-claim", "snapshot",
+        &format!("source={} items={} unresolved={} freshness=not-asserted", catalog.input_digest, catalog.items.len(), catalog.unresolved.len())));
+    result.empty("outline", "crate"); result.empty("@outline", "crate");
+    for source in &catalog.module_sources {
+        result.empty("file-outline", &source.file);
+        result.empty("@file-neighborhood", &source.file);
+        if source.identity != "crate" && !catalog.by_identity.contains_key(&source.identity) {
+            result.add("meta", &source.identity, fact(&source.identity, "source-claim", "module-root", "kind=module"));
+        }
+    }
+    for (slot, owner) in &catalog.namespace_slots {
+        if slot != owner { result.add("@namespace-slot", slot, owner.clone()); }
+    }
+    for item in &catalog.items {
+        let anchor = if item.generated_expansion == "macro-rules" { "invocation-anchor" } else { "definition-anchor" };
+        let origin = if item.generated_from.is_empty() { String::new() } else {
+            format!(" origin=generated definition={} source-projection=false span={anchor}", semantic::quote(&item.generated_from))
+        };
+        result.add("meta", &item.identity, fact(&item.identity, "source-claim", "item",
+            &format!("kind={} parent={} file={} start={} end={} file-sha256={} item-sha256={} references-complete={}{}",
+                item.kind, semantic::quote(&item.parent), semantic::quote(&item.file), item.start, item.end,
+                item.file_digest, item.text_digest, item.references_complete, origin)));
+        result.add("neighborhood", &item.identity, fact(&item.identity, "source-claim", "direct-neighborhood",
+            &format!("edges=direct-only transitive=false reference-coverage={} users-coverage=recorded-sites checked-instance-coverage=demanded source-freshness=not-asserted",
+                if item.references_complete { "complete" } else { "partial-unavailable" })));
+        if item.generated_from.is_empty() {
+            result.add("meta", &item.identity, fact(&item.identity, "source-claim", "identity",
+                &format!("signature={} body={} scope=semantic-namespace-path body-locals=token-body-epoch",
+                    item.signature_digest, item.body_digest)));
+        } else {
+            result.add("meta", &item.identity, fact(&item.identity, "source-claim", "origin",
+                &format!("origin=generated definition={} expansion={} source-projection=false span={anchor}",
+                    semantic::quote(&item.generated_from), item.generated_expansion)));
+            result.add("meta", &item.identity, fact(&item.identity, "source-claim", "identity",
+                &format!("signature={} derived-epoch={} scope=semantic-namespace-path body-locals=derived-declaration-epoch epoch-domain={}",
+                    item.signature_digest, item.body_digest, semantic::generated_epoch_domain(&item.generated_expansion))));
+        }
+        // An external module declaration belongs to its parent's file. Its
+        // children are entry points in the loaded file and retain their IDs.
+        let file_top_level = item.generated_from.is_empty()
+            && !catalog.by_identity.get(&item.parent).is_some_and(|index| catalog.items[*index].file == item.file);
+        for signature in source_signature(item) {
+            result.add("signature", &item.identity, signature.clone());
+            if file_top_level {
+                result.add("file-outline", &item.file, signature.clone());
+            }
+            result.add("outline", &item.parent, signature);
+        }
+        result.add("@outline", &item.parent, item.identity.clone());
+        if file_top_level { result.add("@file-neighborhood", &item.file, item.identity.clone()); }
+        if item.generated_from.is_empty() {
+            for (index, chunk) in chunks(&item.text).iter().enumerate() {
+                result.add("text", &item.identity, fact(&item.identity, "source-claim", "text",
+                    &format!("chunk={index:016x} value={}", semantic::quote(chunk))));
+            }
+        } else {
+            result.add("text", &item.identity, fact(&item.identity, "source-claim", "text-unavailable",
+                &format!("reason=generated-definition definition={} expansion={} source-projection=false",
+                    semantic::quote(&item.generated_from), item.generated_expansion)));
+        }
+        let type_fact = if matches!(item.kind.as_str(), "binding" | "call-site") { if item.type_resolved { "inferred-type" } else { "type-unavailable" } }
+            else if matches!(item.kind.as_str(), "module" | "trait" | "implementation") { "source-kind" } else { "declared-type" };
+        result.add("type", &item.identity, fact(&item.identity, "source-claim", type_fact,
+            &format!("value={}", semantic::quote(&item.type_name))));
+
+    }
+    for implementation in &catalog.implementations {
+        let identity = &implementation.identity; let target = &implementation.target; let trait_name = &implementation.trait_name;
+        for which in 0usize..2usize {
+            let name = if which == 0usize { target } else { trait_name };
+            if name.is_empty() { continue; }
+            let selected = if which == 0usize { &implementation.target_key } else { &implementation.trait_key };
+            if !catalog.by_identity.contains_key(selected) {
+                let kind = if selected.starts_with("builtin@") { "builtin" } else { "type-name" };
+                result.add("meta", selected, fact(selected, "source-claim", "type-name", &format!("kind={kind} value={}", semantic::quote(name))));
+            }
+            edge(&mut result, "impls", selected, identity, "source-claim", &format!("target={} trait={}", semantic::quote(target), semantic::quote(trait_name)));
+            if let Some(at) = selected.find('<') {
+                let base = selected[..at].to_string();
+                if !catalog.by_identity.contains_key(&base) {
+                    let display = match name.find('<') { Some(at) => &name[..at], None => name.as_str() };
+                    let kind = if base.starts_with("builtin@") { "builtin" } else { "type-family" };
+                    result.add("meta", &base, fact(&base, "source-claim", "type-name", &format!("kind={kind} value={}", semantic::quote(display))));
+                }
+                edge(&mut result, "impls", &base, identity, "source-claim", &format!("target={} trait={}", semantic::quote(target), semantic::quote(trait_name)));
+            }
+        }
+    }
+    for reference in &catalog.references {
+        edge(&mut result, "references", &reference.owner, &reference.target, "source-claim",
+            &format!("from={} file={} start={} end={} kind={}", semantic::quote(&reference.owner),
+                semantic::quote(&reference.file), reference.start, reference.end, reference.kind));
+        edge(&mut result, "uses", &reference.target, &reference.owner, "source-claim",
+            &format!("target={} file={} start={} end={} kind={}", semantic::quote(&reference.target),
+                semantic::quote(&reference.file), reference.start, reference.end, reference.kind));
+        edge(&mut result, "dependents", &reference.target, &reference.owner, "source-claim", "change=signature conservative=true");
+    }
+    for reference in &catalog.generated_references {
+        let index = catalog.by_identity.get(&reference.owner)
+            .ok_or_else(|| -> String { format!("{} E_IDENTITY_ORIGIN generated reference owner is absent", semantic::quote(&reference.owner)) })?;
+        let owner = &catalog.items[*index];
+        let detail = format!("owner={} definition={} origin=generated expansion={} source-projection=false anchor-file={} anchor-start={} anchor-end={} kind={}",
+            semantic::quote(&reference.owner), semantic::quote(&owner.generated_from), owner.generated_expansion,
+            semantic::quote(&reference.file), reference.start, reference.end, reference.kind);
+        if reference.target.is_empty() {
+            result.add("references", &reference.owner, fact(&reference.owner, "source-claim", "generated-reference",
+                &format!("{detail} target=unavailable claim=partial")));
+        } else {
+            edge(&mut result, "references", &reference.owner, &reference.target, "source-claim", &detail);
+            edge(&mut result, "uses", &reference.target, &reference.owner, "source-claim", &detail);
+            edge(&mut result, "dependents", &reference.target, &reference.owner, "source-claim",
+                &format!("{detail} change=signature conservative=true"));
+        }
+    }
+    for reference in &catalog.unresolved {
+        result.add("references", &reference.owner, fact(&reference.owner, "source-claim", "unresolved-reference",
+            &format!("file={} start={} end={} kind={} claim=partial",
+                semantic::quote(&reference.file), reference.start, reference.end, reference.kind)));
+    }
+    let program = checked.program();
+    let relations = authority::relations(checked);
+    let effects = crate::check::authority_summaries(checked);
+    let mut checked_sources = BTreeSet::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        let identity = &catalog.instance_ids[index];
+        let source = &catalog.instance_sources[index];
+        let source_mapping = if source.is_empty() { "unavailable" } else { source.as_str() };
+        if !source.is_empty() { checked_sources.insert(source.clone()); }
+        let mut parameters = String::new();
+        for parameter in 0usize..function.params {
+            if !parameters.is_empty() { parameters.push_str(", "); }
+            parameters.push_str(&semantic::ir_type_name(program, function.locals[parameter].ty));
+        }
+        let checked_signature = fact(identity, "checked-ir", "checked-signature",
+            &format!("source-claim={} parameters={} result={} instance={} signature-coverage=checked-instance-only",
+                semantic::quote(source_mapping), semantic::quote(&parameters),
+                semantic::quote(&semantic::ir_type_name(program, function.result)), semantic::quote(identity)));
+        result.add("checked-signature", identity, checked_signature.clone());
+        if !source.is_empty() { result.add("checked-signature", source, checked_signature); }
+        let native_size = match native_sizes.get(&function.name) {
+            Some(bytes) => format!("native-bytes={bytes} native-emitted={} native-size=producer-measurement", *bytes != 0usize),
+            None => "native-bytes=unavailable".to_string(),
+        };
+        let instance = fact(identity, "checked-ir", "instance",
+            &format!("source-claim={} arguments={} ir-operations={} {}",
+                semantic::quote(source_mapping), semantic::quote(&catalog.instance_arguments[index]), function.body.len(), native_size));
+
+        result.add("instances", identity, instance.clone());
+        if !source.is_empty() { result.add("instances", source, instance); }
+        result.add("meta", identity, fact(identity, "checked-ir", "function", &format!("source-claim={}", semantic::quote(source_mapping))));
+        result.add("type", identity, fact(identity, "checked-ir", "result", &format!("type={}", semantic::quote(&semantic::ir_type_name(program, function.result)))));
+        for (local_index, local) in function.locals.iter().enumerate() {
+            result.add("type", identity, fact(&format!("{}::local:{}", identity, local_index), "checked-ir", "local",
+                &format!("name={} type={} mutable={} parameter={}", semantic::quote(&local.name),
+                    semantic::quote(&semantic::ir_type_name(program, local.ty)), local.mutable, local_index < function.params)));
+        }
+        let summary = fact(identity, "checked-ir", "authority", &crate::check::authority_fact(function, &effects[index]));
+        result.add("authority", identity, summary.clone());
+        if !source.is_empty() { result.add("authority", source, summary); }
+        // The catalog selects the display destination, never proof evidence.
+        // Do not project this fact onto a trait declaration or its adapters.
+        let mut concrete_method = false;
+        let mut free_function = false;
+        if let Some(item) = catalog.by_identity.get(source) {
+            let item = &catalog.items[*item];
+            let parent = catalog.by_identity.get(&item.parent).map(|parent| catalog.items[*parent].kind.as_str());
+            concrete_method = parent == Some("implementation");
+            free_function = item.kind == "function" && (parent.is_none() || parent == Some("module"));
+        }
+        let proofs = if concrete_method { crate::check::proved_result_bounds(checked, index) } else { Vec::new() };
+        let mut proved = BTreeSet::new();
+        for proof in &proofs { proved.insert(proof.clause); }
+        if free_function {
+            signed_result_facts(&mut result, &mut proved, checked, index, identity, source);
+        }
+        let truth = if proved.is_empty() { "not-statically-proven" } else { "see-clauses" };
+        let summary = fact(identity, "checked-ir", "contracts",
+            &format!("requires={} ensures={} fragment=checked enforcement=runtime truth={truth} parameters=entry",
+                function.requires.len(), function.ensures.len()));
+        result.add("contracts", identity, summary.clone());
+        if !source.is_empty() { result.add("contracts", source, summary); }
+        let no_proofs = BTreeSet::new();
+        for clause in specification_facts(identity, "requires", &function.requires, &no_proofs) {
+            result.add("contracts", identity, clause.clone());
+            if !source.is_empty() { result.add("contracts", source, clause); }
+        }
+        for clause in specification_facts(identity, "ensures", &function.ensures, &proved) {
+            result.add("contracts", identity, clause.clone());
+            if !source.is_empty() { result.add("contracts", source, clause); }
+        }
+        for proof in proofs {
+            let (rule, endpoint) = bound_names(proof.direction);
+            let row = fact(identity, "checked-ir", "contract-proof",
+                &format!("kind=ensures clause={:016x} rule=constant-return-{rule} scope=checked-instance bound={} {endpoint}={} enforcement=runtime",
+                    proof.clause, proof.bound, proof.established));
+            result.add("contracts", identity, row.clone());
+            if !source.is_empty() { result.add("contracts", source, row); }
+        }
+        for proof in crate::check::proved_call_requires(checked, index) {
+            let (rule, endpoint) = bound_names(proof.direction);
+            let evidence = match proof.evidence {
+                crate::check::RequiresEvidence::Literal { producer_site } =>
+                    format!("producer-site={producer_site:016x} rule=constant-argument-{rule}"),
+                crate::check::RequiresEvidence::ProvedResult { producer_site, producer_clause } => {
+                    let ir::Op::Call { function, .. } = &function.body[producer_site].op else { unreachable!() };
+                    format!("producer-site={producer_site:016x} rule=proved-result-{rule} evidence-callee={} evidence-clause={producer_clause:016x}", semantic::quote(&catalog.instance_ids[*function]))
+                }
+                crate::check::RequiresEvidence::GuardRefinement => "rule=guard-refined-lower-bound".to_string(),
+            };
+            let row = fact(identity, "checked-ir", "contract-proof",
+                &format!("kind=requires clause={:016x} scope=checked-call-site site={:016x} callee={} parameter={} bound={} {endpoint}={} {evidence} enforcement=runtime",
+                    proof.clause, proof.site, semantic::quote(&catalog.instance_ids[proof.callee]), proof.parameter, proof.bound, proof.established));
+            result.add("contracts", identity, row.clone());
+            if !source.is_empty() { result.add("contracts", source, row); }
+        }
+        for proof in crate::check::proved_index_bounds(checked, index) {
+            let rule = match proof.evidence {
+                crate::check::IndexBoundsEvidence::GuardRefinedSliceLength => "guard-refined-slice-index-bound",
+            };
+            let row = fact(identity, "checked-ir", "contract-proof",
+                &format!("kind=index-bounds scope=checked-index-site site={:016x} descriptor={} projection={} index={} minimum={} rule={rule} enforcement=runtime",
+                    proof.site, proof.descriptor, proof.projection, proof.index, proof.minimum));
+            result.add("contracts", identity, row.clone());
+            if !source.is_empty() { result.add("contracts", source, row); }
+        }
+        for (callee, cleanup) in &relations[index].calls {
+            let target = &catalog.instance_ids[*callee];
+            let detail = format!("caller={} cleanup={}", semantic::quote(identity), cleanup);
+            edge(&mut result, "callees", identity, target, "checked-ir", &detail);
+            edge(&mut result, "callers", target, identity, "checked-ir", &format!("callee={} cleanup={}", semantic::quote(target), cleanup));
+            let target_source = &catalog.instance_sources[*callee];
+            if !source.is_empty() && !target_source.is_empty() {
+                edge(&mut result, "callees", source, target_source, "checked-ir",
+                    &format!("caller-instance={} callee-instance={} mapping=source-claim cleanup={}", semantic::quote(identity), semantic::quote(target), cleanup));
+                edge(&mut result, "callers", target_source, source, "checked-ir",
+                    &format!("caller-instance={} callee-instance={} mapping=source-claim cleanup={}", semantic::quote(identity), semantic::quote(target), cleanup));
+                edge(&mut result, "dependents", target_source, source, "source-claim", "change=signature checked-instance-call=true conservative=true");
+            }
+        }
+    }
+    for item in &catalog.items {
+        if !checked_sources.contains(&item.identity) {
+            result.add("checked-signature", &item.identity, fact(&item.identity, "protocol", "unavailable",
+                "kind=checked-signature reason=no-demanded-checked-instance source-signature-is-only-a-source-claim"));
+        }
+    }
+    let layouts = native::semantic::layouts(checked).map_err(|problem| problem.message)?;
+    let type_ids = crate::meaning::verified::type_identities(checked)?;
+    for (index, ty) in program.types.iter().enumerate() {
+        let name = semantic::ir_type_name(program, index);
+        let identity_name = semantic::ir_identity_type_name(program, index);
+        let identity = format!("ir:type:{identity_name}");
+        let nominal = semantic::ir_type_is_nominal(ty);
+        let selected = semantic::ir_type_key(catalog, ty, &identity_name);
+        let layout = &layouts[index];
+        let line = fact(&identity, "checked-ir", "layout",
+            &format!("target=linux-x86_64 bytes={} alignment={} fields={} cleanup={} representation-id={} representation-domain=velvalia-ir-type-identity-linux-x86_64-1",
+                layout.bytes, layout.alignment, numbers(&layout.fields), layout.cleanup, type_ids[index]));
+        result.add("layout", &identity, line.clone());
+        result.add("layout", &selected, line);
+        let type_fact = fact(&identity, "checked-ir", "type", &format!("name={} representation-id={} representation-domain=velvalia-ir-type-identity-linux-x86_64-1", semantic::quote(&name), type_ids[index]));
+        result.add("type", &identity, type_fact.clone());
+        result.add("type", &selected, type_fact);
+        if !catalog.by_identity.contains_key(&selected) {
+            let kind = if selected.starts_with("builtin@") { "builtin" } else { "type-name" };
+            result.add("meta", &selected, fact(&selected, "checked-ir", "type-name", &format!("kind={kind} name={}", semantic::quote(&name))));
+        }
+        for (variant, offsets) in layout.variants.iter().enumerate() {
+            result.add("layout", &identity, fact(&identity, "checked-ir", "variant-layout",
+                &format!("variant={variant} fields={}", numbers(offsets))));
+        }
+        result.add("meta", &identity, fact(&identity, "checked-ir", "type", &format!("name={}", semantic::quote(&name))));
+        let base = match identity_name.find('<') { Some(at) => &identity_name[..at], None => &identity_name };
+        let base_identity = semantic::type_key(catalog, base);
+        if nominal && base != identity_name.as_str() && catalog.by_identity.contains_key(&base_identity) {
+            result.add("layout", &base_identity, fact(&identity, "checked-ir", "layout",
+                &format!("target=linux-x86_64 bytes={} alignment={} source-claim={} representation-id={} representation-domain=velvalia-ir-type-identity-linux-x86_64-1", layout.bytes, layout.alignment, semantic::quote(&base_identity), type_ids[index])));
+        }
+    }
+    let records = std::mem::replace(&mut result.records, BTreeMap::new());
+    let mut metadata_count = 0usize;
+    for (key, mut lines) in records {
+        if key.starts_with("meta\t") {
+            if !catalog.selector_kinds.contains_key(&key[5usize..].to_string()) {
+                return Err(format!("{} E_IDENTITY published metadata is absent from selector candidates", semantic::quote(&key[5usize..])));
+            }
+            metadata_count += 1usize;
+        }
+        lines.sort();
+        let old = std::mem::replace(&mut lines, Vec::new());
+        let mut previous: Option<String> = None;
+        for line in old {
+            let different = match &previous { Some(old) => old != &line, None => true };
+            if different {
+                previous = Some(line.clone()); lines.push(line);
+            }
+        }
+        result.records.insert(key, lines);
+    }
+    if metadata_count != catalog.selector_kinds.len() {
+        return Err("E_IDENTITY selector candidates include unpublished metadata".to_string());
+    }
+    Ok(result)
+}

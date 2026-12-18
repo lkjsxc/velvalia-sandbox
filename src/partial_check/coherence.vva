@@ -1,0 +1,228 @@
+use super::*;
+use crate::syntax::footprint::{RefusedHead, RefusedImplementation};
+
+fn exact_head(program: &a::Program, name: &str, item: a::Item) -> bool {
+    match item {
+        a::Item::Struct(index) => {
+            let value = &program.structs[index];
+            name == crate::names::qualified(&value.module, &value.name)
+        }
+        a::Item::Enum(index) => {
+            let value = &program.enums[index];
+            name == crate::names::qualified(&value.module, &value.name)
+        }
+        a::Item::Trait(index) => {
+            let value = &program.traits[index];
+            name == crate::names::qualified(&value.module, &value.name)
+        }
+        a::Item::Alias(index) => {
+            let value = &program.aliases[index];
+            name == crate::names::qualified(&value.module, &value.name)
+        }
+        _ => false,
+    }
+}
+
+fn head_binding(program: &a::Program, resolver: &Resolver<'_>, failures: &[Recovery],
+    head: &RefusedHead) -> Option<(String, Option<a::Item>)> {
+    let path = head.path.as_ref()?;
+    let module = head.scope?;
+    let scope = head.block.map(|id| program.scopes.len() + id).unwrap_or(module);
+    if resolver.generic(head.span, path) { return None; }
+    let trace = resolver.diagnostic_trace(scope, path, Namespace::Type, head.span, true).ok()?;
+    if trace.reads.is_empty() { return None; }
+    for read in &trace.reads {
+        let owner = module_scope(program, read.owner);
+        if program.scopes.iter().filter(|scope| scope.path == program.scopes[owner].path).count() != 1usize {
+            return None;
+        }
+        for failure in failures {
+            if !failure.namespace { continue; }
+            let owner = failure.block.map(|id| program.scopes.len() + id).unwrap_or(failure.scope);
+            if owner != read.owner && !global(failure) && failure.scope < program.scopes.len()
+                && failure.block.is_none_or(|block| block < program.blocks.len()) { continue; }
+            // The ordinary resolver still receives all namespace poison. A
+            // complete syntax probe may exclude spelling changes to this type
+            // slot for the purpose of comparing an omitted receiver only.
+            if let Some(declarations) = &failure.declarations {
+                if declarations.open_type_names || declarations.type_names.contains(&read.spelling) { return None; }
+                continue;
+            }
+            if failure.names.is_empty() || failure.names.contains(&read.spelling) { return None; }
+        }
+    }
+    let (name, item) = trace.result?;
+    if let Some(item) = item {
+        if !exact_head(program, &name, item) { return None; }
+    }
+    Some((name, item))
+}
+
+pub(super) fn authenticate(program: &a::Program, resolver: &Resolver<'_>, failures: &mut [Recovery]) {
+    for index in 0usize..failures.len() {
+        let Some(mut footprint) = failures[index].declarations.clone() else { continue; };
+        for at in 0usize..footprint.implementations.len() {
+            let implementation = &mut footprint.implementations[at];
+            let receiver = head_binding(program, resolver, failures, &implementation.receiver);
+            implementation.receiver.binding = receiver;
+            if let Some(head) = &mut implementation.trait_head {
+                let binding = head_binding(program, resolver, failures, head);
+                head.binding = binding;
+            }
+        }
+        failures[index].declarations = Some(footprint);
+    }
+}
+
+fn source_nominal(head: &RefusedHead) -> Option<a::Item> {
+    match &head.binding {
+        Some((_, Some(item))) if matches!(item, a::Item::Struct(_) | a::Item::Enum(_)) => Some(*item),
+        _ => None,
+    }
+}
+fn intrinsic(head: &RefusedHead) -> Option<&str> {
+    match &head.binding {
+        Some((name, None)) if crate::resolve::intrinsic_type_name(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+fn disjoint(head: &RefusedHead, receiver: &Receiver) -> bool {
+    head.reference || head.concrete_shape || source_nominal(head).is_some_and(|item|
+        !matches!(receiver, Receiver::Struct(index) if item == a::Item::Struct(*index)))
+        || intrinsic(head).is_some_and(|name| !matches!(receiver, Receiver::Scalar(target) if target == name))
+}
+fn trait_identity(head: &RefusedHead) -> Option<TraitIdentity> {
+    match &head.binding {
+        Some((_, Some(a::Item::Trait(index)))) => Some(TraitIdentity::Declared(*index)),
+        Some((name, None)) if crate::generics::builtin_trait(name) => Some(TraitIdentity::Builtin(name.clone())),
+        _ => None,
+    }
+}
+fn has_member(implementation: &RefusedImplementation, name: &str) -> bool {
+    for candidate in &implementation.members {
+        if candidate.as_str() == name { return true; }
+    }
+    false
+}
+fn nominal_overlap(head: &RefusedHead, item: a::Item) -> bool {
+    !head.concrete_shape && intrinsic(head).is_none()
+        && source_nominal(head).is_none_or(|other| other == item)
+}
+
+impl<'a> Inspector<'a> {
+    pub(super) fn refused_concrete(&self, failure: &Recovery, receiver: Option<&Receiver>,
+        application: Option<&(TraitIdentity, Vec<String>)>, derives: &[String], member: Option<&str>) -> bool {
+        if !failure.coherence { return false; }
+        if let Some(footprint) = &failure.declarations {
+            for implementation in &footprint.implementations {
+                if let Some(receiver) = receiver {
+                    // Keep the already-retained exact applied arguments of a
+                    // refused member's primary owner. Nested probe-only
+                    // implementations still require their own comparison.
+                    if let Some(owner) = self.recovery_owner(failure) {
+                        if owner.span == implementation.span
+                            && !self.possibly_applicable(owner, receiver, application, derives) { continue; }
+                    }
+                    if disjoint(&implementation.receiver, receiver) { continue; }
+                }
+                // The blocker survey may have a receiver before it has either
+                // a selected trait application or an inherent member name.
+                // Without that selection any overlapping header can compete.
+                if application.is_none() && member.is_none() { return true; }
+                let Some(head) = &implementation.trait_head else {
+                    if application.is_none() && member.is_none_or(|name| has_member(implementation, name)) { return true; }
+                    continue;
+                };
+                let Some(identity) = trait_identity(head) else { return true; };
+                if matches!(&identity, TraitIdentity::Builtin(name) if name == "Drop" || derives.contains(name)) {
+                    return true;
+                }
+                // Applied arguments can still change overlap within one trait.
+                // A different canonical trait is sufficient to exclude it.
+                if application.is_some_and(|(selected, _)| &identity == selected) { return true; }
+            }
+            return false;
+        }
+        match (self.recovery_owner(failure), receiver) {
+            (Some(owner), Some(receiver)) => self.possibly_applicable(owner, receiver, application, derives),
+            _ => true,
+        }
+    }
+
+    pub(super) fn refused_abstract(&self, failure: &Recovery, member: Option<&str>) -> bool {
+        if !failure.coherence { return false; }
+        let Some(footprint) = &failure.declarations else { return true; };
+        footprint.implementations.iter().any(|implementation| {
+            let head = &implementation.receiver;
+            if head.concrete_shape || source_nominal(head).is_some() || intrinsic(head).is_some() { return false; }
+            let Some(member) = member else { return true; };
+            if let Some(head) = &implementation.trait_head {
+                match trait_identity(head) {
+                    Some(TraitIdentity::Declared(_)) => return false,
+                    None => return true,
+                    _ => (),
+                }
+            }
+            has_member(implementation, member)
+        })
+    }
+
+    pub(super) fn refused_nominal(&self, failure: &Recovery, item: a::Item) -> bool {
+        if !failure.coherence { return false; }
+        if let Some(footprint) = &failure.declarations {
+            return footprint.implementations.iter().any(|implementation| {
+                let head = &implementation.receiver;
+                if !nominal_overlap(head, item) { return false; }
+                if implementation.trait_head.is_some() || head.reference || source_nominal(head) != Some(item) {
+                    return true;
+                }
+                // An inherent implementation cannot change layout or cleanup.
+                // The nominal closure retains all ordinary inherent members.
+                // Omit an exact footprint only if none of those can overlap.
+                for retained in &self.program.impls {
+                    if retained.trait_ty.is_some() || self.nominal_disjoint(retained.target, item) { continue; }
+                    for method in &retained.methods {
+                        if has_member(implementation, &self.program.functions[*method].name) { return true; }
+                    }
+                    for constant in &retained.constants {
+                        if has_member(implementation, &self.program.constants[*constant].name) { return true; }
+                    }
+                }
+                false
+            });
+        }
+        self.recovery_owner(failure).is_none_or(|owner| !self.nominal_disjoint(owner.target, item))
+    }
+
+    pub(super) fn refused_method(&self, failure: &Recovery, item: a::Item, name: &str) -> bool {
+        failure.declarations.as_ref().is_some_and(|footprint|
+            footprint.implementations.iter().any(|implementation| implementation.trait_head.is_none()
+                && nominal_overlap(&implementation.receiver, item) && has_member(implementation, name)))
+    }
+
+    pub(super) fn refused_library(&self, implementation: &RefusedImplementation, plan: &Plan) -> bool {
+        source_nominal(&implementation.receiver).is_none_or(|item| {
+            let span = match item {
+                a::Item::Struct(index) => self.program.structs[index].span,
+                a::Item::Enum(index) => self.program.enums[index].span,
+                _ => return true,
+            };
+            library_scope(self.program, span.file) || plan.nominals.contains(&item)
+        })
+    }
+
+    pub(super) fn refused_library_candidate(&self, implementation: &RefusedImplementation, plan: &Plan) -> bool {
+        let receiver = &implementation.receiver;
+        matches!(&receiver.binding, Some((_, Some(a::Item::Alias(_)))))
+            || receiver.indirect_path && implementation.trait_head.is_none()
+            || source_nominal(receiver).is_some_and(|item| plan.nominals.contains(&item)
+            || derives::library_item(self.program, item)
+                && crate::elaborate::container_replay::plain_nominal_item(self.program, item))
+    }
+
+    pub(super) fn refused_selected_member(&self, failure: &Recovery, owner: &a::Impl, name: &str) -> bool {
+        failure.declarations.as_ref().is_some_and(|footprint|
+            footprint.implementations.iter().any(|implementation| implementation.span == owner.span
+                && !has_member(implementation, name)))
+    }
+}

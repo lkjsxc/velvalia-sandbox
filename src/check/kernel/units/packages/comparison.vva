@@ -1,0 +1,243 @@
+//! A bounded order proof over the actual typed call closure.
+use super::super::super::{check_function, spec_flow, TypeFacts};
+use super::super::super::spec_flow::Edge;
+use crate::diagnostic::Diagnostic;
+use crate::ir::{self, BinaryOp, Function, Instruction, Op, Place, Program, Projection, TypeKind};
+
+const MAX_FUNCTIONS: usize = 8usize;
+const MAX_ROWS: usize = 128usize;
+const MAX_LOCALS: usize = 64usize;
+const MAX_STEPS: usize = 512usize;
+
+#[derive(Clone, Copy)]
+enum Domain { Integer, Tags(usize) }
+
+struct Proof<'a> {
+    program: &'a Program,
+    actual: usize,
+    ordering: usize,
+    domain: Domain,
+    excluded: &'a [usize],
+}
+
+#[derive(Clone, Copy)]
+enum Value {
+    Reference(usize),
+    Operand(usize),
+    Scalar(i64),
+    Tag(usize),
+}
+
+fn deref(place: &Place) -> bool {
+    place.projections.as_slice() == &[Projection::Deref]
+}
+
+fn relation(op: BinaryOp, left: i64, right: i64) -> Option<i64> {
+    Some(match op {
+        BinaryOp::Eq => left == right,
+        BinaryOp::Ne => left != right,
+        BinaryOp::Lt => left < right,
+        BinaryOp::Le => left <= right,
+        BinaryOp::Gt => left > right,
+        BinaryOp::Ge => left >= right,
+        _ => return None,
+    } as i64)
+}
+
+impl<'a> Proof<'a> {
+    fn shared(&self, ty: usize) -> bool {
+        matches!(self.program.types[ty].kind, TypeKind::Ref { inner, mutable: false } if inner == self.actual)
+    }
+
+    fn valid_row(&self, function: &Function, row: &Instruction) -> bool {
+        match &row.op {
+            Op::Int { dst, value } => {
+                let ty = function.locals[*dst].ty;
+                if ty == ir::BOOL { return *value == 0i64 || *value == 1i64; }
+                matches!(self.domain, Domain::Tags(_))
+                    && ((ty == ir::I32 && *value >= -1i64 && *value <= 2i64)
+                        || (ty == ir::U64 && *value >= 0i64 && *value <= 2i64))
+            }
+            Op::Read { place, moving, .. } => place.projections.is_empty() || (!*moving && deref(place)),
+            Op::Borrow { place, mutable: false, .. } => deref(place),
+            Op::Assign { place, .. } | Op::Drop { place } | Op::DropIf { place } => place.projections.is_empty(),
+            Op::Binary { op, .. } => relation(*op, 0i64, 0i64).is_some(),
+            Op::Variant { dst, fields, .. } => function.locals[*dst].ty == self.ordering && fields.is_empty(),
+            Op::TagTest { place, .. } => place.projections.is_empty() || deref(place),
+            Op::Call { .. } | Op::If { .. } | Op::Else | Op::End | Op::Return { .. } | Op::Trap { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn visit(&self, target: usize, facts: &TypeFacts, active: &mut Vec<usize>,
+        closed: &mut Vec<usize>) -> Result<(), Diagnostic> {
+        if closed.contains(&target) { return Ok(()); }
+        if active.contains(&target) || self.excluded.contains(&target)
+            || active.len() + closed.len() >= MAX_FUNCTIONS {
+            return Err(super::problem("package comparison closure is recursive or exceeds its function limit"));
+        }
+        let f = self.program.functions.get(target)
+            .ok_or_else(|| super::problem("package comparison target is out of range"))?;
+        if f.params != 2usize || f.body.is_empty() || f.body.len() > MAX_ROWS || f.locals.len() > MAX_LOCALS
+            || f.test || f.return_source.is_some() || f.authority.is_some()
+            || !f.requires.is_empty() || !f.ensures.is_empty()
+            || !f.locals[..f.params].iter().all(|local| !local.mutable && self.shared(local.ty))
+            || (f.result != ir::BOOL && f.result != ir::I32 && f.result != self.ordering) {
+            return Err(super::problem("package comparison requires a bounded ordinary shared-input function"));
+        }
+        if f.locals.iter().any(|local: &ir::Local| local.ty != self.actual && local.ty != self.ordering
+            && local.ty != ir::BOOL && local.ty != ir::I32 && local.ty != ir::U64 && !self.shared(local.ty)) {
+            return Err(super::problem("package comparison has a local outside its typed proof domain"));
+        }
+        // The ordinary checker validates the resolved places, every operand
+        // type and structured marker before transfer reads an instruction.
+        check_function(self.program, f, facts)?;
+        active.push(target);
+        for row in &f.body {
+            if !self.valid_row(f, row) {
+                return Err(super::problem("package comparison uses an operation outside its proof domain"));
+            }
+            if let Op::Call { function, .. } = row.op { self.visit(function, facts, active, closed)?; }
+        }
+        active.pop();
+        closed.push(target);
+        Ok(())
+    }
+
+    fn tag(&self, value: Value, inputs: &[i64; 2]) -> Option<usize> {
+        match value {
+            Value::Tag(tag) => Some(tag),
+            Value::Operand(index) | Value::Reference(index) if matches!(self.domain, Domain::Tags(_)) =>
+                Some(inputs[index] as usize),
+            _ => None,
+        }
+    }
+
+    fn compare(&self, op: BinaryOp, left: Value, right: Value, inputs: &[i64; 2]) -> Option<Value> {
+        let (left, right) = match (left, right) {
+            (Value::Operand(left), Value::Operand(right)) if matches!(self.domain, Domain::Integer) =>
+                (inputs[left], inputs[right]),
+            (Value::Scalar(left), Value::Scalar(right)) => (left, right),
+            _ => return None,
+        };
+        Some(Value::Scalar(relation(op, left, right)?))
+    }
+
+    fn run(&self, function: usize, left: Value, right: Value, inputs: &[i64; 2], steps: &mut usize)
+        -> Option<Value> {
+        let f = &self.program.functions[function];
+        let edges = spec_flow::edges(f);
+        let mut locals = vec![None; f.locals.len()];
+        locals[0usize] = Some(left);
+        locals[1usize] = Some(right);
+        let mut pc = 0usize;
+        while let Some(row) = f.body.get(pc) {
+            if *steps == 0usize { return None; }
+            *steps -= 1usize;
+            let edge = edges[pc];
+            pc += 1usize;
+            match &row.op {
+                Op::Int { dst, value } => locals[*dst] = Some(Value::Scalar(*value)),
+                Op::Read { dst, place, moving } => {
+                    let value = if *moving { locals[place.local].take()? } else { locals[place.local]? };
+                    let value = if deref(place) {
+                        let Value::Reference(index) = value else { return None; };
+                        Value::Operand(index)
+                    } else { value };
+                    locals[*dst] = Some(value);
+                }
+                Op::Borrow { dst, place, .. } => {
+                    let value = locals[place.local]?;
+                    if !matches!(value, Value::Reference(_)) { return None; }
+                    locals[*dst] = Some(value);
+                }
+                Op::Assign { place, src } => {
+                    let value = locals[*src].take()?;
+                    locals[place.local] = Some(value);
+                }
+                Op::Drop { place } | Op::DropIf { place } => locals[place.local] = None,
+                Op::Binary { dst, op, left, right } => {
+                    let left = locals[*left].take()?;
+                    let right = locals[*right].take()?;
+                    locals[*dst] = Some(self.compare(*op, left, right, inputs)?);
+                }
+                Op::Variant { dst, variant, .. } => locals[*dst] = Some(Value::Tag(*variant)),
+                Op::TagTest { dst, place, variant } => {
+                    let tag = self.tag(locals[place.local]?, inputs)?;
+                    locals[*dst] = Some(Value::Scalar((tag == *variant) as i64));
+                }
+                Op::Call { dst, function, args } => {
+                    if args.len() != 2usize { return None; }
+                    let left = locals[args[0usize]].take()?;
+                    let right = locals[args[1usize]].take()?;
+                    locals[*dst] = Some(self.run(*function, left, right, inputs, steps)?);
+                }
+                Op::If { condition } => {
+                    let Value::Scalar(value) = locals[*condition].take()? else { return None; };
+                    if value == 0i64 {
+                        let Edge::Branch(target) = edge else { return None; };
+                        pc = target;
+                    }
+                }
+                Op::Else => {
+                    let Edge::Jump(target) = edge else { return None; };
+                    pc = target;
+                }
+                Op::End => {}
+                Op::Return { src } => return locals[*src].take(),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn case(&self, function: usize, left: i64, right: i64) -> bool {
+        let expected = if left < right { 0usize } else if left == right { 1usize } else { 2usize };
+        let mut steps = MAX_STEPS;
+        matches!(self.run(function, Value::Reference(0usize), Value::Reference(1usize), &[left, right], &mut steps),
+            Some(Value::Tag(tag)) if tag == expected)
+    }
+}
+
+fn domain(program: &Program, ty: usize) -> Option<Domain> {
+    match &program.types[ty].kind {
+        TypeKind::Int { .. } => Some(Domain::Integer),
+        TypeKind::Enum { copy: true, sealed: false, variants } if !variants.is_empty()
+            && variants.len() <= 3usize && variants.iter().all(|variant| variant.fields.is_empty()) =>
+            Some(Domain::Tags(variants.len())),
+        _ => None,
+    }
+}
+
+fn validate(program: &Program, function: usize, actual: usize, ordering: usize, excluded: &[usize],
+    facts: &TypeFacts) -> Result<Vec<usize>, Diagnostic> {
+    let domain = domain(program, actual).ok_or_else(|| super::problem("package Ord actual has no finite proof domain"))?;
+    if !program.functions.get(function).is_some_and(|f| f.result == ordering) {
+        return Err(super::problem("package comparison returns a different Ordering type"));
+    }
+    let proof = Proof { program, actual, ordering, domain, excluded };
+    let mut closed = Vec::new();
+    proof.visit(function, facts, &mut Vec::new(), &mut closed)?;
+    // Integer operands are opaque except to comparisons of typed origins.
+    // Their three order classes are exhaustive without value sampling.
+    let valid = match domain {
+        Domain::Integer => proof.case(function, 0i64, 1i64) && proof.case(function, 0i64, 0i64)
+            && proof.case(function, 1i64, 0i64),
+        Domain::Tags(count) => (0usize..count).all(|left|
+            (0usize..count).all(|right| proof.case(function, left as i64, right as i64))),
+    };
+    if !valid { return Err(super::problem("selected package comparison violates the order law")); }
+    Ok(closed)
+}
+
+pub(super) fn prove(program: &Program, function: usize, actual: usize, ordering: usize, excluded: &[usize],
+    facts: &TypeFacts, caller: &Function, row: &Instruction) -> Result<Vec<usize>, Diagnostic> {
+    validate(program, function, actual, ordering, excluded, facts).map_err(|mut error: Diagnostic| {
+        if error.code == "E_PACKAGE" {
+            error.file = row.file.unwrap_or(caller.file);
+            error.line = row.line;
+            error.column = row.column;
+        }
+        error
+    })
+}

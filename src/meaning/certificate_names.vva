@@ -1,0 +1,407 @@
+//! Review-only correspondence over admitted IR. Never rewrite admission labels,
+//! type indices, function indices or exact identities.
+use crate::{ir, names, semantic};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) struct Names {
+    pub(crate) types: Vec<String>,
+    pub(crate) functions: Vec<String>,
+    pub(crate) display: Vec<String>,
+}
+
+// A unit retains the origin labels before exact linker normalization.
+// The checked graph (including generated construction sites) is inspected
+// only after independent admission, with the same arena correspondence.
+pub(crate) struct OriginLabels {
+    functions: Vec<String>,
+    types: Vec<String>,
+}
+impl OriginLabels {
+    pub(crate) fn capture(program: &ir::Program) -> Self {
+        let mut functions: Vec<String> = Vec::new();
+        let mut types: Vec<String> = Vec::new();
+        for value in &program.functions { functions.push(value.name.clone()); }
+        for value in &program.types { types.push(value.name.clone()); }
+        Self { functions, types }
+    }
+}
+
+fn invalid(name: &str, reason: &str) -> String {
+    format!("E_CERTIFICATE_IDENTITY {} {}", semantic::quote(name), reason)
+}
+
+fn index(text: &str, label: &str) -> Result<usize, String> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid(label, "invalid generated index"));
+    }
+    text.parse::<usize>().map_err(|_| invalid(label, "unrepresentable generated index"))
+}
+
+fn origin_index(text: &str, label: &str) -> Result<Option<String>, String> {
+    if let Some((number, origin)) = names::split_origin(text) {
+        index(number, label)?;
+        return Ok(Some(origin));
+    }
+    index(text, label)?;
+    Ok(None)
+}
+fn type_argument(text: &str, label: &str) -> Result<usize, String> {
+    if !text.starts_with('t') { return Err(invalid(label, "invalid type argument")); }
+    index(&text[1usize..], label)
+}
+
+fn append(out: &mut String, separator: &str, text: &str) {
+    if !out.is_empty() { out.push_str(separator); }
+    out.push_str(text);
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    owner: usize,
+    ordinal: usize,
+}
+
+struct Resolver<'a> {
+    program: &'a ir::Program,
+    labels: OriginLabels,
+    raw_functions: BTreeMap<String, usize>,
+    closure_sites: Vec<Option<Site>>,
+    format_sites: Vec<Option<Site>>,
+    closure_conflicts: Vec<bool>,
+    format_conflicts: Vec<bool>,
+    types: Vec<String>,
+    functions: Vec<String>,
+    display: Vec<String>,
+    type_active: Vec<bool>,
+    function_active: Vec<bool>,
+    exact_owners: BTreeSet<usize>,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(program: &'a ir::Program, labels: OriginLabels, exact_owners: BTreeSet<usize>) -> Result<Self, String> {
+        if labels.functions.len() != program.functions.len() || labels.types.len() != program.types.len() {
+            return Err("E_CERTIFICATE_IDENTITY origin arena differs from admitted IR".to_string());
+        }
+        let mut raw_functions: BTreeMap<String, usize> = BTreeMap::new();
+        let mut closure_sites = vec![None; program.types.len()];
+        let mut format_sites = vec![None; program.functions.len()];
+        let mut closure_conflicts = vec![false; program.types.len()];
+        let mut format_conflicts = vec![false; program.functions.len()];
+        for (owner, function) in program.functions.iter().enumerate() {
+            if raw_functions.insert(labels.functions[owner].clone(), owner).is_some() {
+                return Err(format!("E_CERTIFICATE_IDENTITY duplicate checked IR label {}", semantic::quote(&labels.functions[owner])));
+            }
+            let mut closure_ordinal = 0usize;
+            let mut format_ordinal = 0usize;
+            for instruction in &function.body {
+                match instruction.op {
+                    ir::Op::Struct { dst, .. } => {
+                        let ty = function.locals[dst].ty;
+                        if labels.types[ty].starts_with("$closure:") {
+                            if let Some(site) = closure_sites[ty] {
+                                let site: Site = site;
+                                if site.owner != owner { closure_conflicts[ty] = true; }
+                            } else { closure_sites[ty] = Some(Site { owner, ordinal: closure_ordinal }); }
+                            closure_ordinal += 1usize;
+                        }
+                    }
+                    ir::Op::Bind { function: target, .. } if labels.functions[target].starts_with("$format:") => {
+                        if let Some(site) = format_sites[target] {
+                            let site: Site = site;
+                            if site.owner != owner || site.ordinal != format_ordinal { format_conflicts[target] = true; }
+                        } else { format_sites[target] = Some(Site { owner, ordinal: format_ordinal }); }
+                        format_ordinal += 1usize;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self { program, labels, raw_functions, closure_sites, format_sites, closure_conflicts, format_conflicts,
+            types: vec![String::new(); program.types.len()], functions: vec![String::new(); program.functions.len()],
+            display: vec![String::new(); program.functions.len()], type_active: vec![false; program.types.len()],
+            function_active: vec![false; program.functions.len()], exact_owners })
+    }
+
+    fn nominal(&mut self, name: &str) -> Result<String, String> {
+        let Some(at) = name.find('<') else { return Ok(semantic::declaration_path(name)); };
+        if !name.ends_with('>') { return Ok(semantic::declaration_path(name)); }
+        let arguments = &name[at + 1usize..name.len() - 1usize];
+        // Only the producer's exact type-argument grammar is projected.
+        if arguments.is_empty() || !arguments.split(',').all(|part| part.starts_with('t') && part.len() > 1usize
+            && part[1usize..].bytes().all(|byte| byte.is_ascii_digit())) {
+            return Ok(semantic::declaration_path(name));
+        }
+        let mut args = String::new();
+        for argument in arguments.split(',') {
+            let ty = self.type_name(type_argument(argument, name)?)?;
+            append(&mut args, ",", &ty);
+        }
+        Ok(format!("{}<{args}>", semantic::declaration_path(&name[..at])))
+    }
+
+    // The closure label's final tN is a reference to this exact admitted type.
+    // Its owner is recovered from a checked construction, not the source
+    // declaration arena ordinal. The declaration-relative site is retained.
+    fn closure_label(&mut self, name: &str, expected: Option<usize>) -> Result<(String, String), String> {
+        let mut parts = name[9usize..].split(':');
+        let owner = parts.next().ok_or(invalid(name, "missing closure owner"))?;
+        let (site, ty) = if owner.starts_with('d') {
+            index(&owner[1usize..], name)?;
+            let site = parts.next().ok_or(invalid(name, "missing closure site"))?;
+            if !site.starts_with('c') { return Err(invalid(name, "invalid closure site")); }
+            let ordinal = index(&site[1usize..], name)?;
+            (Some(ordinal), parts.next().ok_or(invalid(name, "missing closure type"))?)
+        } else if owner.starts_with('e') {
+            index(&owner[1usize..], name)?;
+            (None, parts.next().ok_or(invalid(name, "missing closure type"))?)
+        } else { return Err(invalid(name, "invalid closure owner")); };
+        let ty = type_argument(ty, name)?;
+        if ty >= self.program.types.len() || expected.is_some_and(|value| value != ty) {
+            return Err(invalid(name, "invalid closure type reference"));
+        }
+        let mut suffix = String::new();
+        for part in parts { suffix.push(':'); suffix.push_str(part); }
+        let raw_type = &self.labels.types[ty];
+        if !name.starts_with(raw_type.as_str()) || name.len() != raw_type.len() + suffix.len() {
+            return Err(invalid(name, "closure label does not name its checked type"));
+        }
+        if expected.is_some() && !suffix.is_empty() { return Err(invalid(name, "invalid closure type suffix")); }
+        if expected.is_none() { return Ok((self.type_name(ty)?, suffix)); }
+        if self.closure_conflicts[ty] { return Err(invalid(name, "ambiguous checked closure construction")); }
+        let origin = self.closure_sites[ty].ok_or(invalid(name, "no checked closure construction"))?;
+        let owner = self.function_name(origin.owner)?;
+        let site = match site { Some(ordinal) => format!("c{ordinal}"), None => format!("construction{}", origin.ordinal) };
+        Ok((format!("closure<{owner}:{site}>"), suffix))
+    }
+
+    fn type_name(&mut self, ty: usize) -> Result<String, String> {
+        if ty >= self.types.len() { return Err("E_CERTIFICATE_IDENTITY type argument outside admitted arena".to_string()); }
+        if !self.types[ty].is_empty() { return Ok(self.types[ty].clone()); }
+        if self.type_active[ty] { return Err(invalid(&self.labels.types[ty], "cyclic review type identity")); }
+        self.type_active[ty] = true;
+        let mut value = self.program.types[ty].clone();
+        value.name = self.labels.types[ty].clone();
+        let name = if value.name.starts_with("$closure:") {
+            self.closure_label(&value.name, Some(ty))?.0
+        } else {
+            match value.kind {
+                ir::TypeKind::Ref { inner, mutable } => format!("&{}{}", if mutable { "mut " } else { "" }, self.type_name(inner)?),
+                ir::TypeKind::Slice { inner, mutable } => format!("[{}{}]", if mutable { "mut " } else { "" }, self.type_name(inner)?),
+                ir::TypeKind::Vec { inner } => format!("Vec<{}>", self.type_name(inner)?),
+                ir::TypeKind::Box { inner } => format!("Box<{}>", self.type_name(inner)?),
+                ir::TypeKind::Array { inner, len } if value.name.starts_with('[') => format!("[{};{len}]", self.type_name(inner)?),
+                ir::TypeKind::Struct { fields, .. } if value.name.starts_with('(') => {
+                    let mut args = String::new();
+                    for field in &fields { append(&mut args, ",", &self.type_name(field.ty)?); }
+                    if fields.len() == 1usize { args.push(','); }
+                    format!("({args})")
+                }
+                ir::TypeKind::Function { params, result, authority } if value.name.starts_with("fn[") => {
+                    let mut args = String::new(); let mut effects = String::new();
+                    for parameter in params { append(&mut args, ",", &self.type_name(parameter)?); }
+                    for effect in authority { append(&mut effects, ",", &effect); }
+                    format!("fn[{effects}]({args})->{}", self.type_name(result)?)
+                }
+                ir::TypeKind::Dyn { .. } if value.name.starts_with("dyn ") =>
+                    format!("dyn {}", semantic::declaration_path(&value.name[4usize..])),
+                _ => self.nominal(&value.name)?,
+            }
+        };
+        if name.is_empty() { return Err(invalid(&value.name, "empty canonical type label")); }
+        self.type_active[ty] = false;
+        self.types[ty] = name.clone();
+        Ok(name)
+    }
+
+    // Family lookup keys can themselves carry type-arena arguments. Owner
+    // ordinals are source-side discriminators, not type arguments. Retain
+    // them only when the canonical definition/application is ambiguous.
+    fn family_key(&mut self, key: &str, label: &str, exact: bool) -> Result<String, String> {
+        if key.starts_with("$family::bound:") {
+            let last = key.rfind(':').ok_or(invalid(label, "invalid family bound"))?;
+            let before = &key[..last];
+            let owner = before.rfind(':').ok_or(invalid(label, "invalid family bound owner"))?;
+            let origin = origin_index(&before[owner + 1usize..], label)?;
+            let mut arguments = String::new();
+            for argument in key[last + 1usize..].split(',') {
+                if !argument.is_empty() {
+                    append(&mut arguments, ",", &self.type_name(index(argument, label)?)?);
+                }
+            }
+            if let Some(origin) = origin { return Ok(format!("{}:{origin}:{arguments}", &before[..owner])); }
+            let prefix = if exact { before } else { &before[..owner] };
+            return Ok(format!("{prefix}:{arguments}"));
+        }
+        if key.starts_with("$family::implementation:") || key.starts_with("$family::trait:") {
+            let at = key.rfind(':').unwrap();
+            if let Some(origin) = origin_index(&key[at + 1usize..], label)? { return Ok(format!("{}:{origin}", &key[..at])); }
+            return Ok(if exact { key.to_string() } else { key[..at].to_string() });
+        }
+        if key.starts_with("$family::self-lookup:") {
+            let rest = &key[21usize..];
+            let at = rest.find(':').ok_or(invalid(label, "invalid family self lookup"))?;
+            if let Some(origin) = origin_index(&rest[..at], label)? { return Ok(format!("$family::self-lookup:{origin}:{}", &rest[at + 1usize..])); }
+            return Ok(if exact { key.to_string() } else { format!("$family::self-lookup:{}", &rest[at + 1usize..]) });
+        }
+        Ok(key.to_string())
+    }
+
+    fn ordinary(&mut self, label: &str, exact: bool) -> Result<(String, String), String> {
+        let at = label.find('<').unwrap_or(label.len());
+        let base = &label[..at];
+        let mut head = base;
+        let mut resolved_owner = None;
+        let mut method = false;
+        if let Some(f) = base.rfind("$f") {
+            let tail = &base[f + 2usize..];
+            if !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit()) {
+                index(tail, label)?;
+                method = true;
+                head = &base[..f];
+                if head.contains("$origin_") {
+                    let (_, origin) = names::split_origin(head).ok_or(invalid(label, "invalid resolved origin"))?;
+                    resolved_owner = Some(origin);
+                }
+            }
+        }
+        let mut args: Vec<String> = Vec::new();
+        let mut readable: Vec<String> = Vec::new();
+        let mut owner = false;
+        if at != label.len() {
+            if !label.ends_with(";>") { return Ok((label.to_string(), label.to_string())); }
+            for pair in label[at + 1usize..label.len() - 1usize].split(';') {
+                if pair.is_empty() { continue; }
+                let eq = pair.rfind('=').ok_or(invalid(label, "invalid generic substitution"))?;
+                let key = &pair[..eq];
+                let ty = self.type_name(type_argument(&pair[eq + 1usize..], label)?)?;
+                if key.starts_with("$family::implementation:") || key.starts_with("$family::trait:") { owner = true; }
+                let canonical = self.family_key(key, label, exact)?;
+                args.push(format!("{canonical}={ty}"));
+                if !key.starts_with("$family::") || exact { readable.push(format!("{canonical} = {ty}")); }
+            }
+        }
+        // Without an owner key the exact source declaration discriminator is
+        // the only evidence distinguishing non-free definitions.
+        if method && !owner && resolved_owner.is_none() { head = base; }
+        let head = resolved_owner.unwrap_or_else(|| semantic::declaration_path(head));
+        if args.is_empty() { return Ok((head.clone(), head)); }
+        args.sort(); readable.sort();
+        let mut joined = String::new(); let mut shown = String::new();
+        for arg in args { append(&mut joined, ";", &arg); }
+        for arg in readable { append(&mut shown, ", ", &arg); }
+        let full = format!("{head}<{joined}>");
+        Ok((full, if shown.is_empty() { head } else { format!("{head}<{shown}>") }))
+    }
+
+    fn function_name(&mut self, function: usize) -> Result<String, String> {
+        if !self.functions[function].is_empty() { return Ok(self.functions[function].clone()); }
+        let label = self.labels.functions[function].clone();
+        if self.function_active[function] { return Err(invalid(&label, "cyclic review instance identity")); }
+        self.function_active[function] = true;
+        let exact = self.exact_owners.contains(&function);
+        let (name, display) = if label.starts_with("$closure:") {
+            let (ty, suffix) = self.closure_label(&label, None)?;
+            let name = format!("{ty}{suffix}");
+            (name.clone(), name)
+        } else if label.starts_with("$builtin:") {
+            let at = label.rfind(':').ok_or(invalid(&label, "invalid builtin instance"))?;
+            let ty = self.type_name(type_argument(&label[at + 1usize..], &label)?)?;
+            let name = format!("{}<{ty}>", &label[..at]);
+            (name.clone(), name)
+        } else if label.starts_with("$reference-call:") {
+            let rest = &label[16usize..];
+            let at = rest.find(':').ok_or(invalid(&label, "invalid reference callable"))?;
+            let ty = self.type_name(index(&rest[..at], &label)?)?;
+            let name = format!("$reference-call<{ty}>:{}", &rest[at + 1usize..]);
+            (name.clone(), name)
+        } else if label.starts_with("$trait-authority:") {
+            let rest = &label[17usize..];
+            let at = rest.find(':').ok_or(invalid(&label, "invalid trait authority adapter"))?;
+            let origin = origin_index(&rest[..at], &label)?;
+            let target = self.raw_functions.get(&rest[at + 1usize..].to_string()).copied()
+                .ok_or(invalid(&label, "missing checked trait adapter target"))?;
+            let target = self.function_name(target)?;
+            let name = if let Some(origin) = origin { format!("$trait-authority:{origin}:{target}") }
+                else if exact { format!("$trait-authority:{}:{target}", &rest[..at]) }
+                else { format!("$trait-authority:{target}") };
+            (name.clone(), name)
+        } else if label.starts_with("$format:") {
+            if self.format_conflicts[function] { return Err(invalid(&label, "ambiguous checked format construction")); }
+            let site = self.format_sites[function].ok_or(invalid(&label, "no checked format construction"))?;
+            let owner = self.function_name(site.owner)?;
+            let name = format!("$format<{owner}:{}>", site.ordinal);
+            (name.clone(), name)
+        } else if label.starts_with("$callable:") {
+            let ty = self.type_name(index(&label[10usize..], &label)?)?;
+            let name = format!("$callable<{ty}>");
+            (name.clone(), name)
+        } else {
+            self.ordinary(&label, exact)?
+        };
+        if name.is_empty() { return Err(invalid(&label, "empty canonical function label")); }
+        self.function_active[function] = false;
+        self.functions[function] = name.clone();
+        self.display[function] = display;
+        Ok(name)
+    }
+
+    fn finish(mut self) -> Result<Names, String> {
+        for ty in 0usize..self.types.len() { self.type_name(ty)?; }
+        for function in 0usize..self.functions.len() { self.function_name(function)?; }
+        for at in 0usize..self.functions.len() {
+            self.functions[at] = format!("ir:{}", self.functions[at]);
+        }
+        Ok(Names { types: self.types, functions: self.functions, display: self.display })
+    }
+}
+
+fn duplicates(values: &[String]) -> BTreeSet<String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new(); let mut repeated: BTreeSet<String> = BTreeSet::new();
+    for name in values {
+        if !seen.insert(name.clone()) { repeated.insert(name.clone()); }
+    }
+    repeated
+}
+
+fn verify(names: &Names) -> Result<(), String> {
+    if let Some(name) = duplicates(&names.functions).iter().next() {
+        return Err(format!("E_CERTIFICATE_IDENTITY ambiguous canonical function label {}", semantic::quote(name)));
+    }
+    if let Some(name) = duplicates(&names.types).iter().next() {
+        return Err(format!("E_CERTIFICATE_IDENTITY duplicate canonical type label {}", semantic::quote(name)));
+    }
+    Ok(())
+}
+
+pub(crate) fn pair(old: &ir::Program, new: &ir::Program) -> Result<(Names, Names), String> {
+    let before = Resolver::new(old, OriginLabels::capture(old), BTreeSet::new())?.finish()?;
+    let after = Resolver::new(new, OriginLabels::capture(new), BTreeSet::new())?.finish()?;
+    let mut ambiguous = duplicates(&before.functions);
+    for key in duplicates(&after.functions) { ambiguous.insert(key); }
+    if ambiguous.is_empty() {
+        verify(&before)?; verify(&after)?;
+        return Ok((before, after));
+    }
+    // Both sides retain exact owner evidence for a collision on either side.
+    // Never zip an ambiguous group by arena position or compare bodies to
+    // invent a correspondence. If these keys still collide, refuse.
+    let mut old_exact: BTreeSet<usize> = BTreeSet::new(); let mut new_exact: BTreeSet<usize> = BTreeSet::new();
+    for (at, key) in before.functions.iter().enumerate() {
+        if ambiguous.contains(key) { old_exact.insert(at); }
+    }
+    for (at, key) in after.functions.iter().enumerate() {
+        if ambiguous.contains(key) { new_exact.insert(at); }
+    }
+    let before = Resolver::new(old, OriginLabels::capture(old), old_exact)?.finish()?;
+    let after = Resolver::new(new, OriginLabels::capture(new), new_exact)?.finish()?;
+    verify(&before)?; verify(&after)?;
+    Ok((before, after))
+}
+
+// Fresh origin labels contain their resolved owner. Refuse a collision rather
+// than depending on the other input's arena order.
+pub(crate) fn origin_names(program: &ir::Program, labels: OriginLabels) -> Result<Names, String> {
+    let result = Resolver::new(program, labels, BTreeSet::new())?.finish()?;
+    verify(&result)?;
+    Ok(result)
+}

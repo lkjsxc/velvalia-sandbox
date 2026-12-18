@@ -1,0 +1,125 @@
+//! Source policy over concrete, unoptimized lowering. Raw IR bypasses this pass.
+use super::{a, err, ir};
+use crate::facts::scalar::{arithmetic, comparison, local_kind, transfer_local, Integer, Interval, State, Transfer};
+use ir::{Op, Place, TypeKind};
+
+fn integer(kind: &TypeKind) -> bool { Integer::of(kind).is_some() }
+
+fn scalar(kind: &TypeKind) -> bool {
+    integer(kind) || matches!(kind, TypeKind::Bool | TypeKind::Unit)
+}
+
+fn eligible(program: &ir::Program, function: &ir::Function) -> bool {
+    if function.params == 0 || !function.requires.is_empty()
+        || !integer(&program.types[function.result].kind)
+        || function.locals[..function.params].iter().any(|local| !integer(&program.types[local.ty].kind))
+        || function.locals.iter().any(|local| !scalar(&program.types[local.ty].kind))
+    {
+        return false;
+    }
+    let mut math = false;
+    for instruction in &function.body {
+        match &instruction.op {
+            Op::Int { .. } | Op::Unit { .. } | Op::If { .. } | Op::Else | Op::End | Op::Return { .. } => {}
+            Op::Read { place, .. } | Op::Assign { place, .. } | Op::Drop { place }
+                | Op::DropIf { place } if place.projections.is_empty() => {}
+            Op::Intrinsic { name: ir::IntrinsicOp::Cast, dst, args }
+                if args.len() == 1 && integer(local_kind(program, function, args[0]))
+                    && integer(local_kind(program, function, *dst)) => {}
+            Op::Binary { op, left, .. } if integer(local_kind(program, function, *left)) => {
+                if arithmetic(*op) { math = true; } else if !comparison(*op) { return false; }
+            }
+            _ => return false,
+        }
+    }
+    math
+}
+
+pub(super) fn location(function: &ir::Function, instruction: &ir::Instruction) -> a::Span {
+    a::Span { file: instruction.file.unwrap_or(function.file), line: instruction.line,
+        column: instruction.column, ..a::Span::default() }
+}
+
+fn decimal(kind: &TypeKind, value: u64) -> String {
+    if matches!(kind, TypeKind::Int { signed: true, .. }) {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+fn call_failure(program: &ir::Program, callee: &ir::Function, args: &[usize],
+    caller_facts: &State, site: a::Span) -> Option<a::Diagnostic> {
+    // Most direct calls pass at least one value that is unknown in the caller.
+    let mut facts = State::new();
+    for (parameter, arg) in args.iter().enumerate() {
+        let value = caller_facts.number(&Place::local(*arg))?.exact()?;
+        facts.bind(Place::local(parameter), Interval::literal(value));
+    }
+    let mut parents = Vec::new();
+    let mut active = true;
+    for instruction in &callee.body {
+        match &instruction.op {
+            Op::If { condition } => {
+                parents.push(active);
+                active = active && facts.take(&Place::local(*condition))?.exact()? != 0i128;
+            }
+            Op::Else => active = *parents.last()? && !active,
+            Op::End => active = parents.pop()?,
+            _ if !active => {}
+            Op::Return { .. } => return None,
+            op => match transfer_local(program, callee, op, &mut facts) {
+                Transfer::Applied => {}
+                Transfer::Unsupported => return None,
+                Transfer::Overflow { left, right } => {
+                    let Op::Binary { dst, op, .. } = op else { return None; };
+                    let ty = &program.types[callee.locals[*dst].ty];
+                    let at = location(callee, instruction);
+                    return Some(err(site, "E_OVERFLOW", &format!(
+                        "call to `{}` overflows at {}:{}:{}: {} {} {} does not fit {}",
+                        callee.name, program.sources[at.file], at.line, at.column,
+                        decimal(&ty.kind, left as u64), op.as_str(), decimal(&ty.kind, right as u64), ty.name,
+                    )));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn check_direct_calls(program: &ir::Program) -> super::Result<()> {
+    let helpers: Vec<bool> = program.functions.iter().map(|function| eligible(program, function)).collect();
+    for caller in &program.functions {
+        if !caller.body.iter().any(|instruction|
+            matches!(instruction.op, Op::Call { function, .. } if helpers[function]))
+        {
+            continue;
+        }
+        let mut facts = State::new();
+        let mut depth = 0usize;
+        for instruction in &caller.body {
+            match &instruction.op {
+                Op::If { .. } | Op::Loop => {
+                    if depth == 0 { facts.clear(); }
+                    depth += 1;
+                }
+                Op::End => depth -= 1,
+                _ if depth != 0 => {}
+                Op::Return { .. } | Op::Trap { .. } => break,
+                Op::Call { function, args, .. } if helpers[*function] => {
+                    let callee = &program.functions[*function];
+                    if let Some(problem) = call_failure(program, callee, args, &facts, location(caller, instruction)) {
+                        return Err(problem);
+                    }
+                    facts.clear();
+                }
+                op => match transfer_local(program, caller, op, &mut facts) {
+                    Transfer::Applied => {}
+                    Transfer::Unsupported => facts.clear(),
+                    Transfer::Overflow { .. } => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}

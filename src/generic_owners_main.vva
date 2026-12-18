@@ -1,0 +1,157 @@
+//! First-order instance-provenance controls. This does not implement generic
+//! owner templates; it tests the exact monomorphic alternatives in D1.
+pub mod check;
+pub mod diagnostic;
+pub mod entry_grants;
+pub mod child_image;
+pub(crate) mod facts;
+pub mod ir;
+pub mod ir_text;
+pub mod ir_binary;
+pub mod interpreter;
+pub mod runtime_memory;
+pub mod json;
+pub mod reuse;
+pub use std::sha256;
+mod unit_interpreter;
+
+use check::units::{self, CheckedUnit, Import, Interface};
+
+fn load(world: &mut World, name: &str) -> ir::Program {
+    let mut directory = world.directory("tests/fixtures/generic-owners").unwrap();
+    let bytes = directory.open(&format!("{name}.vvair")).unwrap().read_to_end().unwrap();
+    let program = ir_text::read(&String::from_utf8(bytes).unwrap()).unwrap();
+    assert!(ir_binary::read(&ir_binary::write(&program)).unwrap() == program);
+    assert!(ir_text::read(&ir_text::write(&program)).unwrap() == program);
+    program
+}
+fn no_imports() -> Vec<Import> { Vec::new() }
+fn imported(owner: &CheckedUnit, client: &ir::Program) -> Import {
+    unit_interpreter::named_import(owner, client).unwrap()
+}
+fn operation(interface: &Interface, name: &str) -> usize {
+    interface.program().functions.iter().position(|f| f.name == name).unwrap()
+}
+fn origin(interface: &Interface, name: &str, principal: &str) {
+    let binding = interface.binding(operation(interface, name));
+    assert!(binding.unit == principal);
+    assert!(binding.name == name);
+}
+fn execute(owner: &CheckedUnit, client: ir::Program) -> Result<interpreter::RunResult, interpreter::RunError> {
+    let binding = imported(owner, &client);
+    let entry = client.functions.iter().position(|f| f.name == "probe").unwrap();
+    let image = unit_interpreter::link_provider("client", client, owner, binding.types, binding.functions).unwrap();
+    let mut host: Vec<u8> = Vec::new();
+    image.run(entry, &[0u64; 0], &mut host)
+}
+fn collapsed(world: &mut World, owner: &CheckedUnit, client: ir::Program, opener: &str) {
+    let binding = imported(owner, &client);
+    let entry = client.functions.iter().position(|f| f.name == "probe").unwrap();
+    let image = unit_interpreter::link_provider("client", client, owner,
+        binding.types, binding.functions).unwrap();
+    let mut program = image.program().clone();
+    let errors = units::check_unit("collapsed", "collapsed", program.clone(), &no_imports()).err().unwrap();
+    assert!(errors[0].code == "E_SEAL");
+    let slot = program.functions.iter().position(|function: &ir::Function| -> bool { function.name == opener }).unwrap();
+    let ty = program.types.iter().position(|ty: &ir::Type| -> bool { ty.sealed() }).unwrap();
+    let members = program.types[ty].seal_members.as_mut().unwrap();
+    members.push(slot);
+    members.sort();
+    if let Err(errors) = units::check_unit("collapsed", "declared", program.clone(), &no_imports()) {
+        for error in &errors {
+            world.stderr().write(format!("{} at {}: {}\n", error.code, error.line, error.message).as_bytes());
+        }
+        panic!("collapsed admission failed");
+    }
+    let mut host: Vec<u8> = Vec::new();
+    let result = interpreter::run(&program, entry, &[0u64; 0], &mut host).unwrap();
+    assert!(matches!(result.value, interpreter::Scalar::Int { value: 42, .. }));
+}
+fn main(mut world: World) {
+    world.stdout().write(b"checking owner and adapter\n");
+    let raw_owner = load(&mut world, "owner");
+    let owner = units::check_unit("owner", "owner-v1", raw_owner.clone(), &no_imports()).unwrap();
+    let client = load(&mut world, "adapter");
+    let bound = units::unit_bindings("client", &client, &[imported(&owner, &client)]).unwrap();
+    assert!(bound.imported(0) && bound.imported(1) && !bound.imported(2));
+    let adapter = units::check_unit("client", "client-v1", client.clone(), &[imported(&owner, &client)]).unwrap();
+    origin(adapter.interface(), "owner::read", "owner");
+    origin(adapter.interface(), "owner::adapt<u8>", "client");
+    assert!(matches!(execute(&owner, client.clone()).unwrap().value, interpreter::Scalar::Int { value: 42, .. }));
+
+    // Reexport through an independently admitted third unit retains the original
+    // callee and nominal principal, including authenticated disk restoration.
+    world.stdout().write(b"checking facade and third unit\n");
+    let facade = units::check_unit("facade", "facade-v1", client.clone(), &[imported(&owner, &client)]).unwrap();
+    let third = units::check_unit("third", "third-v1", client.clone(), &[imported(&facade, &client)]).unwrap();
+    origin(facade.interface(), "owner::read", "owner");
+    origin(third.interface(), "owner::read", "owner");
+    origin(third.interface(), "owner::adapt<u8>", "third");
+    assert!(third.type_seal(7) == owner.type_seal(7));
+    world.stdout().write(b"checking authenticated restoration\n");
+    let header = facade.interface();
+    let producer = [7u8; 32];
+    let secret = [23u8; 32];
+    let stored = header.seal(&producer, &secret);
+    let restored = header.receipt().authenticate(&producer, &secret, header.name(),
+        header.input_identity(), header.dependencies(), &stored).unwrap();
+    origin(&restored, "owner::read", "owner");
+    let vault = header.program().types.iter().position(|ty| ty.name == "Vault<i64>").unwrap();
+    let seal = header.type_seal(vault).unwrap();
+    assert!(seal.unit == "owner" && seal.slot == 7usize);
+    assert!(restored.type_seal(vault) == Some(seal));
+
+    // A raw owner-looking name grants no authority, including when the type
+    // and operation arrive through a facade.
+    world.stdout().write(b"checking forged owner\n");
+    let forged = load(&mut world, "forged-owner");
+    for principal in vec!["client".to_string(), "third".to_string()] {
+        let errors = units::check_unit(&principal, "forged", forged.clone(),
+            &[imported(&facade, &forged)]).err().unwrap();
+        assert!(errors[0].code == "E_SEAL" && errors[0].line == 30usize);
+    }
+    // The accesses are structurally valid. Even within one principal, only
+    // the explicit grant to the body that opens the representation admits it.
+    world.stdout().write(b"checking collapsed principal\n");
+    collapsed(&mut world, &owner, forged.clone(), "owner::adapt<u8>");
+    let construction = load(&mut world, "forged-construct");
+    collapsed(&mut world, &owner, construction, "probe");
+    let destructure = load(&mut world, "forged-destructure");
+    collapsed(&mut world, &owner, destructure, "probe");
+    let enum_raw = load(&mut world, "enum-owner");
+    let enum_owner = units::check_unit("owner", "enum", enum_raw, &no_imports()).unwrap();
+    let matching = load(&mut world, "forged-match");
+    collapsed(&mut world, &enum_owner, matching, "probe");
+
+    world.stdout().write(b"checking independent interpreter refusal\n");
+    let error = execute(&owner, forged).err().unwrap();
+    assert!(error.code() == "M_SEAL" && error.line == 30usize);
+
+    // Raw convenience mode exports all owner definitions. This test explicitly
+    // withholds read to exercise actual private-operation binding.
+    world.stdout().write(b"checking withheld private export\n");
+    let private = units::check_unit_with_exports("owner", "private", raw_owner,
+        &no_imports(), &[0usize], &[7usize]).unwrap();
+    assert!(unit_interpreter::named_import(&private, &client).is_err());
+
+    // An exact abstract body is a legitimate monomorphic unit; replacing its
+    // placeholder's shape is not an authenticated first-order import.
+    world.stdout().write(b"checking abstract substitution\n");
+    let abstract_raw = load(&mut world, "abstract-owner");
+    let abstract_owner = units::check_unit("owner", "abstract", abstract_raw, &no_imports()).unwrap();
+    let exact = load(&mut world, "abstract-client");
+    units::check_unit("client", "abstract-client", exact.clone(), &[imported(&abstract_owner, &exact)]).unwrap();
+    let concrete = load(&mut world, "abstract-substitution");
+    let errors = units::check_unit("client", "concrete", concrete.clone(),
+        &[imported(&abstract_owner, &concrete)]).err().unwrap();
+    assert!(errors[0].code == "E_UNIT");
+    assert!(errors[0].message.contains("imported type differs"));
+
+    // The genuine owner-instance/client dependency cycle cannot be admitted by
+    // inventing another instance name: transitive self-import is also refused.
+    world.stdout().write(b"checking transitive import cycle\n");
+    let cycle = units::unit_bindings("owner", &client, &[imported(&facade, &client)]).err().unwrap();
+    assert!(cycle.code == "E_UNIT" && cycle.message.contains("cyclic"));
+
+    world.stdout().write(b"ok generic owner provenance: imports, third unit, restoration, forgery, collapsed controls, private targets, abstract substitution, cycles\n");
+}

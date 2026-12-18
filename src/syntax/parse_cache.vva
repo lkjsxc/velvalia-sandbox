@@ -1,0 +1,694 @@
+//! Disposable, authenticated authored-file parsing cache.
+//! The loader still selects and reads every file and expands includes/macros.
+//! A hit replays only the ordinary parser's complete, successful arena suffix.
+//! No resolved declarations or checked IR are admitted by this producer data.
+mod wire;
+pub(crate) mod fragment;
+pub(crate) mod worker;
+use crate::ast::*;
+use crate::diagnostics::BlockedRegion;
+use super::ParseReport;
+use wire::*;
+
+// Bind declaration, type, module and macro bases exactly. Body arenas are
+// suffix-local and can be relocated by the typed wire reader.
+// The normal parser does not read other files' bodies during authored parsing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    no_std: usize,
+    pattern_exports: usize,
+    macro_identifier_uses: usize,
+    macro_definitions: usize,
+    macro_invocations: usize,
+    scopes: usize,
+    types: usize,
+    exprs: usize,
+    patterns: usize,
+    blocks: usize,
+    functions: usize,
+    structs: usize,
+    enums: usize,
+    traits: usize,
+    impls: usize,
+    uses: usize,
+    modules: usize,
+    aliases: usize,
+    constants: usize,
+    attrs: usize,
+}
+impl Stamp {
+    pub(crate) fn new(program: &Program) -> Self {
+        Self {
+            no_std: program.no_std.len(),
+            pattern_exports: program.pattern_exports.len(),
+            macro_identifier_uses: program.macro_identifier_uses.len(),
+            macro_definitions: program.macro_definitions.len(),
+            macro_invocations: program.macro_invocations.len(),
+            scopes: program.scopes.len(),
+            types: program.types.len(),
+            exprs: program.exprs.len(),
+            patterns: program.patterns.len(),
+            blocks: program.blocks.len(),
+            functions: program.functions.len(),
+            structs: program.structs.len(),
+            enums: program.enums.len(),
+            traits: program.traits.len(),
+            impls: program.impls.len(),
+            uses: program.uses.len(),
+            modules: program.modules.len(),
+            aliases: program.aliases.len(),
+            constants: program.constants.len(),
+            attrs: program.attrs.len(),
+        }
+    }
+    fn write(&self, out: &mut Vec<u8>) {
+        put_usize(out, &self.no_std);
+        put_usize(out, &self.pattern_exports);
+        put_usize(out, &self.macro_identifier_uses);
+        put_usize(out, &self.macro_definitions);
+        put_usize(out, &self.macro_invocations);
+        put_usize(out, &self.scopes);
+        put_usize(out, &self.types);
+        put_usize(out, &self.exprs);
+        put_usize(out, &self.patterns);
+        put_usize(out, &self.blocks);
+        put_usize(out, &self.functions);
+        put_usize(out, &self.structs);
+        put_usize(out, &self.enums);
+        put_usize(out, &self.traits);
+        put_usize(out, &self.impls);
+        put_usize(out, &self.uses);
+        put_usize(out, &self.modules);
+        put_usize(out, &self.aliases);
+        put_usize(out, &self.constants);
+        put_usize(out, &self.attrs);
+    }
+}
+
+/// The only ambient parser reads are configuration, exact source identity,
+/// crate label, ancestor scopes and the selected crate's no_std state.
+/// External-provider declarations and expansion mutate prior provenance and
+/// therefore deliberately take the ordinary path.
+pub(crate) fn key_input(program: &Program, source: &str, file: FileId, scope: ModuleId, stamp: &Stamp) -> Option<Vec<u8>> {
+    if program.resolved || program.macros_expanded || program.macro_input.is_some()
+        || !program.macro_providers.is_empty() || !program.macro_captures.is_empty()
+        || !program.macro_expansions.is_empty() || !program.macro_parse_writes.is_empty() {
+        return None;
+    }
+    let mut out = b"velvalia-authored-parse-3"[..].to_vec();
+    put_bool(&mut out, &program.configuration.debug_assertions);
+    put_bool(&mut out, &program.configuration.doctest);
+    put_bool(&mut out, &program.configuration.doc);
+    put_usize(&mut out, &file);
+    put_usize(&mut out, &scope);
+    let descriptor = program.files.get(file)?;
+    put_string(&mut out, &descriptor.path);
+    put_usize(&mut out, &descriptor.crate_root);
+    put_usize(&mut out, &descriptor.byte_len);
+    let root = program.scopes.get(scope)?.crate_root;
+    // module_path! reads the actual selected crate root path.
+    let root_file = program.loaded_modules.iter().find(|loaded| loaded.scope == root)?.file;
+    put_string(&mut out, &program.files.get(root_file)?.path);
+    put_bool(&mut out, &program.core_prelude(scope));
+    // pub(in ...) walks exact ancestor identities, never aliases.
+    let mut ancestor = Some(scope);
+    while let Some(id) = ancestor {
+        put_bool(&mut out, &true);
+        put_usize(&mut out, &id);
+        let parent = program.scopes.get(id)?;
+        put_module_scope(&mut out, parent);
+        ancestor = parent.parent;
+    }
+    put_bool(&mut out, &false);
+    let mut stable = *stamp;
+    stable.exprs = 0usize; stable.patterns = 0usize; stable.blocks = 0usize;
+    stable.write(&mut out);
+    put_vec_u8(&mut out, source.as_bytes());
+    Some(out)
+}
+
+/// Only successful authored parses are published. Recovery can inspect and
+/// repair prior declarations; it always runs the ordinary parser instead.
+pub(crate) fn encode(program: &Program, stamp: &Stamp, report: &ParseReport) -> Option<Vec<u8>> {
+    encode_projected(program, stamp, report, &[(0usize, 0usize); 0])
+}
+
+// All source headers, arena links and resolver-sensitive fields are exact.
+// Disjoint authored bodies may change fields owned exclusively by elaboration.
+// The full parse key still binds every byte; replay must retain the fresh fields.
+pub(crate) fn resolution_input(program: &Program, stamp: &Stamp, report: &ParseReport,
+    text: &str, file: FileId, scope: ModuleId) -> Option<Vec<u8>> {
+    // Local item headers/imports are part of declaration identity, not body text.
+    for block in &program.blocks[stamp.blocks..] {
+        if block.statements.iter().any(|statement| matches!(statement, Stmt::Item(_))) { return None; }
+    }
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let raw = text.as_bytes();
+    for function in &program.functions[stamp.functions..] {
+        let Some(body) = function.body else { continue; };
+        let site = program.blocks.get(body)?.span;
+        if site.file != file || function.span.file != file || site.start <= function.span.start
+            || site.end > function.span.end || site.start >= site.end || site.end > raw.len()
+            || raw[site.start] != b'{' || raw[site.end - 1usize] != b'}' { continue; }
+        regions.push((site.start, site.end));
+    }
+    regions.sort();
+    let mut out = key_input(program, "", file, scope, stamp)?;
+    put_usize(&mut out, &regions.len());
+    let mut at = 0usize;
+    for (start, end) in &regions {
+        // Nested authored declarations have their own headers. Until they
+        // have a separate interval inventory, use exact file identity.
+        if *start < at { return None; }
+        put_vec_u8(&mut out, &raw[at..*start]);
+        put_usize(&mut out, start);
+        put_usize(&mut out, end);
+        at = *end;
+    }
+    put_vec_u8(&mut out, &raw[at..]);
+    let projection = encode_projected(program, stamp, report, &regions)?;
+    put_vec_u8(&mut out, &projection);
+    Some(out)
+}
+
+fn inside_body(regions: &[(usize, usize)], span: Span) -> bool {
+    let mut low = 0usize;
+    let mut high = regions.len();
+    while low < high {
+        let mid = low + (high - low) / 2usize;
+        let (start, end) = regions[mid];
+        if span.start < start { high = mid; }
+        else if span.start >= end { low = mid + 1usize; }
+        else { return span.end <= end; }
+    }
+    false
+}
+
+// Expression value paths select local values during elaboration. The only
+// ordinary resolver inspection of an expression path is the scalar-size
+// special form, which requires a qualified spelling. Keep all qualified,
+// macro-marked and generic paths exact.
+fn neutral_value_path(path: &Path) -> bool {
+    path.qualification.is_none() && path.declaration.is_none()
+        && path.args.is_empty() && path.bindings.is_empty()
+        && !path.name.is_empty() && path.name.as_bytes().iter().all(|byte|
+            byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+fn neutral_expression(value: &Expr) -> bool {
+    match value {
+        Expr::String(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_)
+        | Expr::Char(_) | Expr::Bytes(_) | Expr::Binary { .. }
+        | Expr::Unary { .. } | Expr::Assign { .. } => true,
+        Expr::Path(path) => neutral_value_path(path),
+        _ => false,
+    }
+}
+
+fn put_resolution_expr(out: &mut Vec<u8>, node: &ExprNode) {
+    put_usize(out, &node.scope);
+    put_option_usize(out, &node.block);
+    let kind = match &node.kind {
+        Expr::String(_) => Expr::String(String::new()),
+        Expr::Int(_) => Expr::Int(String::new()),
+        Expr::Float(_) => Expr::Float(String::new()),
+        Expr::Bool(_) => Expr::Bool(false),
+        Expr::Char(_) => Expr::Char('a'),
+        Expr::Bytes(_) => Expr::Bytes(Vec::new()),
+        Expr::Binary { left, right, .. } => Expr::Binary { op: String::new(), left: *left, right: *right },
+        Expr::Unary { value, .. } => Expr::Unary { op: String::new(), value: *value },
+        Expr::Assign { place, value, .. } => Expr::Assign { op: String::new(), place: *place, value: *value },
+        Expr::Path(path) if neutral_value_path(path) => {
+            let mut path = path.clone();
+            path.name.clear();
+            Expr::Path(path)
+        }
+        _ => node.kind.clone(),
+    };
+    put_expr(out, &kind);
+    put_span(out, &node.span);
+}
+
+fn encode_projected(program: &Program, stamp: &Stamp, report: &ParseReport,
+    regions: &[(usize, usize)]) -> Option<Vec<u8>> {
+    if !report.diagnostics.is_empty() || !report.recovery.is_empty()
+        || !program.macro_captures.is_empty() || !program.macro_expansions.is_empty()
+        || !program.macro_parse_writes.is_empty() { return None; }
+    let mut out = b"VVAPARSE2"[..].to_vec();
+    stamp.write(&mut out);
+    put_usize(&mut out, &program.no_std.len().checked_sub(stamp.no_std)?);
+    for value in &program.no_std[stamp.no_std..] { put_tuple_usize_span(&mut out, value); }
+    put_usize(&mut out, &program.pattern_exports.len().checked_sub(stamp.pattern_exports)?);
+    for value in &program.pattern_exports[stamp.pattern_exports..] { put_pattern_export(&mut out, value); }
+    put_usize(&mut out, &program.macro_identifier_uses.len().checked_sub(stamp.macro_identifier_uses)?);
+    for value in &program.macro_identifier_uses[stamp.macro_identifier_uses..] { put_span(&mut out, value); }
+    put_usize(&mut out, &program.macro_definitions.len().checked_sub(stamp.macro_definitions)?);
+    for value in &program.macro_definitions[stamp.macro_definitions..] { put_macro_definition(&mut out, value); }
+    put_usize(&mut out, &program.macro_invocations.len().checked_sub(stamp.macro_invocations)?);
+    for value in &program.macro_invocations[stamp.macro_invocations..] { put_macro_invocation(&mut out, value); }
+    put_usize(&mut out, &program.scopes.len().checked_sub(stamp.scopes)?);
+    for value in &program.scopes[stamp.scopes..] { put_module_scope(&mut out, value); }
+    put_usize(&mut out, &program.types.len().checked_sub(stamp.types)?);
+    for value in &program.types[stamp.types..] { put_type_node(&mut out, value); }
+    put_usize(&mut out, &program.exprs.len().checked_sub(stamp.exprs)?);
+    for value in &program.exprs[stamp.exprs..] {
+        if neutral_expression(&value.kind) && inside_body(regions, value.span) {
+            put_resolution_expr(&mut out, value);
+        } else { put_expr_node(&mut out, value); }
+    }
+    put_usize(&mut out, &program.patterns.len().checked_sub(stamp.patterns)?);
+    for (offset, value) in program.patterns[stamp.patterns..].iter().enumerate() {
+        if inside_body(regions, value.span) && !program.macro_pattern_bindings.contains_key(&(stamp.patterns + offset)) {
+            if let Pattern::Bind { mutable, by_ref, ref_mut, .. } = &value.kind {
+                // The file has no block items (checked by resolution_input).
+                // No resolution consumer can observe an enclosing local name.
+                put_usize(&mut out, &value.scope);
+                put_option_usize(&mut out, &value.block);
+                put_pattern(&mut out, &Pattern::Bind { name: String::new(),
+                    mutable: *mutable, by_ref: *by_ref, ref_mut: *ref_mut });
+                put_span(&mut out, &value.span);
+                continue;
+            }
+        }
+        put_pattern_node(&mut out, value);
+    }
+    put_usize(&mut out, &program.blocks.len().checked_sub(stamp.blocks)?);
+    for value in &program.blocks[stamp.blocks..] { put_block(&mut out, value); }
+    put_usize(&mut out, &program.functions.len().checked_sub(stamp.functions)?);
+    for value in &program.functions[stamp.functions..] { put_function(&mut out, value); }
+    put_usize(&mut out, &program.structs.len().checked_sub(stamp.structs)?);
+    for value in &program.structs[stamp.structs..] { put_struct(&mut out, value); }
+    put_usize(&mut out, &program.enums.len().checked_sub(stamp.enums)?);
+    for value in &program.enums[stamp.enums..] { put_enum(&mut out, value); }
+    put_usize(&mut out, &program.traits.len().checked_sub(stamp.traits)?);
+    for value in &program.traits[stamp.traits..] { put_trait(&mut out, value); }
+    put_usize(&mut out, &program.impls.len().checked_sub(stamp.impls)?);
+    for value in &program.impls[stamp.impls..] { put_impl(&mut out, value); }
+    put_usize(&mut out, &program.uses.len().checked_sub(stamp.uses)?);
+    for value in &program.uses[stamp.uses..] { put_use(&mut out, value); }
+    put_usize(&mut out, &program.modules.len().checked_sub(stamp.modules)?);
+    for value in &program.modules[stamp.modules..] { put_module(&mut out, value); }
+    put_usize(&mut out, &program.aliases.len().checked_sub(stamp.aliases)?);
+    for value in &program.aliases[stamp.aliases..] { put_alias(&mut out, value); }
+    put_usize(&mut out, &program.constants.len().checked_sub(stamp.constants)?);
+    for value in &program.constants[stamp.constants..] { put_constant(&mut out, value); }
+    put_usize(&mut out, &program.attrs.len().checked_sub(stamp.attrs)?);
+    for value in &program.attrs[stamp.attrs..] { put_attribute(&mut out, value); }
+    let mut count = 0usize;
+    for (id, _) in &program.function_patterns { if *id >= stamp.functions { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for (id, value) in &program.function_patterns {
+        if *id >= stamp.functions { put_usize(&mut out, id); put_vec_tuple_usize_usize(&mut out, value); }
+    }
+    let mut count = 0usize;
+    for (id, _) in &program.for_patterns { if *id >= stamp.blocks { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for (id, value) in &program.for_patterns {
+        if *id >= stamp.blocks { put_usize(&mut out, id); put_usize(&mut out, value); }
+    }
+    let mut count = 0usize;
+    for (id, _) in &program.macro_pattern_bindings { if *id >= stamp.patterns { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for (id, value) in &program.macro_pattern_bindings {
+        if *id >= stamp.patterns { put_usize(&mut out, id); put_tuple_usize_bool_bool(&mut out, value); }
+    }
+    let mut count = 0usize;
+    for (id, _) in &program.impl_traits { if *id >= stamp.types { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for (id, value) in &program.impl_traits {
+        if *id >= stamp.types { put_usize(&mut out, id); put_impl_trait(&mut out, value); }
+    }
+    let mut count = 0usize;
+    for (id, _) in &program.constant_arguments { if *id >= stamp.types { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for (id, value) in &program.constant_arguments {
+        if *id >= stamp.types { put_usize(&mut out, id); put_string(&mut out, value); }
+    }
+    let mut count = 0usize;
+    for (id, _) in &program.value_argument_lists { if *id >= stamp.types { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for (id, value) in &program.value_argument_lists {
+        if *id >= stamp.types { put_usize(&mut out, id); put_tuple_string_bool(&mut out, value); }
+    }
+    let mut count = 0usize;
+    for (id, _) in &program.array_length_spans { if *id >= stamp.types { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for (id, value) in &program.array_length_spans {
+        if *id >= stamp.types { put_usize(&mut out, id); put_span(&mut out, value); }
+    }
+    let mut count = 0usize;
+    for (id, _) in &program.array_length_constants { if *id >= stamp.types { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for (id, value) in &program.array_length_constants {
+        if *id >= stamp.types { put_usize(&mut out, id); put_tuple_usize_string(&mut out, value); }
+    }
+    let mut count = 0usize;
+    for id in &program.macro_use_modules { if *id >= stamp.scopes { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for id in &program.macro_use_modules { if *id >= stamp.scopes { put_usize(&mut out, id); } }
+    let mut count = 0usize;
+    for id in &program.relaxed_bounds { if *id >= stamp.types { count += 1usize; } }
+    put_usize(&mut out, &count);
+    for id in &program.relaxed_bounds { if *id >= stamp.types { put_usize(&mut out, id); } }
+    put_vec_item(&mut out, &report.items);
+    put_usize(&mut out, &report.blocked.len());
+    for region in &report.blocked { put_blocked_region(&mut out, region); }
+    Some(out)
+}
+
+/// The store authenticates this producer record before decoding. Append directly
+/// to the live arenas, rolling back the entire suffix on malformed input.
+/// Sparse map writes are staged until the complete record and EOF validate.
+pub(crate) fn restore(program: &mut Program, stamp: &Stamp, data: &[u8]) -> Option<ParseReport> {
+    if *stamp != Stamp::new(program) { return None; }
+    let result = restore_into(program, stamp, data);
+    if result.is_none() {
+        program.no_std.truncate(stamp.no_std);
+        program.pattern_exports.truncate(stamp.pattern_exports);
+        program.macro_identifier_uses.truncate(stamp.macro_identifier_uses);
+        program.macro_definitions.truncate(stamp.macro_definitions);
+        program.macro_invocations.truncate(stamp.macro_invocations);
+        program.scopes.truncate(stamp.scopes);
+        program.types.truncate(stamp.types);
+        program.exprs.truncate(stamp.exprs);
+        program.patterns.truncate(stamp.patterns);
+        program.blocks.truncate(stamp.blocks);
+        program.functions.truncate(stamp.functions);
+        program.structs.truncate(stamp.structs);
+        program.enums.truncate(stamp.enums);
+        program.traits.truncate(stamp.traits);
+        program.impls.truncate(stamp.impls);
+        program.uses.truncate(stamp.uses);
+        program.modules.truncate(stamp.modules);
+        program.aliases.truncate(stamp.aliases);
+        program.constants.truncate(stamp.constants);
+        program.attrs.truncate(stamp.attrs);
+    }
+    result
+}
+fn restore_into(program: &mut Program, stamp: &Stamp, data: &[u8]) -> Option<ParseReport> {
+    if !data.starts_with(b"VVAPARSE2") { return None; }
+    let mut input = Reader::new(&data[9usize..]);
+    if take_usize(&mut input)? != stamp.no_std { return None; }
+    if take_usize(&mut input)? != stamp.pattern_exports { return None; }
+    if take_usize(&mut input)? != stamp.macro_identifier_uses { return None; }
+    if take_usize(&mut input)? != stamp.macro_definitions { return None; }
+    if take_usize(&mut input)? != stamp.macro_invocations { return None; }
+    if take_usize(&mut input)? != stamp.scopes { return None; }
+    if take_usize(&mut input)? != stamp.types { return None; }
+    let exprs = take_usize(&mut input)?;
+    let patterns = take_usize(&mut input)?;
+    let blocks = take_usize(&mut input)?;
+    input.set_body_bases([(exprs, stamp.exprs), (patterns, stamp.patterns), (blocks, stamp.blocks)]);
+    if take_usize(&mut input)? != stamp.functions { return None; }
+    if take_usize(&mut input)? != stamp.structs { return None; }
+    if take_usize(&mut input)? != stamp.enums { return None; }
+    if take_usize(&mut input)? != stamp.traits { return None; }
+    if take_usize(&mut input)? != stamp.impls { return None; }
+    if take_usize(&mut input)? != stamp.uses { return None; }
+    if take_usize(&mut input)? != stamp.modules { return None; }
+    if take_usize(&mut input)? != stamp.aliases { return None; }
+    if take_usize(&mut input)? != stamp.constants { return None; }
+    if take_usize(&mut input)? != stamp.attrs { return None; }
+    let mut delta = Program::default();
+    for _ in 0usize..input.count()? { program.no_std.push(take_tuple_usize_span(&mut input)?); }
+    for _ in 0usize..input.count()? { program.pattern_exports.push(take_pattern_export(&mut input)?); }
+    for _ in 0usize..input.count()? { program.macro_identifier_uses.push(take_span(&mut input)?); }
+    for _ in 0usize..input.count()? { program.macro_definitions.push(take_macro_definition(&mut input)?); }
+    for _ in 0usize..input.count()? { program.macro_invocations.push(take_macro_invocation(&mut input)?); }
+    for _ in 0usize..input.count()? { program.scopes.push(take_module_scope(&mut input)?); }
+    for _ in 0usize..input.count()? { program.types.push(take_type_node(&mut input)?); }
+    for _ in 0usize..input.count()? { program.exprs.push(take_expr_node(&mut input)?); }
+    for _ in 0usize..input.count()? { program.patterns.push(take_pattern_node(&mut input)?); }
+    for _ in 0usize..input.count()? { program.blocks.push(take_block(&mut input)?); }
+    for _ in 0usize..input.count()? { program.functions.push(take_function(&mut input)?); }
+    for _ in 0usize..input.count()? { program.structs.push(take_struct(&mut input)?); }
+    for _ in 0usize..input.count()? { program.enums.push(take_enum(&mut input)?); }
+    for _ in 0usize..input.count()? { program.traits.push(take_trait(&mut input)?); }
+    for _ in 0usize..input.count()? { program.impls.push(take_impl(&mut input)?); }
+    for _ in 0usize..input.count()? { program.uses.push(take_use(&mut input)?); }
+    for _ in 0usize..input.count()? { program.modules.push(take_module(&mut input)?); }
+    for _ in 0usize..input.count()? { program.aliases.push(take_alias(&mut input)?); }
+    for _ in 0usize..input.count()? { program.constants.push(take_constant(&mut input)?); }
+    for _ in 0usize..input.count()? { program.attrs.push(take_attribute(&mut input)?); }
+    for _ in 0usize..input.count()? {
+        let id = take_usize(&mut input)?;
+        if id < stamp.functions || id - stamp.functions >= (program.functions.len() - stamp.functions) || delta.function_patterns.contains_key(&id) { return None; }
+        delta.function_patterns.insert(id, take_parameter_patterns(&mut input)?);
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_body_id(&mut input, BodyArena::Block)?;
+        if id < stamp.blocks || id - stamp.blocks >= (program.blocks.len() - stamp.blocks) || delta.for_patterns.contains_key(&id) { return None; }
+        delta.for_patterns.insert(id, take_body_id(&mut input, BodyArena::Pattern)?);
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_body_id(&mut input, BodyArena::Pattern)?;
+        if id < stamp.patterns || id - stamp.patterns >= (program.patterns.len() - stamp.patterns) || delta.macro_pattern_bindings.contains_key(&id) { return None; }
+        delta.macro_pattern_bindings.insert(id, take_tuple_usize_bool_bool(&mut input)?);
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_usize(&mut input)?;
+        if id < stamp.types || id - stamp.types >= (program.types.len() - stamp.types) || delta.impl_traits.contains_key(&id) { return None; }
+        delta.impl_traits.insert(id, take_impl_trait(&mut input)?);
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_usize(&mut input)?;
+        if id < stamp.types || id - stamp.types >= (program.types.len() - stamp.types) || delta.constant_arguments.contains_key(&id) { return None; }
+        delta.constant_arguments.insert(id, take_string(&mut input)?);
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_usize(&mut input)?;
+        if id < stamp.types || id - stamp.types >= (program.types.len() - stamp.types) || delta.value_argument_lists.contains_key(&id) { return None; }
+        delta.value_argument_lists.insert(id, take_tuple_string_bool(&mut input)?);
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_usize(&mut input)?;
+        if id < stamp.types || id - stamp.types >= (program.types.len() - stamp.types) || delta.array_length_spans.contains_key(&id) { return None; }
+        delta.array_length_spans.insert(id, take_span(&mut input)?);
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_usize(&mut input)?;
+        if id < stamp.types || id - stamp.types >= (program.types.len() - stamp.types) || delta.array_length_constants.contains_key(&id) { return None; }
+        delta.array_length_constants.insert(id, take_tuple_usize_string(&mut input)?);
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_usize(&mut input)?;
+        if id < stamp.scopes || id - stamp.scopes >= (program.scopes.len() - stamp.scopes) || !delta.macro_use_modules.insert(id) { return None; }
+    }
+    for _ in 0usize..input.count()? {
+        let id = take_usize(&mut input)?;
+        if id < stamp.types || id - stamp.types >= (program.types.len() - stamp.types) || !delta.relaxed_bounds.insert(id) { return None; }
+    }
+    let items = take_vec_item(&mut input)?;
+    let mut blocked: Vec<BlockedRegion> = Vec::new();
+    for _ in 0usize..input.count()? { blocked.push(take_blocked_region(&mut input)?); }
+    if !input.done() { return None; }
+    for (id, value) in delta.function_patterns { program.function_patterns.insert(id, value); }
+    for (id, value) in delta.for_patterns { program.for_patterns.insert(id, value); }
+    for (id, value) in delta.macro_pattern_bindings { program.macro_pattern_bindings.insert(id, value); }
+    for (id, value) in delta.impl_traits { program.impl_traits.insert(id, value); }
+    for (id, value) in delta.constant_arguments { program.constant_arguments.insert(id, value); }
+    for (id, value) in delta.value_argument_lists { program.value_argument_lists.insert(id, value); }
+    for (id, value) in delta.array_length_spans { program.array_length_spans.insert(id, value); }
+    for (id, value) in delta.array_length_constants { program.array_length_constants.insert(id, value); }
+    for id in delta.macro_use_modules { program.macro_use_modules.insert(id); }
+    for id in delta.relaxed_bounds { program.relaxed_bounds.insert(id); }
+    Some(ParseReport { items, diagnostics: Vec::new(), blocked, recovery: Vec::new() })
+}
+
+// A successful resolution is represented by stable source arena IDs and an
+// appended generated suffix. Only these producer facts are replayed; no
+// inference result or checker verdict is supplied by this record.
+pub(crate) fn encode_resolution(before: &Program, after: &Program) -> Option<Vec<u8>> {
+    if before.resolved || !after.resolved { return None; }
+    let mut out = b"VVARESOLVE2"[..].to_vec();
+
+    if after.types.len() < before.types.len() { return None; }
+    put_usize(&mut out, &before.types.len());
+    let mut changed = Vec::new();
+    for (id, value) in after.types.iter().enumerate() {
+        if before.types.get(id).is_none_or(|old| old != value) {
+            changed.push(id);
+        }
+    }
+    put_usize(&mut out, &changed.len());
+    for id in changed {
+        put_usize(&mut out, &id);
+        put_type_node(&mut out, &after.types[id]);
+    }
+
+    if after.exprs.len() < before.exprs.len() { return None; }
+    put_usize(&mut out, &before.exprs.len());
+    let mut changed = Vec::new();
+    for (id, value) in after.exprs.iter().enumerate() {
+        if before.exprs.get(id).is_none_or(|old| old != value) {
+            if before.exprs.get(id).is_some_and(|old| neutral_expression(&old.kind)) { return None; }
+            changed.push(id);
+        }
+    }
+    put_usize(&mut out, &changed.len());
+    for id in changed {
+        put_usize(&mut out, &id);
+        put_expr_node(&mut out, &after.exprs[id]);
+    }
+
+    if after.patterns.len() < before.patterns.len() { return None; }
+    put_usize(&mut out, &before.patterns.len());
+    let mut changed = Vec::new();
+    for (id, value) in after.patterns.iter().enumerate() {
+        if before.patterns.get(id).is_none_or(|old| old != value) {
+            if before.patterns.get(id).is_some_and(|old| matches!(&old.kind, Pattern::Bind { .. })
+                && !before.macro_pattern_bindings.contains_key(&id)) { return None; }
+            changed.push(id);
+        }
+    }
+    put_usize(&mut out, &changed.len());
+    for id in changed {
+        put_usize(&mut out, &id);
+        put_pattern_node(&mut out, &after.patterns[id]);
+    }
+
+    if after.blocks.len() < before.blocks.len() { return None; }
+    put_usize(&mut out, &before.blocks.len());
+    let mut changed = Vec::new();
+    for (id, value) in after.blocks.iter().enumerate() {
+        if before.blocks.get(id).is_none_or(|old| old != value) {
+            changed.push(id);
+        }
+    }
+    put_usize(&mut out, &changed.len());
+    for id in changed {
+        put_usize(&mut out, &id);
+        put_block(&mut out, &after.blocks[id]);
+    }
+
+    // A local item may change a declaration's lexical module. That uncommon
+    // form takes ordinary resolution until it has a separate owner mapping.
+    if before.functions != after.functions || before.structs != after.structs
+        || before.enums != after.enums || before.traits != after.traits
+        || before.impls != after.impls || before.aliases != after.aliases
+        || before.constants != after.constants { return None; }
+    put_usize(&mut out, &after.declarations.len());
+    for value in &after.declarations {
+        put_string(&mut out, &value.name);
+        put_usize(&mut out, &value.scope);
+        put_item(&mut out, &value.item);
+        put_visibility(&mut out, &value.public);
+        put_span(&mut out, &value.span);
+    }
+    put_usize(&mut out, &after.function_owners.len());
+    for value in &after.function_owners {
+        match value {
+            FunctionOwner::Free => out.push(0u8),
+            FunctionOwner::Implementation(id) => { out.push(1u8); put_usize(&mut out, &id.index); }
+            FunctionOwner::Trait(id) => { out.push(2u8); put_usize(&mut out, &id.index); }
+        }
+    }
+    put_usize(&mut out, &after.for_patterns.len());
+    for (id, value) in &after.for_patterns { put_usize(&mut out, id); put_usize(&mut out, value); }
+    put_usize(&mut out, &after.array_length_constants.len());
+    for (id, value) in &after.array_length_constants {
+        put_usize(&mut out, id); put_tuple_usize_string(&mut out, value);
+    }
+    Some(out)
+}
+
+/// Restore into a disposable, lexically scope-bound clone. The caller must
+/// discard it on failure. The producer store authenticates all bytes first.
+pub(crate) fn restore_resolution(program: &mut Program, data: &[u8]) -> Option<()> {
+    if program.resolved || !program.declarations.is_empty() || !program.function_owners.is_empty()
+        || !data.starts_with(b"VVARESOLVE2") { return None; }
+    let mut input = Reader::new(&data[11usize..]);
+
+    if input.word()? != program.types.len() { return None; }
+    let mut next = 0usize;
+    for _ in 0usize..input.count()? {
+        let id = input.word()?;
+        if id < next || id > program.types.len() { return None; }
+        next = id + 1usize;
+        let value = take_type_node(&mut input)?;
+        if id == program.types.len() { program.types.push(value); }
+        else {
+            program.types[id] = value;
+        }
+    }
+
+    if input.word()? != program.exprs.len() { return None; }
+    let mut next = 0usize;
+    for _ in 0usize..input.count()? {
+        let id = input.word()?;
+        if id < next || id > program.exprs.len() { return None; }
+        next = id + 1usize;
+        let value = take_expr_node(&mut input)?;
+        if id == program.exprs.len() { program.exprs.push(value); }
+        else {
+            if neutral_expression(&program.exprs[id].kind) { return None; }
+            program.exprs[id] = value;
+        }
+    }
+
+    if input.word()? != program.patterns.len() { return None; }
+    let mut next = 0usize;
+    for _ in 0usize..input.count()? {
+        let id = input.word()?;
+        if id < next || id > program.patterns.len() { return None; }
+        next = id + 1usize;
+        let value = take_pattern_node(&mut input)?;
+        if id == program.patterns.len() { program.patterns.push(value); }
+        else {
+            if matches!(&program.patterns[id].kind, Pattern::Bind { .. })
+                && !program.macro_pattern_bindings.contains_key(&id) { return None; }
+            program.patterns[id] = value;
+        }
+    }
+
+    if input.word()? != program.blocks.len() { return None; }
+    let mut next = 0usize;
+    for _ in 0usize..input.count()? {
+        let id = input.word()?;
+        if id < next || id > program.blocks.len() { return None; }
+        next = id + 1usize;
+        let value = take_block(&mut input)?;
+        if id == program.blocks.len() { program.blocks.push(value); }
+        else {
+            program.blocks[id] = value;
+        }
+    }
+
+    for _ in 0usize..input.count()? {
+        program.declarations.push(Declaration {
+            name: take_string(&mut input)?,
+            scope: input.word()?,
+            item: take_item(&mut input)?,
+            public: take_visibility(&mut input)?,
+            span: take_span(&mut input)?,
+        });
+    }
+    if input.count()? != program.functions.len() { return None; }
+    for _ in 0usize..program.functions.len() {
+        let owner = match input.byte()? {
+            0u8 => FunctionOwner::Free,
+            1u8 => FunctionOwner::Implementation(ImplId { index: input.word()? }),
+            2u8 => FunctionOwner::Trait(TraitId { index: input.word()? }),
+            _ => return None,
+        };
+        program.function_owners.push(owner);
+    }
+    program.for_patterns.clear();
+    for _ in 0usize..input.count()? {
+        let id = input.word()?;
+        let value = input.word()?;
+        if id >= program.blocks.len() || value >= program.patterns.len()
+            || program.for_patterns.insert(id, value).is_some() { return None; }
+    }
+    program.array_length_constants.clear();
+    for _ in 0usize..input.count()? {
+        let id = input.word()?;
+        let value = take_tuple_usize_string(&mut input)?;
+        if id >= program.types.len() || value.0 >= program.declarations.len()
+            || program.array_length_constants.insert(id, value).is_some() { return None; }
+    }
+    if !input.done() { return None; }
+    program.resolved = true;
+    Some(())
+}

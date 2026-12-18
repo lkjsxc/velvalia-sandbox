@@ -1,0 +1,767 @@
+//! Independently admitted IR units. Imported signatures are authenticated facts;
+//! their empty bodies never acquire CheckedProgram authority.
+mod encoding;
+pub(crate) mod effects;
+pub(super) mod layout;
+mod projection;
+mod packages;
+use crate::{ir, reuse, sha256};
+use super::mutations;
+use crate::diagnostic::Diagnostic;
+use std::collections::{BTreeMap, BTreeSet};
+pub use layout::Layout;
+
+pub const TARGET_ABI: &str = "linux-x86_64-velvalia-layout-1";
+pub const STORE_NAMESPACE: &str = "velvalia-unit-interface-7";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Dependency {
+    pub name: String,
+    pub identity: String,
+}
+/// Declaring manifest principal and original IR declaration slot. Projection can
+/// renumber local type IDs without changing this nominal identity.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Seal {
+    pub unit: String,
+    pub slot: usize,
+    pub family: String,
+    pub arguments: Vec<usize>,
+    // Sorted defining function identities, including private definitions.
+    pub members: Option<Vec<String>>,
+    pub(super) invariant: Option<Invariant>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Invariant {
+    pub(super) member: String,
+    pub(super) digest: String,
+}
+#[derive(Clone, PartialEq)]
+pub struct Package {
+    pub owner: String,
+    pub template: ir::PackageTemplate,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub unit: String,
+    pub interface_identity: String,
+    pub name: String,
+}
+
+/// Review-only facts. Private spelling never participates in the digest,
+/// and the exact linker identity remains a separate authenticated fact.
+pub struct ReviewIdentity {
+    pub digest: String,
+    pub bindings: Vec<String>,
+    roles: BTreeMap<String, String>,
+}
+
+/// A claim is constructed only after local checking or restoration in the
+/// trusted driver scope. Caller-chosen authentication alone is transport.
+#[derive(Clone)]
+pub struct Interface {
+    name: String,
+    input: String,
+    body: String,
+    admission: String,
+    native_body: String,
+    identity: String,
+    program: ir::Program,
+    defined: Vec<bool>,
+    seals: Vec<Option<Seal>>,
+    origins: Vec<Binding>,
+    dependencies: Vec<Dependency>,
+    layouts: Vec<Layout>,
+    effects: Vec<Vec<String>>,
+    mutations: Vec<mutations::Summary>,
+    packages: Vec<Package>,
+}
+/// Exact prior admission, independent of the caller's authentication key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InterfaceReceipt { digest: [u8; 32] }
+impl InterfaceReceipt {
+    pub fn authenticate(&self, producer: &[u8], secret: &[u8], name: &str, input: &str,
+        dependencies: &[Dependency], bytes: &[u8]) -> Option<Interface> {
+        let key = Interface::store_key(name, input, dependencies);
+        let bytes = reuse::authenticate(producer, secret, STORE_NAMESPACE, &key, bytes)?;
+        self.restore(name, input, dependencies, &bytes)
+    }
+    pub fn from_verified(&self, domain: &reuse::ProofDomain, name: &str, input: &str,
+        dependencies: &[Dependency], payload: reuse::VerifiedPayload) -> Option<Interface> {
+        let key = Interface::store_key(name, input, dependencies);
+        if !payload.matches_domain(domain, STORE_NAMESPACE, &key) { return None; }
+        self.restore(name, input, dependencies, payload.bytes())
+    }
+    fn restore(&self, name: &str, input: &str, dependencies: &[Dependency], bytes: &[u8]) -> Option<Interface> {
+        let interface = encoding::decode(bytes, name, input, dependencies)?;
+        if sha256::digest(bytes) != self.digest { return None; }
+        Some(interface)
+    }
+}
+impl Interface {
+    pub fn from_checked_unit(unit: &CheckedUnit) -> Self { unit.interface.clone() }
+    pub fn name(&self) -> &str { &self.name }
+    pub fn packages(&self) -> &[Package] { &self.packages }
+    pub fn identity(&self) -> &str { &self.identity }
+    pub fn input_identity(&self) -> &str { &self.input }
+    pub fn body_identity(&self) -> &str { &self.body }
+    pub fn admission_identity(&self) -> &str { &self.admission }
+    pub fn native_body_identity(&self) -> &str { &self.native_body }
+    pub fn target_abi(&self) -> &str { TARGET_ABI }
+    pub fn program(&self) -> &ir::Program { &self.program }
+    pub fn type_seal(&self, ty: usize) -> Option<&Seal> { self.seals.get(ty)?.as_ref() }
+    pub fn defined(&self, function: usize) -> bool { self.defined[function] }
+    pub fn dependencies(&self) -> &[Dependency] { &self.dependencies }
+    pub fn layouts(&self) -> &[Layout] { &self.layouts }
+    /// Exported operation contract, including owning cleanup. Bounded functions
+    /// advertise their declared host ceiling plus derived non-host intrinsics;
+    /// unbounded functions retain their complete conservative reachable row.
+    pub fn effects(&self, function: usize) -> &[String] { &self.effects[function] }
+    pub fn binding(&self, function: usize) -> Binding {
+        if self.defined[function] {
+            Binding { unit: self.name.clone(), interface_identity: self.identity.clone(),
+                name: self.program.functions[function].name.clone() }
+        } else { self.origins[function].clone() }
+    }
+    pub fn encode(&self) -> Vec<u8> { encoding::encode(self, false) }
+    /// Review only: never used for imports, stored proofs or linking.
+    /// The previously admitted dependency pairs bind the exact link identity
+    /// to its separately derived review identity, in manifest order.
+    pub fn review_identity(&self, reviewed: &BTreeMap<String, (String, ReviewIdentity)>,
+        roles: &BTreeMap<String, String>, graph: &str) -> Result<ReviewIdentity, Diagnostic> {
+        let mut value = self.clone();
+        let mut bindings = Vec::new();
+        let mut functions = Vec::new();
+        let mut types = Vec::new();
+        for index in 0usize..value.program.types.len() { types.push(index); }
+        for index in 0usize..value.program.functions.len() {
+            let name = value.program.functions[index].name.clone();
+            if value.defined[index] {
+                if let Some(role) = roles.get(&name) {
+                    if role.is_empty() { continue; }
+                    value.program.functions[index].name = role.clone();
+                    value.origins[index].name = role.clone();
+                } else { bindings.push(name); }
+            } else {
+                let origin = &mut value.origins[index];
+                let dependency = reviewed.get(&origin.unit)
+                    .ok_or_else(|| problem("missing admitted dependency review identity"))?;
+                if origin.interface_identity != dependency.0 {
+                    return Err(problem("dependency review does not match the admitted binding"));
+                }
+                if let Some(role) = dependency.1.roles.get(&origin.name) {
+                    if !role.is_empty() {
+                        let qualified = format!("{}::{}", origin.unit, role);
+                        value.program.functions[index].name = qualified.clone();
+                        origin.name = qualified;
+                    }
+                }
+                origin.interface_identity = dependency.1.digest.clone();
+            }
+            functions.push(index);
+        }
+        // Re-sort the review clone by role, remapping checked destructor IDs.
+        // Exact store headers retain their original order and names.
+        let (mut value, _, _, _) = projection::project(value, &functions, &types)?;
+        bindings.sort();
+        value.program.sources.clear();
+        for index in 0usize..value.program.functions.len() {
+            let function = &mut value.program.functions[index];
+            function.file = 0usize;
+            if let Some(bound) = &mut function.authority { bound.erase_location(); }
+            for at in 0usize..function.requires.len() { function.requires[at].erase_location(); }
+            for at in 0usize..function.ensures.len() { function.ensures[at].erase_location(); }
+        }
+        for index in 0usize..value.program.types.len() {
+            if let ir::TypeKind::Dyn { slots, .. } = &mut value.program.types[index].kind {
+                for at in 0usize..slots.len() {
+                    let slot = &mut slots[at];
+                    for clause in 0usize..slot.requires.len() { slot.requires[clause].erase_location(); }
+                    for clause in 0usize..slot.ensures.len() { slot.ensures[clause].erase_location(); }
+                }
+            }
+        }
+        let mut bytes = b"velvalia-unit-review-2\0"[..].to_vec();
+        bytes.extend_from_slice(graph.as_bytes());
+        bytes.extend_from_slice(&encoding::encode(&value, true));
+        Ok(ReviewIdentity { digest: sha256::hex_digest(&bytes), bindings, roles: roles.clone() })
+    }
+    pub fn store_key(name: &str, input: &str, dependencies: &[Dependency]) -> String {
+        encoding::store_key(name, input, dependencies)
+    }
+    pub fn seal(&self, producer: &[u8], secret: &[u8]) -> Vec<u8> {
+        let key = Self::store_key(&self.name, &self.input, &self.dependencies);
+        reuse::seal(producer, secret, STORE_NAMESPACE, &key, &self.encode())
+    }
+    pub fn receipt(&self) -> InterfaceReceipt { InterfaceReceipt { digest: sha256::digest(&self.encode()) } }
+    pub fn authenticate(
+        &self, producer: &[u8], secret: &[u8], name: &str, input: &str,
+        dependencies: &[Dependency], bytes: &[u8],
+    ) -> Option<Self> {
+        self.receipt().authenticate(producer, secret, name, input, dependencies, bytes)
+    }
+    pub fn from_verified(
+        &self, domain: &reuse::ProofDomain, name: &str, input: &str,
+        dependencies: &[Dependency], payload: reuse::VerifiedPayload,
+    ) -> Option<Self> {
+        self.receipt().from_verified(domain, name, input, dependencies, payload)
+    }
+    /// The CLI owns the private store key and input claims. This mint is
+    /// visible only inside the fixed checker facade, not to same-crate callers
+    /// or consumers of compiler_check. The pure facade has no driver child.
+    pub(in super::super) fn restore_driver(
+        domain: &reuse::ProofDomain, name: &str, input: &str,
+        dependencies: &[Dependency], payload: reuse::VerifiedPayload,
+    ) -> Option<Self> {
+        let key = Self::store_key(name, input, dependencies);
+        if !payload.matches_domain(domain, STORE_NAMESPACE, &key) { return None; }
+        encoding::decode(payload.bytes(), name, input, dependencies)
+    }
+}
+
+/// Maps interface-local IDs to IDs in this candidate unit. Every referenced
+/// type child and custom destructor must be mapped, but unrelated exports need
+/// not be imported. Owning the proof keeps views out of heap containers.
+pub struct Import {
+    pub interface: Interface,
+    pub types: Vec<(usize, usize)>,
+    pub functions: Vec<(usize, usize)>,
+}
+/// Authenticated headers and import maps for one candidate. This conveys no
+/// body admission and can therefore be used by the independent interpreter.
+pub struct UnitBindings {
+    seals: Vec<Option<Seal>>,
+    imported: Vec<bool>,
+    origins: Vec<Binding>,
+    known_effects: Vec<Vec<String>>,
+    known_mutations: Vec<mutations::Summary>,
+    dependencies: BTreeMap<String, String>,
+    instances: Vec<Option<packages::Instance>>,
+}
+impl UnitBindings {
+    pub fn imported(&self, function: usize) -> bool { self.imported[function] }
+    pub fn instance_frame(&self, function: usize) -> Option<&ir::PackageFrame> {
+        self.instances.get(function)?.as_ref().map(|value| &value.frame)
+    }
+    pub fn instance_owner(&self, function: usize) -> Option<&str> {
+        self.instances.get(function)?.as_ref().map(|value| value.owner.as_str())
+    }
+    pub fn type_seal(&self, ty: usize) -> Option<&Seal> { self.seals.get(ty)?.as_ref() }
+}
+pub struct CheckedUnit {
+    seals: Vec<Option<Seal>>,
+    interface_types: Vec<Option<usize>>,
+    program: ir::Program,
+    imported: Vec<bool>,
+    exported: Vec<bool>,
+    layouts: Vec<Layout>,
+    origins: Vec<Binding>,
+    operations: Vec<Vec<String>>,
+    family_access: Vec<Option<ir::PackageFrame>>,
+    interface: Interface,
+}
+impl CheckedUnit {
+    pub fn family_access(&self, function: usize) -> Option<&ir::PackageFrame> { self.family_access.get(function)?.as_ref() }
+    pub fn type_seal(&self, ty: usize) -> Option<&Seal> { self.seals.get(ty)?.as_ref() }
+    pub fn interface_type_index(&self, ty: usize) -> Option<usize> { *self.interface_types.get(ty)? }
+    pub fn program(&self) -> &ir::Program { &self.program }
+    pub fn interface(&self) -> &Interface { &self.interface }
+    pub fn imported(&self, function: usize) -> bool { self.imported[function] }
+    pub fn exported(&self, function: usize) -> bool { self.exported[function] }
+    pub fn layouts(&self) -> &[Layout] { &self.layouts }
+    pub(crate) fn operations(&self) -> &[Vec<String>] { &self.operations }
+    pub fn binding(&self, function: usize) -> Binding {
+        if self.imported[function] { self.origins[function].clone() }
+        else { Binding { unit: self.interface.name.clone(), interface_identity: self.interface.identity.clone(), name: self.program.functions[function].name.clone() } }
+    }
+}
+pub(crate) fn review_layouts(program: &ir::Program) -> Result<Vec<Layout>, Diagnostic> { layout::derive(program) }
+fn problem(message: &str) -> Diagnostic { super::error(1, "E_UNIT", message) }
+fn mapped(mapping: &[Option<usize>], index: usize) -> Result<usize, Diagnostic> {
+    match mapping.get(index) {
+        Some(Some(value)) => Ok(*value),
+        _ => Err(problem("import omits a referenced type or function")),
+    }
+}
+fn mapping(
+    pairs: &[(usize, usize)], source_count: usize, target_count: usize,
+) -> Result<Vec<Option<usize>>, Diagnostic> {
+    let mut result = vec![None; source_count];
+    let mut targets = BTreeSet::new();
+    for (source, target) in pairs {
+        if *source >= source_count || *target >= target_count
+            || result[*source].is_some() || !targets.insert(*target) {
+            return Err(problem("import map is out of range or repeats an identity"));
+        }
+        result[*source] = Some(*target);
+    }
+    Ok(result)
+}
+pub(crate) fn mapped_type(value: &ir::Type, types: &[Option<usize>]) -> Result<ir::Type, Diagnostic> {
+    let mut result = value.clone();
+    match &mut result.kind {
+        ir::TypeKind::Dyn { slots, .. } => {
+            for at in 0usize..slots.len() {
+                let slot = &mut slots[at];
+                for index in 0usize..slot.params.len() { slot.params[index] = mapped(types, slot.params[index])?; }
+                slot.result = mapped(types, slot.result)?;
+            }
+        }
+        ir::TypeKind::Function { params, result, .. } => {
+            for index in 0usize..params.len() { params[index] = mapped(types, params[index])?; }
+            *result = mapped(types, *result)?;
+        }
+        ir::TypeKind::Struct { fields, .. } => {
+            for index in 0usize..fields.len() { fields[index].ty = mapped(types, fields[index].ty)?; }
+        }
+        ir::TypeKind::Enum { variants, .. } => {
+            for variant in 0usize..variants.len() {
+                for field in 0usize..variants[variant].fields.len() {
+                    let ty = variants[variant].fields[field].ty;
+                    variants[variant].fields[field].ty = mapped(types, ty)?;
+                }
+            }
+        }
+        ir::TypeKind::Ref { inner, .. } | ir::TypeKind::Slice { inner, .. }
+        | ir::TypeKind::Array { inner, .. } | ir::TypeKind::Vec { inner }
+        | ir::TypeKind::Box { inner } | ir::TypeKind::Cell { inner }
+        | ir::TypeKind::RefCell { inner } => { *inner = mapped(types, *inner)?; }
+        ir::TypeKind::Guard { reference, .. } => { *reference = mapped(types, *reference)?; }
+        _ => {}
+    }
+    Ok(result)
+}
+fn same_signature(
+    imported: &ir::Function, candidate: &ir::Function, types: &[Option<usize>],
+) -> Result<bool, Diagnostic> {
+    if imported.name != candidate.name || imported.params != candidate.params
+        || imported.test != candidate.test || imported.return_source != candidate.return_source
+        || !ir::same_authority(&imported.authority, &candidate.authority)
+        || !ir::same_spec_clauses(&imported.requires, &candidate.requires)
+        || !ir::same_spec_clauses(&imported.ensures, &candidate.ensures)
+        || mapped(types, imported.result)? != candidate.result
+        || candidate.locals.len() != candidate.params || !candidate.body.is_empty() {
+        return Ok(false);
+    }
+    for index in 0usize..imported.params {
+        let left = &imported.locals[index];
+        let right = &candidate.locals[index];
+        if left.name != right.name || left.mutable != right.mutable || mapped(types, left.ty)? != right.ty {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn insert_dependency(
+    dependencies: &mut BTreeMap<String, String>, name: &str, identity: &str,
+) -> Result<(), Diagnostic> {
+    let previous: Option<String> = {
+        match dependencies.get(&name.to_string()) { Some(value) => Some(value.clone()), None => None }
+    };
+    match previous {
+        Some(previous) if previous.as_str() != identity =>
+            return Err(problem("one dependency name has two interface identities")),
+        Some(_) => {}
+        None => { dependencies.insert(name.to_string(), identity.to_string()); }
+    }
+    Ok(())
+}
+fn header(program: &ir::Program) -> ir::Program {
+    let mut functions = Vec::new();
+    for function in &program.functions {
+        let mut parameters = Vec::new();
+        for parameter in &function.locals[..function.params] { parameters.push(parameter.clone()); }
+        functions.push(ir::Function { authority: function.authority.clone(),
+            requires: function.requires.clone(), ensures: function.ensures.clone(),
+            file: function.file, name: function.name.clone(), params: function.params,
+            result: function.result, return_source: function.return_source.clone(),
+            locals: parameters, body: Vec::new(), test: function.test,
+        });
+    }
+    ir::Program { sources: program.sources.clone(), types: program.types.clone(),
+        functions, destructors: program.destructors.clone(), dyn_witnesses: Vec::new() }
+}
+
+/// Validate one complete local graph and local bodies against admitted headers.
+/// Calls do not inspect a dependency's body. Cyclic units must be grouped before
+/// this API; one unit cannot import its own or a transitive self interface.
+pub fn check_unit(
+    name: &str, input: &str, program: ir::Program, imports: &[Import],
+) -> Result<CheckedUnit, Vec<Diagnostic>> {
+    let mut functions = Vec::new();
+    let mut types = Vec::new();
+    for index in 0usize..program.functions.len() { functions.push(index); }
+    for index in 0usize..program.types.len() { types.push(index); }
+    check_unit_with_exports(name, input, program, imports, &functions, &types)
+}
+
+pub fn check_unit_with_exports(
+    name: &str, input: &str, program: ir::Program, imports: &[Import],
+    function_exports: &[usize], type_exports: &[usize],
+) -> Result<CheckedUnit, Vec<Diagnostic>> {
+    let (unit, _) = check_unit_with_receipt(name, input, program, imports, function_exports, type_exports, None)?;
+    Ok(unit)
+}
+
+/// Replay only a previous kernel admission. The new candidate still resolves
+/// against the actual concrete imports and supplies all native facts afresh.
+pub fn check_unit_with_receipt(
+    name: &str, input: &str, program: ir::Program, imports: &[Import],
+    function_exports: &[usize], type_exports: &[usize], previous: Option<&Interface>,
+) -> Result<(CheckedUnit, bool), Vec<Diagnostic>> {
+    let templates: Vec<ir::PackageTemplate> = Vec::new();
+    let instances: Vec<ir::PackageInstance> = Vec::new();
+    let packages: Vec<String> = Vec::new();
+    check_unit_with_packages(name, input, program, imports, function_exports, type_exports, &templates, &instances, &packages, previous)
+}
+pub fn check_unit_with_packages(
+    name: &str, input: &str, program: ir::Program, imports: &[Import],
+    function_exports: &[usize], type_exports: &[usize], templates: &[ir::PackageTemplate],
+    instances: &[ir::PackageInstance], package_exports: &[String], previous: Option<&Interface>,
+) -> Result<(CheckedUnit, bool), Vec<Diagnostic>> {
+    check_unit_inner(name, input, program, imports, function_exports, type_exports,
+        templates, instances, package_exports, previous).map_err(|error| vec![error])
+}
+// One checked projection owns both the IR and its exact supplemental vectors.
+// Reuse TypeFacts itself so extending the checker also changes this inventory.
+type CanonicalTypeFacts = super::TypeFacts;
+struct ProjectedBody {
+    program: ir::Program,
+    facts: CanonicalTypeFacts,
+    slots: Vec<ProjectedSlot>,
+}
+struct ProjectedSlot {
+    source: usize,
+    foreign: Option<ForeignFacts>,
+}
+struct ForeignFacts {
+    copy: bool,
+    data: bool,
+    calls: BTreeSet<usize>,
+    operations: BTreeSet<String>,
+}
+
+// Constructed only after import and package binding. The concrete digest is
+// captured before erasing private fields or specialized bodies for admission.
+struct BoundDependencyInput {
+    name: String,
+    bindings: UnitBindings,
+    exports: Vec<usize>,
+    type_exports: Vec<usize>,
+    body: String,
+    native_ir: String,
+    foreign: bool,
+    projection: Option<ProjectedBody>,
+}
+
+fn check_unit_inner(
+    name: &str, input: &str, program: ir::Program, imports: &[Import],
+    function_exports: &[usize], type_exports: &[usize], templates: &[ir::PackageTemplate],
+    instances: &[ir::PackageInstance], package_exports: &[String], previous: Option<&Interface>,
+) -> Result<(CheckedUnit, bool), Diagnostic> {
+    if name.is_empty() || input.is_empty() {
+        return Err(problem("unit name and exact input identity must be nonempty"));
+    }
+    let mut bindings = unit_bindings(name, &program, imports)?;
+    let facts = super::TypeFacts::new(&program);
+    let local_packages = packages::admit(name, templates)?;
+    packages::bind(name, &program, imports, &local_packages, instances, &facts, &mut bindings)?;
+    let exported_packages = packages::exports(&local_packages, imports, package_exports)?;
+    let bound = projection::bound_input(name, &program, bindings, &facts, function_exports, type_exports)?;
+    let admission_key = encoding::admission_key(&bound);
+    let native_body = encoding::native_body(&bound);
+    let BoundDependencyInput { bindings, body, projection, .. } = bound;
+    // Concrete package bodies can change behind an unchanged abstract contract.
+    // Reobserve their protected call sites when this graph can construct such loans.
+    let protected_instances = bindings.instances.iter().any(|value| value.is_some())
+        && (0usize..program.types.len()).any(|ty| super::linear_vector_owner(&program.types, ty));
+    let reused = match previous {
+        Some(prior) => !protected_instances
+            && prior.name.as_str() == name && prior.admission.as_str() == admission_key.as_str()
+            && (projection.is_some() || prior.input.as_str() == input),
+        None => false,
+    };
+    let mut transferable = true;
+    let UnitBindings { mut seals, imported, origins, known_effects, mut known_mutations, dependencies,
+        instances: admitted_instances } = bindings;
+    let mut mutation_bodies = vec![mutations::Body::default(); program.functions.len()];
+    let mut projected_bodies = if projection.is_some() && !reused {
+        vec![mutations::Body::default(); program.functions.len()]
+    } else { Vec::new() };
+    let mut prior_rows: BTreeMap<String, mutations::Summary> = BTreeMap::new();
+    if reused {
+        let prior = previous.unwrap();
+        for (index, signature) in prior.program.functions.iter().enumerate() {
+            prior_rows.insert(signature.name.clone(), prior.mutations[index].clone());
+        }
+    }
+    let restrict = seals.iter().any(|seal| seal.is_some());
+    for index in 0usize..program.functions.len() {
+        if !imported[index] {
+            if restrict {
+                let mut denied = super::seal_denials(&program, index);
+                for (ty, seal) in seals.iter().enumerate() {
+                    if seal.as_ref().is_some_and(|owner| owner.unit.as_str() != name) { denied[ty] = true; }
+                }
+                if let Some(instance) = &admitted_instances[index] { denied[instance.frame.representation] = false; }
+                if let Err(mut error) = super::check_sealed_function(&program, &program.functions[index], &denied) {
+                    if error.code == "E_SEAL" {
+                        error.message.push_str(&format!(" (function {} emitted in unit {name})", program.functions[index].name));
+                        // The template row may be located in the owner's source.
+                        // Also show a real local call/bind site when one exists.
+                        for caller in &program.functions {
+                            if let Some(site) = caller.body.iter().find(|row| matches!(row.op,
+                                ir::Op::Call { function, .. } | ir::Op::Bind { function, .. } if function == index)) {
+                                if let Some(path) = program.sources.get(site.file.unwrap_or(caller.file)) {
+                                    error.message.push_str(&format!(", referenced by {} at {path}:{}:{}", caller.name, site.line, site.column));
+                                }
+                                break;
+                            }
+                        }
+                        error.message.push_str(". Move the representation operation into a declared member.");
+                    }
+                    return Err(error);
+                }
+            }
+            if reused {
+                // A builtin may constrain the concrete shape of its input. Verify
+                // that signature again against the current type graph.
+                for row in &program.functions[index].body {
+                    if let ir::Op::Intrinsic { dst, name, args } = &row.op {
+                        super::check_intrinsic(&program.types, &facts, &program.functions[index], *dst, *name, args, row.line)?;
+                    }
+                }
+                if let Some(row) = prior_rows.get(&program.functions[index].name) {
+                    if !mutations::valid(&program.types, &program.functions[index], row) {
+                        return Err(problem("prior mutation summary differs from the admitted signature"));
+                    }
+                    known_mutations[index] = row.clone();
+                } else {
+                    // A previous projection need not have exported this definition.
+                    known_mutations[index] = mutations::conservative(&program.types, &program.functions[index]);
+                }
+            } else {
+                super::check_function_observed(&program, &program.functions[index], &facts, None,
+                    Some(&mut mutation_bodies[index]))?;
+                if admitted_instances[index].is_some() {
+                    known_mutations[index] = mutations::conservative(&program.types, &program.functions[index]);
+                } else if let Some(candidate) = &projection {
+                    if transferable && super::check_function_observed(&candidate.program, &candidate.program.functions[index],
+                        &candidate.facts, None, Some(&mut projected_bodies[index])).is_err() {
+                        // A program needing more than the projection is still
+                        // admitted concretely, but cannot issue a replay receipt.
+                        transferable = false;
+                    }
+                }
+            }
+        }
+    }
+    let mutation_rows = if reused { known_mutations } else {
+        let rows = mutations::finish(&program, &mutation_bodies, known_mutations.clone())?;
+        if let Some(candidate) = &projection {
+            if transferable {
+                match mutations::finish(&candidate.program, &projected_bodies, known_mutations) {
+                    Ok(projected) => {
+                        for (index, function) in program.functions.iter().enumerate() {
+                            if mutations::opaque(&program.types, function, &rows[index])
+                                != mutations::opaque(&program.types, function, &projected[index]) {
+                                transferable = false;
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => { transferable = false; }
+                }
+            }
+        }
+        rows
+    };
+    let mut mutation_exports = Vec::new();
+    super::invariants::check_unit(name, &program, &facts, &mutation_rows, &imported, &mut seals)?;
+    for (index, function) in program.functions.iter().enumerate() {
+        mutation_exports.push(mutations::opaque(&program.types, function, &mutation_rows[index]));
+    }
+    let layouts = layout::derive(&program)?;
+    for import in imports {
+        for (source, target) in &import.types {
+            if import.interface.layouts[*source] != layouts[*target] {
+                return Err(problem("imported native layout differs from its authenticated claim"));
+            }
+        }
+    }
+    let operations = effects::derive(&program, &imported, known_effects);
+    super::check_bind_effects(&program, &operations)?;
+    effects::check(&program, &imported, &operations)?;
+    let mut dependency_list = Vec::new();
+    for (name, identity) in dependencies { dependency_list.push(Dependency { name, identity }); }
+    let mut defined = Vec::new();
+    for value in &imported { defined.push(!*value); }
+    let admission = if transferable { admission_key } else { String::new() };
+    let mut interface = Interface {
+        name: name.to_string(), input: input.to_string(),
+        body, admission, native_body, identity: String::new(),
+        program: header(&program), defined, seals: seals.clone(), origins: origins.clone(), dependencies: dependency_list, layouts,
+        effects: effects::contracts(&program, operations.clone()), mutations: mutation_exports, packages: exported_packages,
+    };
+    let (projected, exported, layouts, interface_types) = projection::project(interface, function_exports, type_exports)?;
+    interface = projected;
+    interface.identity = sha256::hex_digest(&encoding::encode(&interface, true));
+    let mut family_access: Vec<Option<ir::PackageFrame>> = Vec::new();
+    for value in &admitted_instances {
+        family_access.push(match value { Some(value) => Some(value.frame.clone()), None => None });
+    }
+    Ok((CheckedUnit { seals, interface_types, program, imported, exported, layouts, origins, operations, family_access, interface }, reused))
+}
+
+/// Check imported definitions and signature maps before inspecting local bodies.
+pub fn unit_bindings(name: &str, program: &ir::Program, imports: &[Import]) -> Result<UnitBindings, Diagnostic> {
+    if name.is_empty() { return Err(problem("unit principal must be nonempty")); }
+    super::check_structure(program)?;
+    let mut seals: Vec<Option<Seal>> = vec![None; program.types.len()];
+    let mut imported = vec![false; program.functions.len()];
+    let mut origins = Vec::new();
+    let mut known_effects = Vec::new();
+    let mut known_mutations = vec![Vec::new(); program.functions.len()];
+    for function in &program.functions {
+        origins.push(Binding { unit: name.to_string(), interface_identity: String::new(),
+            name: function.name.clone() });
+        known_effects.push(Vec::new());
+    }
+    let mut dependencies = BTreeMap::new();
+    let mut seen_interfaces: BTreeSet<String> = BTreeSet::new();
+    let mut expected_drops: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+    for import in imports {
+        let interface = &import.interface;
+        if !seen_interfaces.insert(interface.name.clone()) {
+            return Err(problem("one dependency interface occurs more than once"));
+        }
+        if interface.name == name {
+            return Err(problem("recursive unit import must be checked as one unit"));
+        }
+        for dependency in &interface.dependencies {
+            if dependency.name == name {
+                return Err(problem("cyclic unit interfaces must be checked as one unit"));
+            }
+        }
+        insert_dependency(&mut dependencies, &interface.name, &interface.identity)?;
+        for dependency in &interface.dependencies {
+            insert_dependency(&mut dependencies, &dependency.name, &dependency.identity)?;
+        }
+        let types = mapping(&import.types, interface.program.types.len(), program.types.len())?;
+        let functions = mapping(&import.functions, interface.program.functions.len(), program.functions.len())?;
+        for (source, target) in &import.types {
+            if program.types[*target].seal_members.is_some() {
+                return Err(problem("an imported declaration cannot declare seal members"));
+            }
+            if mapped_type(&interface.program.types[*source], &types)? != program.types[*target] {
+                return Err(problem("imported type differs from its authenticated definition"));
+            }
+            if let Some(seal) = interface.type_seal(*source) {
+                let mut seal = seal.clone();
+                for at in 0usize..seal.arguments.len() {
+                    seal.arguments[at] = mapped(&types, seal.arguments[at])?;
+                }
+                if let Some(previous) = &seals[*target] {
+                    if previous != &seal { return Err(problem("imported type has conflicting declaring unit or declaration slot")); }
+                }
+                seals[*target] = Some(seal.clone());
+            }
+            let mut expected = None;
+            for (ty, function) in &interface.program.destructors {
+                if *ty == *source { expected = Some(mapped(&functions, *function)?); }
+            }
+            let previous: Option<Option<usize>> = {
+                match expected_drops.get(target) { Some(value) => Some(*value), None => None }
+            };
+            if let Some(previous) = previous {
+                if previous != expected {
+                    return Err(problem("imported type has conflicting destructor claims"));
+                }
+            } else { expected_drops.insert(*target, expected); }
+        }
+        for (source, target) in &import.functions {
+            if !same_signature(&interface.program.functions[*source], &program.functions[*target], &types)? {
+                return Err(problem("imported signature, function contract, returned-view contract or empty body differs"));
+            }
+            let binding = interface.binding(*source);
+            if imported[*target] {
+                if origins[*target] != binding || known_effects[*target].as_slice() != interface.effects(*source)
+                    || known_mutations[*target] != interface.mutations[*source] {
+                    return Err(problem("repeated imported function has a different defining identity or effect summary"));
+                }
+            } else {
+                imported[*target] = true;
+                origins[*target] = binding;
+                known_effects[*target] = interface.effects(*source).to_vec();
+                known_mutations[*target] = interface.mutations[*source].clone();
+                if !mutations::valid(&program.types, &program.functions[*target], &known_mutations[*target]) {
+                    return Err(problem("imported mutation summary differs from the authenticated signature"));
+                }
+            }
+        }
+    }
+    for (ty, expected) in expected_drops {
+        let mut actual = None;
+        for (owner, function) in &program.destructors {
+            if *owner == ty { actual = Some(*function); }
+        }
+        if actual != expected {
+            return Err(problem("imported destructor was omitted, replaced or newly introduced"));
+        }
+    }
+    let mut identities: BTreeSet<(String, usize, String, Vec<usize>)> = BTreeSet::new();
+    for index in 0usize..program.types.len() {
+        if !program.types[index].sealed() { continue; }
+        if seals[index].is_none() {
+            let mut members = None;
+            if let Some(slots) = &program.types[index].seal_members {
+                let mut identities = BTreeSet::new();
+                for slot in slots {
+                    if imported[*slot] { return Err(problem("a seal member must be a local definition")); }
+                    identities.insert(program.functions[*slot].name.clone());
+                }
+                let mut names = Vec::new();
+                for identity in identities { names.push(identity); }
+                members = Some(names);
+            }
+            seals[index] = Some(Seal { unit: name.to_string(), slot: index, family: String::new(), arguments: Vec::new(),
+                members, invariant: None });
+        }
+        let seal = seals[index].as_ref().unwrap();
+        if !identities.insert((seal.unit.clone(), seal.slot, seal.family.clone(), seal.arguments.clone())) {
+            return Err(problem("one sealed declaration maps to two local type slots"));
+        }
+    }
+    Ok(UnitBindings { seals, imported, origins, known_effects, known_mutations, dependencies, instances: vec![None; program.functions.len()] })
+}
+
+
+/// Producer diagnostic for a declared public template which may be emitted by
+/// a dependent. Ordinary unit admission checks the actual specialized body.
+pub(crate) fn template_seal_diagnostics(checked: &super::CheckedProgram,
+    templates: &[(usize, String)]) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let program = checked.program();
+    if templates.is_empty() || !program.types.iter().any(|ty| ty.sealed()) { return diagnostics; }
+    let denied: Vec<bool> = program.types.iter().map(|ty| ty.sealed()).collect();
+    for (index, name) in templates {
+        if let Err(mut problem) = super::check_sealed_function(program, &program.functions[*index], &denied) {
+            if problem.code == "E_SEAL" {
+                problem.message.push_str(&format!(" in generic function {name}, which can be emitted in a dependent unit. Move the representation operation into a declared member."));
+                diagnostics.push(problem);
+            }
+        }
+    }
+    diagnostics
+}
+
+/// Independent unit interpretation validates the same untrusted correspondence
+/// descriptors, then checks accesses dynamically in the selected frame.
+pub fn unit_bindings_with_packages(name: &str, program: &ir::Program, imports: &[Import],
+    instances: &[ir::PackageInstance]) -> Result<UnitBindings, Diagnostic> {
+    let mut bindings = unit_bindings(name, program, imports)?;
+    let facts = super::TypeFacts::new(program);
+    let local: Vec<Package> = Vec::new();
+    packages::bind(name, program, imports, &local, instances, &facts, &mut bindings)?;
+    Ok(bindings)
+}

@@ -1,0 +1,227 @@
+//! Observe the ordinary ownership flow before it consumes any operands.
+use super::super::*;
+use super::super::mutations::{self, ActualEffect, Kind, Summary};
+
+#[derive(Clone, Default)]
+pub(super) struct Access {
+    pub(super) read: Option<Origin>,
+    pub(super) write: Option<Origin>,
+    pub(super) receiver: Option<Origin>,
+    pub(super) borrowed: Option<Origin>,
+    pub(super) index: Option<(Origin, usize)>,
+    pub(super) effects: BTreeSet<ActualEffect>,
+    pub(super) observed: BTreeSet<Origin>,
+    pub(super) ending: BTreeSet<Origin>,
+    pub(super) full_inputs: BTreeSet<(Origin, usize)>,
+    pub(super) anchors: BTreeMap<Origin, Place>,
+}
+
+fn exact(resolved: &ResolvedOrigin) -> Option<Origin> {
+    if resolved.absent || !resolved.exact() { return None; }
+    let source = &resolved.sources[0usize];
+    // A dynamic index is a value read at the access. Its slot number cannot
+    // stand for a storage location after that value has changed.
+    if !source.partitions.is_empty() || source.origin.projections.iter().any(|step| matches!(step, Projection::Index(_))) {
+        return None;
+    }
+    Some(source.origin.clone())
+}
+
+fn read(state: &State, place: &Place) -> Option<Origin> {
+    exact(&resolve_origin(state, place))
+}
+
+fn effect(ownership: &State, place: &Place, kind: Kind, row: &mut Access) {
+    let resolved = resolve_origin(ownership, place);
+    if kind == Kind::Write { row.write = exact(&resolved); }
+    for source in resolved.sources {
+        row.effects.insert(ActualEffect { kind, origin: source.origin, mutable: true });
+    }
+}
+
+fn visible(ownership: &State, value: usize, captured: bool, row: &mut Access) {
+    row.observed.insert(Origin::local(value));
+    expose(ownership, &Place::local(value), captured, row);
+}
+
+fn expose(ownership: &State, value: &Place, captured: bool, row: &mut Access) {
+    let mut pending = Vec::new();
+    for holder in ownership.loans.for_holder(value.local) {
+        if !within(&holder, value) { continue; }
+        let loan = ownership.loans.get(&holder).unwrap();
+        if !loan_active(ownership, loan) { continue; }
+        for source in &loan.sources { pending.push((source.clone(), true, loan.mutable)); }
+    }
+    for (source, _, mutable) in mutations::exposed_sources(ownership, pending) {
+        if captured && mutable {
+            row.effects.insert(ActualEffect { kind: Kind::Escape, origin: source.origin.clone(), mutable });
+        }
+        row.observed.insert(source.origin);
+    }
+}
+
+fn cleanup_observes(program: &Program, ty: usize) -> bool {
+    if program.destructors.is_empty() { return false; }
+    let mut calls = BTreeSet::new();
+    let mut operations = BTreeSet::new();
+    units::effects::cleanup(program, &[false; 0], ty, &mut calls, &mut operations);
+    !calls.is_empty()
+}
+
+fn probe_anchors(ownership: &State, function: &Function, row: &mut Access) {
+    for local in 0usize..function.locals.len() {
+        if !ownership.live.at(local) { continue; }
+        for holder in ownership.loans.for_holder(local) {
+            let loan = ownership.loans.get(&holder).unwrap();
+            if !loan_active(ownership, loan) { continue; }
+            let mut alias = holder;
+            alias.projections.push(Projection::Deref);
+            if let Some(origin) = read(ownership, &alias) {
+                row.anchors.insert(origin, alias);
+            }
+        }
+    }
+}
+
+fn ending_alias(ownership: &State, function: &Function, place: &Place, row: &mut Access) {
+    let Some(loan) = ownership.loans.get(place) else { return; };
+    if !loan.mutable || !loan_active(ownership, loan) { return; }
+    for source in &loan.sources {
+        if !matches!(source.origin.root, Root::Parameter(_)) { continue; }
+        let mut survives = false;
+        for local in 0usize..function.locals.len() {
+            if !ownership.live.at(local) { continue; }
+            for holder in ownership.loans.for_holder(local) {
+                if &holder == place { continue; }
+                let other = ownership.loans.get(&holder).unwrap();
+                if other.mutable && loan_active(ownership, other)
+                    && other.sources.iter().any(|candidate| candidate.exact && candidate.origin == source.origin) {
+                    survives = true;
+                }
+            }
+        }
+        if !survives { row.ending.insert(source.origin.clone()); }
+    }
+}
+
+fn slice_descriptor(program: &Program, function: &Function, place: &Place) -> Option<Place> {
+    if place.projections.last() != Some(&Projection::Deref) { return None; }
+    let mut descriptor = place.clone();
+    descriptor.projections.pop();
+    let ty = place_type(&program.types, function, &descriptor)?;
+    let TypeKind::Ref { inner, mutable: false } = program.types[ty].kind else { return None; };
+    if !matches!(program.types[inner].kind, TypeKind::Slice { mutable: false, .. }) { return None; }
+    Some(descriptor)
+}
+
+fn indexed_descriptor(program: &Program, function: &Function, state: &State, place: &Place) -> Option<(Origin, usize)> {
+    let Some(Projection::Index(index)) = place.projections.last() else { return None; };
+    let mut slice = place.clone();
+    slice.projections.pop();
+    if slice.projections.iter().any(|projection: &Projection| matches!(projection, Projection::Index(_))) { return None; }
+    let descriptor = slice_descriptor(program, function, &slice)?;
+    Some((read(state, &descriptor)?, *index))
+}
+
+pub(super) fn observe(program: &Program, function: &Function, ownership: &State, op: &Op, summaries: &[Summary]) -> Access {
+    let mut row = Access::default();
+    match op {
+        Op::Read { place, moving, .. } => {
+            row.read = read(ownership, place);
+            if !*moving { row.index = indexed_descriptor(program, function, ownership, place); }
+            if *moving {
+                effect(ownership, place, Kind::Extract, &mut row);
+            }
+        }
+        Op::Assign { place, src } => {
+            effect(ownership, place, Kind::Write, &mut row);
+            if row.effects.iter().any(|effect: &mutations::ActualEffect| matches!(effect.origin.root, Root::Parameter(_))) {
+                visible(ownership, *src, true, &mut row);
+            } else {
+                row.observed.insert(Origin::local(*src));
+            }
+        }
+        Op::Drop { place } | Op::DropIf { place } => {
+            if ownership.maybe_live.at(place.local) {
+                effect(ownership, place, Kind::Extract, &mut row);
+                ending_alias(ownership, function, place, &mut row);
+                if cleanup_observes(program, place_type(&program.types, function, place).unwrap()) {
+                    let resolved = resolve_origin(ownership, place);
+                    expose(ownership, &resolved.storage(place), false, &mut row);
+                }
+            }
+        }
+        Op::Borrow { place, mutable: false, .. } => {
+            row.borrowed = read(ownership, place);
+            row.read = slice_descriptor(program, function, place).and_then(|descriptor| read(ownership, &descriptor));
+            row.index = indexed_descriptor(program, function, ownership, place);
+        }
+        Op::Call { function: called, args, .. } => {
+            if let Some(actual) = args.first() {
+                row.receiver = read(ownership, &Place { local: *actual, projections: vec![Projection::Deref] });
+            }
+            for mapped in mutations::actual_effects(ownership, args, &summaries[*called]) {
+                row.effects.insert(mapped);
+            }
+            for actual in args {
+                visible(ownership, *actual, false, &mut row);
+                let ty = function.locals[*actual].ty;
+                for (mut path, _) in reference_paths(&program.types, ty) {
+                    let leaf = projected_type(&program.types, ty, &path).unwrap();
+                    if let TypeKind::Ref { inner, .. } = program.types[leaf].kind {
+                        path.push(Projection::Deref);
+                        if let Some(origin) = read(ownership, &Place { local: *actual, projections: path }) {
+                            row.full_inputs.insert((origin, inner));
+                        }
+                    }
+                }
+            }
+        }
+        Op::Return { src } => visible(ownership, *src, true, &mut row),
+        Op::Struct { fields, .. } | Op::Variant { fields, .. } | Op::Array { elements: fields, .. } => {
+            for field in fields { row.observed.insert(Origin::local(*field)); }
+        }
+        Op::Bind { environment, .. } | Op::DynBind { source: environment, .. } =>
+            visible(ownership, *environment, true, &mut row),
+        Op::Invoke { callee, args, .. } | Op::DynCall { callee, args, .. } => {
+            visible(ownership, *callee, true, &mut row);
+            for value in args { visible(ownership, *value, true, &mut row); }
+        }
+        Op::Intrinsic { name: IntrinsicOp::Replace, args, .. } => {
+            effect(ownership, &Place { local: args[0usize], projections: vec![Projection::Deref] }, Kind::Write, &mut row);
+            if row.effects.iter().any(|effect: &ActualEffect| matches!(effect.origin.root, Root::Parameter(_))) {
+                visible(ownership, args[1usize], true, &mut row);
+            } else {
+                row.observed.insert(Origin::local(args[1usize]));
+            }
+        }
+        Op::Intrinsic { name: IntrinsicOp::VecPush | IntrinsicOp::VecPop
+            | IntrinsicOp::CellReplace | IntrinsicOp::RefCellTryBorrow | IntrinsicOp::RefCellTryBorrowMut, args, .. } => {
+            effect(ownership, &Place { local: args[0usize], projections: vec![Projection::Deref] }, Kind::Write, &mut row);
+            row.write = None;
+            for value in args { visible(ownership, *value, false, &mut row); }
+        }
+        _ => {}
+    }
+    if !row.observed.is_empty() || !row.ending.is_empty() { probe_anchors(ownership, function, &mut row); }
+    row
+}
+
+impl Access {
+    pub(super) fn join(&mut self, other: Self) {
+        if self.read != other.read { self.read = None; }
+        if self.write != other.write { self.write = None; }
+        if self.receiver != other.receiver { self.receiver = None; }
+        if self.borrowed != other.borrowed { self.borrowed = None; }
+        if self.index != other.index { self.index = None; }
+        for effect in other.effects { self.effects.insert(effect); }
+        for origin in other.observed { self.observed.insert(origin); }
+        for origin in other.ending { self.ending.insert(origin); }
+        let mut common = BTreeSet::new();
+        for actual in &self.full_inputs {
+            if other.full_inputs.contains(actual) { common.insert(actual.clone()); }
+        }
+        self.full_inputs = common;
+        self.anchors.retain(|origin: &Origin, place: &mut Place| other.anchors.get(origin) == Some(&*place));
+    }
+}

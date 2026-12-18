@@ -1,0 +1,488 @@
+//! Pure identities and authenticated reuse. The driver owns all store I/O.
+//! Cache readers do not acquire proof authority from filenames or checksums.
+use crate::{ir, ir_binary, sha256};
+use std::collections::BTreeMap;
+
+fn hex(bytes: &[u8]) -> String {
+    let alphabet = b"0123456789abcdef";
+    let mut text = String::new();
+    for byte in bytes {
+        text.push(alphabet[(*byte >> 4u8) as usize] as char);
+        text.push(alphabet[(*byte & 15u8) as usize] as char);
+    }
+    text
+}
+
+// Shared read-only inputs for both exact proof comparison and key encoding.
+// Borrow one signature at a time, even on a whole-compiler recheck.
+#[derive(PartialEq)]
+struct CheckTables<'a> {
+    sources: &'a [String],
+    types: &'a [ir::Type],
+    destructors: &'a [(usize, usize)],
+    dyn_witnesses: &'a [ir::DynWitness],
+    function_count: usize,
+}
+fn check_tables(program: &ir::Program) -> CheckTables<'_> {
+    let ir::Program { sources, types, functions, destructors, dyn_witnesses } = program;
+    CheckTables { sources, types, destructors, dyn_witnesses, function_count: functions.len() }
+}
+#[derive(PartialEq)]
+struct CheckSignature<'a> {
+    file: usize,
+    name: &'a String,
+    params: usize,
+    result: usize,
+    return_source: &'a Option<ir::ReturnSource>,
+    authority: &'a Option<ir::AuthorityCeiling>,
+    requires: &'a [ir::SpecClause],
+    ensures: &'a [ir::SpecClause],
+    locals: &'a [ir::Local],
+    test: bool,
+}
+fn check_signature(function: &ir::Function) -> CheckSignature<'_> {
+    let ir::Function { file, name, params, result, return_source, authority, requires, ensures,
+        locals, body: _, test } = function;
+    // Keys may be requested before structural validation.
+    let count = (*params).min(locals.len());
+    CheckSignature { file: *file, name, params: *params, result: *result, return_source,
+        authority, requires, ensures, locals: &locals[..count], test: *test }
+}
+fn check_graph(program: &ir::Program) -> ir::Program {
+    let CheckTables { sources, types, destructors, dyn_witnesses, function_count } = check_tables(program);
+    let mut functions = Vec::new();
+    for at in 0usize..function_count {
+        let CheckSignature { file, name, params, result, return_source, authority,
+            requires, ensures, locals, test } = check_signature(&program.functions[at]);
+        functions.push(ir::Function { file, name: name.clone(), params, result,
+            return_source: return_source.clone(), authority: authority.clone(),
+            requires: requires.to_vec(), ensures: ensures.to_vec(), locals: locals.to_vec(),
+            body: Vec::new(), test });
+    }
+    ir::Program { sources: sources.to_vec(), types: types.to_vec(), functions,
+        destructors: destructors.to_vec(), dyn_witnesses: dyn_witnesses.to_vec() }
+}
+
+#[derive(Clone)]
+pub struct Keys {
+    graph: String,
+    functions: Vec<String>,
+    program: String,
+}
+impl Keys {
+    /// Body checking reads the type/destructor graph and explicit callee
+    /// contracts, never a callee's body. Validate that graph on every use.
+    pub fn new(program: &ir::Program) -> Self {
+        let shape = check_graph(program);
+        let encoded = ir_binary::write(&shape);
+        let mut hash = sha256::Sha256::new();
+        hash.update(b"velvalia-reuse-graph-1\0");
+        hash.update(&encoded);
+        // Preserve the explicit return-contract domain in graph identities.
+        hash.update(b"\0return-contract-tags\0");
+        for function in &shape.functions {
+            let kind = match &function.return_source {
+                None => 0u8,
+                Some(ir::ReturnSource::Parameter { .. }) => 1u8,
+                Some(ir::ReturnSource::Static) => 2u8,
+                Some(ir::ReturnSource::Leaves(_)) => 3u8,
+            };
+            hash.update(&[kind]);
+        }
+        let graph = hash.finish();
+        let mut complete = sha256::Sha256::new();
+        complete.update(b"velvalia-reuse-program-1\0");
+        complete.update(&graph);
+        let mut functions = Vec::new();
+        for function in &program.functions {
+            let text = ir_binary::write_function(function);
+            let mut hash = sha256::Sha256::new();
+            hash.update(b"velvalia-reuse-function-1\0");
+            hash.update(&graph);
+            hash.update(&text);
+            let digest = hash.finish();
+            complete.update(&digest);
+            functions.push(hex(&digest));
+        }
+        Self { graph: hex(&graph), functions, program: hex(&complete.finish()) }
+    }
+    pub fn graph(&self) -> &str { &self.graph }
+    pub fn function(&self, index: usize) -> &str { &self.functions[index] }
+    pub fn all(&self) -> &[String] { &self.functions }
+    pub fn program(&self) -> &str { &self.program }
+}
+
+/// Exact, allocation-free counterpart of Keys' signature graph. Both inputs
+/// have passed structure validation. Ordinary body checking reads these shared
+/// inputs and explicit callee contracts, never another function's body.
+pub(crate) fn same_check_graph(left: &ir::Program, right: &ir::Program) -> bool {
+    if check_tables(left) != check_tables(right) { return false; }
+    for (left, right) in left.functions.iter().zip(right.functions.iter()) {
+        if check_signature(left) != check_signature(right) { return false; }
+    }
+    true
+}
+
+/// The exact program is inseparable from the identities computed for it.
+/// A producer cannot substitute keys from a different, already checked body.
+pub struct Prepared {
+    program: ir::Program,
+    keys: Keys,
+}
+impl Prepared {
+    pub fn new(program: ir::Program) -> Self {
+        let keys = Keys::new(&program);
+        Self { program, keys }
+    }
+    pub fn keys(&self) -> &Keys { &self.keys }
+    pub(crate) fn into_parts(self) -> (ir::Program, Keys) { (self.program, self.keys) }
+}
+
+struct Hmac {
+    inner: sha256::Sha256,
+    outer: [u8; 64],
+}
+impl Hmac {
+    fn new(secret: &[u8]) -> Self {
+        let key = if secret.len() > 64 {
+            let digest = sha256::digest(secret);
+            digest[..].to_vec()
+        } else { secret.to_vec() };
+        let mut inner = [0x36u8; 64];
+        let mut outer = [0x5cu8; 64];
+        for index in 0..key.len() {
+            inner[index] ^= key[index];
+            outer[index] ^= key[index];
+        }
+        let mut hash = sha256::Sha256::new();
+        hash.update(&inner);
+        Self { inner: hash, outer }
+    }
+    fn update(&mut self, bytes: &[u8]) { self.inner.update(bytes); }
+    fn length(&mut self, size: usize) {
+        let mut length = [0u8; 8];
+        for index in 0..8 {
+            length[index] = ((size as u64) >> (index * 8)) as u8;
+        }
+        self.update(&length);
+    }
+    fn field(&mut self, bytes: &[u8]) {
+        self.length(bytes.len());
+        self.update(bytes);
+    }
+    fn finish(self) -> [u8; 32] {
+        let inside = self.inner.finish();
+        let mut outside = sha256::Sha256::new();
+        outside.update(&self.outer);
+        outside.update(&inside);
+        outside.finish()
+    }
+}
+pub fn hmac(secret: &[u8], bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Hmac::new(secret);
+    hash.update(bytes);
+    hash.finish()
+}
+
+fn root_tag(producer: &[u8], secret: &[u8], namespace: &str, key: &str, length: usize, digest: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::new(secret);
+    mac.field(b"velvalia-authenticated-store-root-2");
+    mac.field(producer);
+    mac.field(b"linux-x86_64");
+    mac.field(namespace.as_bytes());
+    mac.field(key.as_bytes());
+    mac.length(length);
+    mac.field(digest);
+    mac.finish()
+}
+fn equal_digest(expected: &[u8], supplied: &[u8]) -> bool {
+    if expected.len() != 32usize || supplied.len() != 32usize { return false; }
+    let mut different = 0u8;
+    for index in 0usize..32usize { different |= expected[index] ^ supplied[index]; }
+    different == 0u8
+}
+fn magic() -> &'static [u8] { b"velvalia-store-v2\n" }
+
+/// Fixed framing, length, payload digest and root MAC. There is no trailing tag.
+pub fn header_size() -> usize { magic().len() + 8usize + 64usize }
+/// Framing only: this length grants no allocation or proof authority.
+pub fn payload_length(header: &[u8]) -> Option<usize> {
+    if header.len() != header_size() || &header[..magic().len()] != magic() { return None; }
+    let mut length = 0u64;
+    for index in 0..8 {
+        length |= (header[magic().len() + index] as u64) << (index * 8);
+    }
+    let size = length as usize;
+    if size as u64 != length { return None; }
+    Some(size)
+}
+
+/// Only a valid root authorizes its length. Its content digest still has to
+/// match the single payload snapshot; a stale root proves no mutable file bytes.
+pub struct AuthenticatedRoot {
+    producer: Vec<u8>,
+    authority: [u8; 32],
+    namespace: String,
+    key: String,
+    length: usize,
+    digest: [u8; 32],
+}
+impl AuthenticatedRoot {
+    pub fn new(producer: &[u8], secret: &[u8], namespace: &str, key: &str, header: &[u8]) -> Option<Self> {
+        if producer.len() != 32usize || secret.len() != 32usize { return None; }
+        let length = payload_length(header)?;
+        let at = magic().len() + 8usize;
+        let digest = &header[at..at + 32usize];
+        let expected = root_tag(producer, secret, namespace, key, length, digest);
+        if !equal_digest(&expected, &header[at + 32usize..]) { return None; }
+        let mut owned = [0u8; 32];
+        for index in 0usize..32usize { owned[index] = digest[index]; }
+        Some(Self {
+            producer: producer.to_vec(), authority: sha256::digest(secret),
+            namespace: namespace.to_string(), key: key.to_string(), length, digest: owned,
+        })
+    }
+    pub fn length(&self) -> usize { self.length }
+    fn matches_payload(&self, bytes: &[u8]) -> bool {
+        bytes.len() == self.length && equal_digest(&self.digest, &sha256::digest(bytes))
+    }
+    pub fn verify(self, bytes: Vec<u8>) -> Option<VerifiedPayload> {
+        if !self.matches_payload(&bytes) { return None; }
+        Some(VerifiedPayload {
+            producer: self.producer, authority: self.authority, namespace: self.namespace,
+            key: self.key, bytes,
+        })
+    }
+}
+
+/// Expected producer and key authority, copied from the trusted store without
+/// exposing its secret. Interface and object readers check the entire domain.
+#[derive(Clone)]
+pub struct ProofDomain {
+    producer: Vec<u8>,
+    authority: [u8; 32],
+}
+impl ProofDomain {
+    pub(crate) fn new(producer: &[u8], secret: &[u8]) -> Self {
+        Self { producer: producer.to_vec(), authority: sha256::digest(secret) }
+    }
+}
+/// Construction is private to authenticated roots. A foreign producer, key,
+/// namespace or record cannot authorize another collection.
+pub struct VerifiedPayload {
+    producer: Vec<u8>,
+    authority: [u8; 32],
+    namespace: String,
+    key: String,
+    bytes: Vec<u8>,
+}
+impl VerifiedPayload {
+    pub fn matches_domain(
+        &self, domain: &ProofDomain, namespace: &str, key: &str,
+    ) -> bool {
+        self.producer == domain.producer && self.authority == domain.authority
+            && self.namespace == namespace && self.key == key
+    }
+    fn matches(&self, producer: &[u8], secret: &[u8], namespace: &str, key: &str) -> bool {
+        self.producer.as_slice() == producer && self.authority == sha256::digest(secret)
+            && self.namespace == namespace && self.key == key
+    }
+    pub fn bytes(&self) -> &[u8] { &self.bytes }
+    pub fn into_bytes(self) -> Vec<u8> { self.bytes }
+}
+
+/// A key is separate trusted authority; it must never reside in the store or a
+/// source Directory granted to an untrusted producer. Both identities are 32 bytes.
+
+pub(crate) fn seal_header(
+    producer: &[u8], secret: &[u8], namespace: &str, key: &str, length: usize, digest: &[u8],
+) -> Vec<u8> {
+    if producer.len() != 32usize || secret.len() != 32usize || digest.len() != 32usize { return Vec::new(); }
+    let tag = root_tag(producer, secret, namespace, key, length, digest);
+    let mut bytes = magic().to_vec();
+    for index in 0usize..8usize { bytes.push(((length as u64) >> (index * 8usize)) as u8); }
+    bytes.extend_from_slice(digest); bytes.extend_from_slice(&tag);
+    bytes
+}
+pub fn seal(
+    producer: &[u8], secret: &[u8], namespace: &str, key: &str, payload: &[u8],
+) -> Vec<u8> {
+    if producer.len() != 32 || secret.len() != 32 { return Vec::new(); }
+    let digest = sha256::digest(payload);
+    let mut bytes = seal_header(producer, secret, namespace, key, payload.len(), &digest);
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+/// Verify framing, root authority and exact payload before copying or decoding.
+/// Owned I/O snapshots use AuthenticatedRoot::verify to avoid this copy.
+pub fn authenticate(
+    producer: &[u8], secret: &[u8], namespace: &str, key: &str, bytes: &[u8],
+) -> Option<Vec<u8>> {
+    let header = header_size();
+    if bytes.len() < header { return None; }
+    let root = AuthenticatedRoot::new(producer, secret, namespace, key, &bytes[..header])?;
+    let payload = &bytes[header..];
+    if !root.matches_payload(payload) { return None; }
+    Some(payload.to_vec())
+}
+
+#[derive(Clone)]
+pub struct Pending {
+    pub namespace: String,
+    pub key: String,
+    pub bytes: Vec<u8>,
+}
+pub struct Records {
+    producer: Vec<u8>,
+    secret: Vec<u8>,
+    entries: BTreeMap<String, Vec<u8>>,
+    pending: Vec<Pending>,
+    packed: Option<(String, String)>,
+    dirty: bool,
+    pub hits: usize,
+    pub misses: usize,
+    pub rejected: usize,
+    pub writes: usize,
+}
+fn identity(namespace: &str, key: &str) -> String {
+    format!("{}:{namespace}{key}", namespace.len())
+}
+impl Records {
+    pub fn disabled() -> Self { Self::new(b"", b"") }
+    pub fn new(producer: &[u8], secret: &[u8]) -> Self {
+        Self {
+            producer: producer.to_vec(), secret: secret.to_vec(),
+            entries: BTreeMap::new(), pending: Vec::new(), packed: None, dirty: false,
+            hits: 0, misses: 0, rejected: 0, writes: 0,
+        }
+    }
+    pub fn packed(producer: &[u8], secret: &[u8], namespace: &str, group: &str) -> Self {
+        let mut records = Self::new(producer, secret);
+        records.packed = Some((namespace.to_string(), group.to_string()));
+        records
+    }
+    /// One independently authenticated collection avoids a filesystem object
+    /// and an HMAC initialization for every tiny body proof or code fragment.
+    /// The envelope still binds exact producer, target, namespace and graph.
+    pub fn load_pack(&mut self, envelope: &[u8]) -> bool {
+        let Some((namespace, group)) = &self.packed else { return false; };
+        let Some(payload) = authenticate(&self.producer, &self.secret, namespace, group, envelope) else {
+            self.rejected += 1; return false;
+        };
+        let Some(entries) = decode_pack(namespace, &payload) else {
+            self.rejected += 1; return false;
+        };
+        self.entries = entries;
+        true
+    }
+    /// The host has already authenticated one exact snapshot. Retain its domain
+    /// proof while decoding; do not hash or copy the whole envelope again.
+    pub fn load_verified_pack(&mut self, payload: VerifiedPayload) -> bool {
+        let Some((namespace, group)) = &self.packed else { return false; };
+        if !payload.matches(&self.producer, &self.secret, namespace, group) {
+            self.rejected += 1; return false;
+        }
+        let Some(entries) = decode_pack(namespace, payload.bytes()) else {
+            self.rejected += 1; return false;
+        };
+        self.entries = entries;
+        true
+    }
+    /// Keep one graph generation's requested bodies. Evicted old bodies are
+    /// misses, and a stream of unique mutants cannot grow one pack quadratically.
+    pub fn retain(&mut self, namespace: &str, keys: &[String]) {
+        let mut retained = BTreeMap::new();
+        for key in keys {
+            let id = identity(namespace, key);
+            if let Some(value) = self.entries.remove(&id) { retained.insert(id, value); }
+        }
+        self.entries = retained;
+    }
+    pub fn sealed_pack(&self) -> Option<Pending> {
+        if !self.dirty { return None; }
+        let (namespace, group) = self.packed.as_ref()?;
+        let mut payload = b"VVAPACK1"[..].to_vec();
+        pack_word(&mut payload, self.entries.len());
+        for (key, value) in &self.entries {
+            pack_bytes(&mut payload, key.as_bytes());
+            pack_bytes(&mut payload, value);
+        }
+        Some(Pending {
+            namespace: namespace.clone(), key: group.clone(),
+            bytes: seal(&self.producer, &self.secret, namespace, group, &payload),
+        })
+    }
+    pub fn enabled(&self) -> bool
+ { self.producer.len() == 32 && self.secret.len() == 32 }
+    pub fn load(&mut self, namespace: &str, key: &str, bytes: &[u8]) -> bool {
+        if !self.enabled() { return false; }
+        match authenticate(&self.producer, &self.secret, namespace, key, bytes) {
+            Some(payload) => {
+                self.entries.insert(identity(namespace, key), payload);
+                true
+            }
+            None => { self.rejected += 1; false }
+        }
+    }
+    pub fn get(&mut self, namespace: &str, key: &str) -> Option<Vec<u8>> {
+        if !self.enabled() { return None; }
+        match self.entries.get(&identity(namespace, key)) {
+            Some(payload) => { self.hits += 1; Some(payload.clone()) }
+            None => { self.misses += 1; None }
+        }
+    }
+    pub fn put(&mut self, namespace: &str, key: &str, payload: &[u8]) {
+        if !self.enabled() { return; }
+        let identity = identity(namespace, key);
+        if let Some(previous) = self.entries.get(&identity) {
+            if previous.as_slice() == payload { return; }
+        }
+        if let Some((owner, _)) = &self.packed {
+            if owner != namespace { return; }
+            self.entries.insert(identity, payload.to_vec());
+            self.dirty = true;
+        } else {
+            let bytes = seal(&self.producer, &self.secret, namespace, key, payload);
+            self.entries.insert(identity, payload.to_vec());
+            self.pending.push(Pending {
+                namespace: namespace.to_string(), key: key.to_string(), bytes,
+            });
+        }
+        self.writes += 1;
+    }
+    pub fn pending(&self) -> &[Pending] { &self.pending }
+}
+
+fn pack_word(out: &mut Vec<u8>, value: usize) {
+    for shift in 0..8 { out.push((value >> (shift * 8)) as u8); }
+}
+fn pack_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    pack_word(out, bytes.len()); out.extend_from_slice(bytes);
+}
+fn unpack_word(bytes: &[u8], at: &mut usize) -> Option<usize> {
+    if bytes.len() - *at < 8 { return None; }
+    let mut result = 0usize;
+    for shift in 0..8 { result |= (bytes[*at + shift] as usize) << (shift * 8); }
+    *at += 8; Some(result)
+}
+fn unpack_bytes(bytes: &[u8], at: &mut usize) -> Option<Vec<u8>> {
+    let length = unpack_word(bytes, at)?;
+    if length > bytes.len() - *at { return None; }
+    let result = bytes[*at..*at + length].to_vec(); *at += length; Some(result)
+}
+fn decode_pack(namespace: &str, bytes: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
+    if bytes.len() < 16 || &bytes[..8] != b"VVAPACK1" { return None; }
+    let mut at = 8usize;
+    let count = unpack_word(bytes, &mut at)?;
+    if count > (bytes.len() - at) / 16 { return None; }
+    let prefix = format!("{}:{namespace}", namespace.len());
+    let mut entries = BTreeMap::new();
+    for _ in 0..count {
+        let key = String::from_utf8(unpack_bytes(bytes, &mut at)?).ok()?;
+        if !key.starts_with(&prefix) || entries.contains_key(&key) { return None; }
+        let value = unpack_bytes(bytes, &mut at)?;
+        entries.insert(key, value);
+    }
+    if at == bytes.len() { Some(entries) } else { None }
+}

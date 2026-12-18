@@ -1,0 +1,533 @@
+//! Independent raw IR controls for the direct-call proof.
+mod diagnostic; mod facts; mod ir; mod ir_text; mod ir_binary; mod reuse; mod entry_grants; mod child_image; mod json;
+mod check; mod interpreter; mod runtime_memory;
+pub use std::sha256;
+use ir::{BinaryOp, Function, Op, Place, SpecClause, SpecOp};
+
+fn instruction(op: Op) -> ir::Instruction {
+    ir::Instruction { op, file: None, line: 20, column: 1 }
+}
+fn local(name: &str, ty: usize) -> ir::Local {
+    ir::Local { name: name.to_string(), ty, mutable: false }
+}
+fn clause(nodes: Vec<SpecOp>, line: usize) -> SpecClause {
+    SpecClause { nodes, file: 0, line, column: 3 }
+}
+fn function(name: &str, params: usize, locals: Vec<ir::Local>, ops: Vec<Op>) -> Function {
+    let mut body = Vec::new();
+    for op in ops { body.push(instruction(op)); }
+    Function { requires: Vec::new(), ensures: Vec::new(), authority: None,
+        file: 0, name: name.to_string(), params, result: ir::I64, return_source: None,
+        locals, body, test: false }
+}
+
+// Checked IR permits a fresh initialization after a drop, even in an
+// immutable slot. The initial literal alone cannot prove its later value.
+fn reinitialize(ops: &mut Vec<Op>, scratch: usize) {
+    ops.push(Op::Drop { place: Place::local(0) });
+    ops.push(Op::Int { dst: scratch, value: 1 });
+    ops.push(Op::Assign { place: Place::local(0), src: scratch });
+}
+
+fn program(variant: usize) -> ir::Program {
+    let mut source_locals = vec![local("value", ir::U64)];
+    let mut source_ops = vec![Op::Int { dst: 0, value: if variant == 6 { 1 } else { 3 } }];
+    if variant == 12 {
+        source_locals.push(local("replacement", ir::U64));
+        reinitialize(&mut source_ops, 1);
+    }
+    source_ops.push(Op::Return { src: 0 });
+    let mut source = function("provider", 0, source_locals, source_ops);
+    source.result = ir::U64;
+    if variant == 11 {
+        source.locals.push(local("left", ir::U64));
+        source.locals.push(local("right", ir::U64));
+        source.body = vec![instruction(Op::Int { dst: 1, value: 1 }),
+            instruction(Op::Int { dst: 2, value: 2 }),
+            instruction(Op::Binary { dst: 0, op: BinaryOp::Add, left: 1, right: 2 }),
+            instruction(Op::Return { src: 0 })];
+    }
+    source.ensures.push(clause(vec![SpecOp::Result, SpecOp::Usize(if variant == 7 { 1 } else { 3 }),
+        SpecOp::Binary { op: BinaryOp::Ge, left: 0, right: 1 }], 11));
+    let mut accept = function("accept", 1, vec![local("x", ir::U64), local("answer", ir::I64)],
+        vec![Op::Int { dst: 1, value: 42 }, Op::Drop { place: Place::local(0) }, Op::Return { src: 1 }]);
+    accept.requires.push(clause(vec![SpecOp::Param(0), SpecOp::Usize(if variant == 8 { 4 } else { 2 }),
+        SpecOp::Binary { op: BinaryOp::Ge, left: 0, right: 1 }], 7));
+    let mut types = ir::primitives();
+    let shared = types.len();
+    types.push(ir::Type { seal_members: None, name: "&usize".to_string(), kind: ir::TypeKind::Ref { inner: ir::U64, mutable: false } });
+    let mut locals = vec![local("argument", ir::U64), local("answer", ir::I64)];
+    let mut ops = Vec::new();
+    match variant {
+        1 | 6 | 7 | 11 | 12 => ops.push(Op::Call { dst: 0, function: 0, args: Vec::new() }),
+        2 => ops.push(Op::Int { dst: 0, value: 1 }),
+        3 | 9 => {
+            locals[0].mutable = true;
+            ops.push(Op::Int { dst: 0, value: if variant == 9 { 3 } else { 1 } });
+        }
+        4 | 10 => {
+            locals.push(local("loan", shared));
+            ops.push(Op::Int { dst: 0, value: if variant == 10 { 3 } else { 1 } });
+            ops.push(Op::Borrow { dst: 2, place: Place::local(0), mutable: false });
+            ops.push(Op::Drop { place: Place::local(2) });
+        }
+        5 => {
+            locals.push(local("left", ir::U64));
+            locals.push(local("right", ir::U64));
+            ops.push(Op::Int { dst: 2, value: 1 });
+            ops.push(Op::Int { dst: 3, value: 0 });
+            ops.push(Op::Binary { dst: 0, op: BinaryOp::Add, left: 2, right: 3 });
+        }
+        _ => ops.push(Op::Int { dst: 0, value: 2 }),
+    }
+    if variant == 13 {
+        locals.push(local("replacement", ir::U64));
+        reinitialize(&mut ops, 2);
+    }
+    ops.push(Op::Call { dst: 1, function: 1, args: vec![0] });
+    ops.push(Op::Return { src: 1 });
+    let caller = function("main", 0, locals, ops);
+    ir::Program { sources: vec!["requires.vva".to_string()], types,
+        functions: vec![source, accept, caller], destructors: Vec::new(), dyn_witnesses: Vec::new() }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardCase {
+    True, Inverted, BoolCopy, ScalarCopy, LocalAssign, SameIteration, TwoCalls,
+    Reinitialized, OverwrittenCondition, AliasRootDropped, NegativeLiteral,
+    AfterReturn, AfterTrap, OuterBreak, OuterContinue, ImplicitBackedge,
+    BadNesting, Uninitialized,
+}
+
+fn compare_input(ops: &mut Vec<Op>, root: usize, case: GuardCase) {
+    ops.push(Op::Read { dst: 1, place: Place::local(root), moving: false });
+    ops.push(Op::Int { dst: 2, value: if case == GuardCase::NegativeLiteral { -1 } else { 4 } });
+    ops.push(Op::Binary { dst: 3, op: if case == GuardCase::Inverted { BinaryOp::Lt } else { BinaryOp::Ge },
+        left: 1, right: 2 });
+}
+
+fn finish_guard(ops: &mut Vec<Op>, slots: usize, literal: bool) {
+    if literal { ops.push(Op::Int { dst: 5, value: 42 }); }
+    for slot in 0usize..slots {
+        if slot != 5 { ops.push(Op::DropIf { place: Place::local(slot) }); }
+    }
+    ops.push(Op::Return { src: 5 });
+}
+
+fn guarded_call(ops: &mut Vec<Op>, root: usize, arg: usize) {
+    ops.push(Op::Read { dst: arg, place: Place::local(root), moving: false });
+    ops.push(Op::Call { dst: 5, function: 1, args: vec![arg] });
+}
+
+fn guarded_program(case: GuardCase) -> ir::Program {
+    let mut result = program(8);
+    let mut locals = vec![local("input", ir::U64), local("comparison-input", ir::U64),
+        local("bound", ir::U64), local("condition", ir::BOOL),
+        local("argument", ir::U64), local("answer", ir::I64)];
+    let mut ops = Vec::new();
+    let mut root = 0usize;
+    let mut argument_root = 0usize;
+    match case {
+        GuardCase::ScalarCopy | GuardCase::AliasRootDropped => {
+            locals.push(local("alias", ir::U64));
+            ops.push(Op::Read { dst: 6, place: Place::local(0), moving: false });
+            argument_root = 6;
+        }
+        GuardCase::LocalAssign => {
+            locals.push(local("initialized", ir::U64));
+            locals.push(local("initial-value", ir::U64));
+            ops.push(Op::Read { dst: 7, place: Place::local(0), moving: false });
+            ops.push(Op::Assign { place: Place::local(6), src: 7 });
+            root = 6;
+            argument_root = 6;
+        }
+        GuardCase::BoolCopy => locals.push(local("condition-copy", ir::BOOL)),
+        GuardCase::TwoCalls => locals.push(local("second-argument", ir::U64)),
+        GuardCase::Reinitialized => locals.push(local("replacement", ir::U64)),
+        GuardCase::OuterContinue | GuardCase::ImplicitBackedge => {
+            let mut flag = local("first-iteration", ir::BOOL);
+            flag.mutable = true;
+            locals.push(flag);
+            locals.push(local("flag-test", ir::BOOL));
+        }
+        _ => {}
+    }
+    let slots = locals.len();
+    if matches!(case, GuardCase::AfterReturn | GuardCase::AfterTrap | GuardCase::BadNesting) {
+        match case {
+            GuardCase::AfterReturn => finish_guard(&mut ops, slots, true),
+            GuardCase::AfterTrap => ops.push(Op::Trap { message: "unreachable guard test".to_string() }),
+            _ => ops.push(Op::Else),
+        }
+        // This would be a D2 literal proof if the instruction were reachable.
+        ops.push(Op::Int { dst: 4, value: 4 });
+        ops.push(Op::Call { dst: 5, function: 1, args: vec![4] });
+        ops.push(Op::Return { src: 5 });
+    } else if matches!(case, GuardCase::OuterContinue | GuardCase::ImplicitBackedge) {
+        ops.push(Op::Int { dst: 6, value: 1 });
+        ops.push(Op::Loop);
+        ops.push(Op::Read { dst: 7, place: Place::local(6), moving: false });
+        ops.push(Op::If { condition: 7 });
+        ops.push(Op::Drop { place: Place::local(6) });
+        ops.push(Op::Int { dst: 6, value: 0 });
+        compare_input(&mut ops, root, case);
+        ops.push(Op::If { condition: 3 });
+        if case == GuardCase::OuterContinue {
+            ops.push(Op::Loop);
+            ops.push(Op::ContinueTo { depth: 1 });
+            ops.push(Op::End);
+        }
+        ops.push(Op::Else);
+        finish_guard(&mut ops, slots, true);
+        ops.push(Op::End);
+        ops.push(Op::Else);
+        guarded_call(&mut ops, root, 4);
+        finish_guard(&mut ops, slots, false);
+        ops.push(Op::End);
+        ops.push(Op::End);
+    } else if case == GuardCase::OuterBreak {
+        ops.push(Op::Loop);
+        compare_input(&mut ops, root, case);
+        ops.push(Op::If { condition: 3 });
+        ops.push(Op::Loop);
+        ops.push(Op::BreakTo { depth: 1 });
+        ops.push(Op::End);
+        ops.push(Op::Else);
+        finish_guard(&mut ops, slots, true);
+        ops.push(Op::End);
+        ops.push(Op::End);
+        guarded_call(&mut ops, root, 4);
+        finish_guard(&mut ops, slots, false);
+    } else {
+        if case == GuardCase::SameIteration { ops.push(Op::Loop); }
+        compare_input(&mut ops, root, case);
+        let mut condition = 3usize;
+        if case == GuardCase::BoolCopy {
+            ops.push(Op::Read { dst: 6, place: Place::local(3), moving: false });
+            ops.push(Op::Drop { place: Place::local(3) });
+            condition = 6;
+        } else if case == GuardCase::OverwrittenCondition {
+            ops.push(Op::Drop { place: Place::local(3) });
+            ops.push(Op::Int { dst: 3, value: 1 });
+        }
+        ops.push(Op::If { condition });
+        if case == GuardCase::Reinitialized { reinitialize(&mut ops, 6); }
+        if case == GuardCase::AliasRootDropped { ops.push(Op::Drop { place: Place::local(0) }); }
+        if case == GuardCase::Uninitialized {
+            ops.push(Op::Call { dst: 5, function: 1, args: vec![4] });
+        } else { guarded_call(&mut ops, argument_root, 4); }
+        if case == GuardCase::TwoCalls {
+            ops.push(Op::Drop { place: Place::local(5) });
+            guarded_call(&mut ops, root, 6);
+        }
+        finish_guard(&mut ops, slots, false);
+        ops.push(Op::End);
+        finish_guard(&mut ops, slots, true);
+        if case == GuardCase::SameIteration { ops.push(Op::End); }
+    }
+    result.functions[2] = function("guarded", 1, locals, ops);
+    result
+}
+
+fn guard_cases() -> Vec<GuardCase> {
+    vec![GuardCase::True, GuardCase::Inverted, GuardCase::BoolCopy, GuardCase::ScalarCopy,
+        GuardCase::LocalAssign, GuardCase::SameIteration, GuardCase::TwoCalls,
+        GuardCase::Reinitialized, GuardCase::OverwrittenCondition, GuardCase::AliasRootDropped,
+        GuardCase::NegativeLiteral, GuardCase::AfterReturn, GuardCase::AfterTrap,
+        GuardCase::OuterBreak, GuardCase::OuterContinue, GuardCase::ImplicitBackedge,
+        GuardCase::BadNesting, GuardCase::Uninitialized]
+}
+
+fn guard_proof_count(case: GuardCase) -> usize {
+    match case {
+        GuardCase::True | GuardCase::BoolCopy | GuardCase::ScalarCopy |
+        GuardCase::LocalAssign | GuardCase::SameIteration => 1,
+        GuardCase::TwoCalls => 2,
+        _ => 0,
+    }
+}
+
+fn decoded(program: &ir::Program, route: usize) -> ir::Program {
+    if route == 0 { program.clone() }
+    else if route == 1 { ir_text::read(&ir_text::write(program)).unwrap() }
+    else { ir_binary::read(&ir_binary::write(program)).unwrap() }
+}
+
+fn upper_bounds() {
+    let mut original = program(1);
+    let provider = &mut original.functions[0];
+    // Both syntactic returns count, including the unreachable second return.
+    provider.locals.push(local("greater", ir::U64));
+    provider.body.push(instruction(Op::Int { dst: 1, value: 7 }));
+    provider.body.push(instruction(Op::Return { src: 1 }));
+    provider.ensures.push(clause(vec![SpecOp::Result, SpecOp::Usize(9),
+        SpecOp::Binary { op: BinaryOp::Le, left: 0, right: 1 }], 12));
+    provider.ensures.push(clause(vec![SpecOp::Result, SpecOp::Usize(8),
+        SpecOp::Binary { op: BinaryOp::Le, left: 0, right: 1 }], 13));
+    original.functions[1].requires[0] = clause(vec![SpecOp::Param(0), SpecOp::Usize(10),
+        SpecOp::Binary { op: BinaryOp::Le, left: 0, right: 1 }], 7);
+    let mut other = original.functions[0].clone();
+    other.name = "other".to_string();
+    other.body[0].op = Op::Int { dst: 0, value: 12 };
+    original.functions.push(other);
+    // The good provider remains reachable from both caller twins.
+    let caller = &mut original.functions[2];
+    caller.locals.push(local("decoy", ir::U64));
+    caller.body.insert(0, instruction(Op::Call { dst: 2, function: 0, args: Vec::new() }));
+    caller.body.insert(1, instruction(Op::Drop { place: Place::local(2) }));
+
+    let arguments: [u64; 0] = [];
+    for variant in 0usize..7usize {
+        let mut trial = original.clone();
+        match variant {
+            1 => trial.functions[2].body[2].op = Op::Int { dst: 0, value: 10 },
+            2 => {
+                trial.functions[0].ensures[1].nodes[1] = SpecOp::Usize(6);
+                trial.functions[0].ensures[2].nodes[1] = SpecOp::Usize(6);
+            }
+            3 => trial.functions[2].body[2].op = Op::Call { dst: 0, function: 3, args: Vec::new() },
+            4 => trial.functions[2].body[2].op = Op::Int { dst: 0, value: 11 },
+            5 => trial.functions[2].body[2].op = Op::Int { dst: 0, value: -1 },
+            6 => trial.functions[0].ensures.truncate(1),
+            _ => {}
+        }
+        for route in 0usize..3usize {
+            let ir = decoded(&trial, route);
+            let checked = check::check(ir.clone()).unwrap();
+            let result = check::proved_result_bounds(&checked, 0);
+            if variant == 2 || variant == 6 { assert_eq!(result.len(), 1usize); }
+            else {
+                assert_eq!(result.len(), 3usize);
+                assert_eq!(result[2].clause, 2usize);
+                assert_eq!(result[2].bound, 8u64);
+                assert_eq!(result[2].established, 7u64);
+                assert!(result[2].direction == check::BoundDirection::Upper);
+            }
+            let proofs = check::proved_call_requires(&checked, 2);
+            if variant <= 1 {
+                assert_eq!(proofs.len(), 1usize);
+                let proof = &proofs[0];
+                assert_eq!(proof.site, 3usize);
+                assert_eq!(proof.callee, 1usize);
+                assert_eq!(proof.clause, 0usize);
+                assert_eq!(proof.parameter, 0usize);
+                assert_eq!(proof.bound, 10u64);
+                assert!(proof.direction == check::BoundDirection::Upper);
+                if variant == 0 {
+                    assert_eq!(proof.established, 8u64);
+                    assert!(matches!(proof.evidence, check::RequiresEvidence::ProvedResult { producer_site: 2, producer_clause: 2 }));
+                } else {
+                    assert_eq!(proof.established, 10u64);
+                    assert!(matches!(proof.evidence, check::RequiresEvidence::Literal { producer_site: 2 }));
+                }
+            } else { assert!(proofs.is_empty()); }
+            let mut host: Vec<u8> = Vec::new();
+            let answer = interpreter::run(&ir, 2, &arguments, &mut host);
+            assert!(host.is_empty());
+            match variant {
+                3 | 4 | 5 => {
+                    let problem = match answer { Err(problem) => problem, Ok(_) => panic!("upper bound guard missing") };
+                    assert_eq!(problem.code(), if variant == 3 { "R0010" } else { "R0009" });
+                    assert_eq!(problem.line, if variant == 3 { 12usize } else { 7usize });
+                }
+                _ => match answer.unwrap().value {
+                    interpreter::Scalar::Int { value, .. } => assert_eq!(value, 42u64),
+                    _ => panic!("upper bound control did not return a scalar"),
+                },
+            }
+        }
+    }
+}
+
+fn percent_constructor(name: &str, percent: usize, value: i64) -> Function {
+    let mut result = function(name, 0, vec![local("value", ir::U64), local("owner", percent)],
+        vec![Op::Int { dst: 0, value }, Op::Struct { dst: 1, fields: vec![0] }, Op::Return { src: 1 }]);
+    result.result = percent;
+    result
+}
+
+fn sealed_field_guards() {
+    let mut original = program(8);
+    let percent = original.types.len();
+    let loan = percent + 1usize;
+    original.types.push(ir::Type { seal_members: Some(vec![0, 3, 4]), name: "Percent".to_string(),
+        kind: ir::TypeKind::Struct { fields: vec![ir::Field { name: "value".to_string(), ty: ir::U64 }],
+            copy: false, sealed: true, must_consume: false } });
+    original.types.push(ir::Type { seal_members: None, name: "&Percent".to_string(),
+        kind: ir::TypeKind::Ref { inner: percent, mutable: false } });
+    original.functions[0] = percent_constructor("lawful", percent, 50);
+    original.functions[1].requires[0] = clause(vec![SpecOp::Param(0), SpecOp::Usize(100),
+        SpecOp::Binary { op: BinaryOp::Le, left: 0, right: 1 }], 7);
+    original.functions[2] = function("client", 0, vec![local("fresh", percent), local("owner", percent),
+        local("loan", loan), local("value", ir::U64), local("answer", ir::I64), local("decoy", percent)],
+        vec![Op::Call { dst: 5, function: 0, args: Vec::new() },
+            Op::Call { dst: 0, function: 0, args: Vec::new() }, Op::Assign { place: Place::local(1), src: 0 },
+            Op::Borrow { dst: 2, place: Place::local(1), mutable: false }, Op::Call { dst: 3, function: 4, args: vec![2] },
+            Op::Call { dst: 4, function: 1, args: vec![3] }, Op::Drop { place: Place::local(1) },
+            Op::Drop { place: Place::local(5) }, Op::Return { src: 4 }]);
+    original.functions.push(percent_constructor("faulty", percent, 250));
+    let mut getter = function("get", 1, vec![local("self", loan), local("value", ir::U64)],
+        vec![Op::Read { dst: 1, place: Place { local: 0, projections: vec![ir::Projection::Deref, ir::Projection::Field(0)] }, moving: false },
+            Op::Drop { place: Place::local(0) }, Op::Return { src: 1 }]);
+    getter.result = ir::U64;
+    getter.ensures.push(clause(vec![SpecOp::Result, SpecOp::Usize(100),
+        SpecOp::Binary { op: BinaryOp::Le, left: 0, right: 1 }], 11));
+    original.functions.push(getter);
+
+    let arguments: [u64; 0] = [];
+    for variant in 0usize..6usize {
+        let mut trial = original.clone();
+        match variant {
+            1 => trial.functions[2].body[1].op = Op::Call { dst: 0, function: 3, args: Vec::new() },
+            2 => {
+                trial.functions[2].body[0].op = Op::Call { dst: 5, function: 3, args: Vec::new() };
+                trial.functions[2].body[3].op = Op::Borrow { dst: 2, place: Place::local(5), mutable: false };
+            }
+            3 => trial.functions[4].body[0].op = Op::Int { dst: 1, value: 250 },
+            4 => {
+                trial.types[percent].seal_members = None;
+                if let ir::TypeKind::Struct { sealed, .. } = &mut trial.types[percent].kind { *sealed = false; }
+            }
+            5 => trial.functions[2].locals[1].mutable = true,
+            _ => {}
+        }
+        for route in 0usize..3usize {
+            let ir = decoded(&trial, route);
+            check::check(ir.clone()).unwrap();
+            let mut host: Vec<u8> = Vec::new();
+            let answer = interpreter::run(&ir, 2, &arguments, &mut host);
+            assert!(host.is_empty());
+            if matches!(variant, 1 | 2 | 3) {
+                let problem = match answer { Err(problem) => problem, Ok(_) => panic!("sealed field guard missing") };
+                assert_eq!(problem.code(), "R0010");
+                assert_eq!(problem.line, 11usize);
+            } else {
+                match answer.unwrap().value {
+                    interpreter::Scalar::Int { value, .. } => assert_eq!(value, 42u64),
+                    _ => panic!("sealed field control did not return a scalar"),
+                }
+            }
+        }
+    }
+}
+
+pub fn main(mut out: Stdout) {
+    upper_bounds();
+    out.write(b"upper bounds: 6 positive and 15 proof-absence routes passed\n");
+    sealed_field_guards();
+    out.write(b"sealed field guards: 18 runtime controls passed\n");
+    for variant in 0usize..14usize {
+        let original = program(variant);
+        for route in 0usize..3usize {
+            let decoded = decoded(&original, route);
+            let checked = check::check(decoded.clone()).unwrap();
+            if variant == 12 { assert!(check::proved_result_bounds(&checked, 0).is_empty()); }
+            let proofs = check::proved_call_requires(&checked, 2);
+            if variant <= 1 {
+                assert_eq!(proofs.len(), 1usize);
+                let proof = &proofs[0];
+                assert_eq!(proof.site, 1usize);
+                assert_eq!(proof.callee, 1usize);
+                assert_eq!(proof.clause, 0usize);
+                assert_eq!(proof.parameter, 0usize);
+                assert_eq!(proof.bound, 2u64);
+                assert_eq!(proof.established, if variant == 0 { 2u64 } else { 3u64 });
+                assert!(proof.direction == check::BoundDirection::Lower);
+                if variant == 0 {
+                    assert!(matches!(proof.evidence, check::RequiresEvidence::Literal { producer_site: 0 }));
+                } else {
+                    assert!(matches!(proof.evidence, check::RequiresEvidence::ProvedResult { producer_site: 0, producer_clause: 0 }));
+                }
+            } else { assert!(proofs.is_empty()); }
+            let mut host: Vec<u8> = Vec::new();
+            let arguments: Vec<u64> = Vec::new();
+            let answer = interpreter::run(&decoded, 2, &arguments, &mut host);
+            assert!(host.is_empty());
+            if variant <= 1 || variant == 7 || (variant >= 9 && variant <= 11) {
+                match answer.unwrap().value {
+                    interpreter::Scalar::Int { value, .. } => assert_eq!(value, 42u64),
+                    _ => panic!("requires control did not return a scalar"),
+                }
+            } else {
+                let problem = match answer { Err(problem) => problem, Ok(_) => panic!("guard missing") };
+                assert_eq!(problem.code(), if variant == 6 || variant == 12 { "R0010" } else { "R0009" });
+            }
+        }
+    }
+    let mut positive = 6usize;
+    let mut unsupported = 36usize;
+    let mut rejected = 0usize;
+    for case in guard_cases() {
+        let original = guarded_program(case);
+        let mut expected_sites: Vec<usize> = Vec::new();
+        for route in 0usize..3usize {
+            let decoded = decoded(&original, route);
+            let admission = check::check(decoded.clone());
+            if matches!(case, GuardCase::BadNesting | GuardCase::Uninitialized) {
+                assert!(admission.is_err());
+                rejected += 1;
+                continue;
+            }
+            let checked = admission.unwrap();
+            let proofs = check::proved_call_requires(&checked, 2);
+            let expected = guard_proof_count(case);
+            assert_eq!(proofs.len(), expected);
+            let mut sites = Vec::new();
+            for proof in &proofs {
+                assert_eq!(proof.callee, 1usize);
+                assert_eq!(proof.clause, 0usize);
+                assert_eq!(proof.parameter, 0usize);
+                assert_eq!(proof.bound, 4u64);
+                assert_eq!(proof.established, 4u64);
+                assert!(proof.direction == check::BoundDirection::Lower);
+                assert!(matches!(proof.evidence, check::RequiresEvidence::GuardRefinement));
+                assert!(matches!(decoded.functions[2].body[proof.site].op, Op::Call { function: 1, .. }));
+                if let Some(previous) = sites.last() { assert!(*previous < proof.site); }
+                sites.push(proof.site);
+            }
+            if route == 0 { expected_sites = sites; }
+            else { assert_eq!(sites, expected_sites); }
+            if expected != 0 { positive += 1; }
+            else { unsupported += 1; }
+            let mut host: Vec<u8> = Vec::new();
+            let input = match case {
+                GuardCase::Inverted | GuardCase::OverwrittenCondition => 1u64,
+                GuardCase::NegativeLiteral => !0u64,
+                _ => 4u64,
+            };
+            let answer = interpreter::run(&decoded, 2, &[input], &mut host);
+            assert!(host.is_empty());
+            if matches!(case, GuardCase::Inverted | GuardCase::Reinitialized | GuardCase::OverwrittenCondition | GuardCase::AfterTrap) {
+                let problem = match answer { Err(problem) => problem, Ok(_) => panic!("guard missing") };
+                assert_eq!(problem.code(), if case == GuardCase::AfterTrap { "R0016" } else { "R0009" });
+            } else {
+                match answer.unwrap().value {
+                    interpreter::Scalar::Int { value, .. } => assert_eq!(value, 42u64),
+                    _ => panic!("guarded control did not return a scalar"),
+                }
+            }
+        }
+    }
+    assert_eq!(positive, 24usize);
+    assert_eq!(unsupported, 66usize);
+    assert_eq!(rejected, 6usize);
+
+    // The serialized format cannot carry an asserted discharge.
+    let text = ir_text::write(&program(2));
+    assert!(ir_text::read(&format!("{text}\ncontract-proof scope=checked-call-site site=1\n")).is_err());
+    let original = program(2);
+    let mut binary = ir_binary::write(&original);
+    binary.push(1u8);
+    assert!(ir_binary::read(&binary).is_none());
+    let mut function_bytes = ir_binary::write_function(&original.functions[1]);
+    function_bytes.push(1u8);
+    assert!(ir_binary::read_function(&function_bytes).is_none());
+    let mut forged = ir_binary::write_function(&original.functions[1]);
+    // Magic, file/name, params/result, return/test/authority, clause count,
+    // then four one-byte clause header words for this pinned fixture.
+    let opcode = 8usize + 1usize + 1usize + "accept".len() + 1usize + 1usize
+        + 1usize + 1usize + 1usize + 1usize + 4usize;
+    assert_eq!(forged[opcode], 2u8); // Param(0)
+    forged[opcode] = 255u8;
+    assert!(ir_binary::read_function(&forged).is_none());
+    out.write(b"proved requires core: 24 positive, 66 unsupported, 6 rejected checker routes; text and 3 binary proof forgeries refused\n");
+}

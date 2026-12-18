@@ -1,0 +1,345 @@
+//! Public boundaries exclude private locals, types and bodies. Sorting by
+//! normalized semantic names keeps arena insertion order out of interface IDs.
+use super::{BoundDependencyInput, ForeignFacts, Interface, Layout, ProjectedBody, ProjectedSlot, UnitBindings};
+use crate::{ir, ir_binary, sha256};
+use crate::diagnostic::Diagnostic;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn select(index: usize, selected: &mut [bool], pending: &mut Vec<usize>) -> Result<(), Diagnostic> {
+    if index >= selected.len() { return Err(super::problem("unit export index is out of range")); }
+    if !selected[index] { selected[index] = true; pending.push(index); }
+    Ok(())
+}
+fn children(kind: &ir::TypeKind) -> Vec<usize> {
+    let mut values = super::super::direct_children(kind);
+    match kind {
+        ir::TypeKind::Function { params, result, .. } => { values.extend_from_slice(params); values.push(*result); }
+        ir::TypeKind::Dyn { slots, .. } => {
+            for slot in slots { values.extend_from_slice(&slot.params); values.push(slot.result); }
+        }
+        ir::TypeKind::Ref { inner, .. } | ir::TypeKind::Slice { inner, .. }
+        | ir::TypeKind::Vec { inner } | ir::TypeKind::Box { inner } => values.push(*inner),
+        ir::TypeKind::Guard { reference, .. } => values.push(*reference),
+        _ => {}
+    }
+    values
+}
+pub(super) fn project(
+    interface: Interface, function_exports: &[usize], type_exports: &[usize],
+) -> Result<(Interface, Vec<bool>, Vec<Layout>, Vec<Option<usize>>), Diagnostic> {
+    let program = &interface.program;
+    let mut selected_functions = vec![false; program.functions.len()];
+    let mut selected_types = vec![false; program.types.len()];
+    let mut functions = Vec::new();
+    let mut types = Vec::new();
+    for index in function_exports { select(*index, &mut selected_functions, &mut functions)?; }
+    for index in type_exports { select(*index, &mut selected_types, &mut types)?; }
+    for index in 0usize..ir::primitives().len() { select(index, &mut selected_types, &mut types)?; }
+    while !functions.is_empty() || !types.is_empty() {
+        while let Some(index) = functions.pop() {
+            let function = &program.functions[index];
+            select(function.result, &mut selected_types, &mut types)?;
+            for local in &function.locals { select(local.ty, &mut selected_types, &mut types)?; }
+        }
+        while let Some(index) = types.pop() {
+            for child in children(&program.types[index].kind) {
+                select(child, &mut selected_types, &mut types)?;
+            }
+            for (ty, function) in &program.destructors {
+                if *ty == index { select(*function, &mut selected_functions, &mut functions)?; }
+            }
+        }
+    }
+    let primitive_count = ir::primitives().len();
+    let mut named_types: BTreeMap<String, usize> = BTreeMap::new();
+    for index in primitive_count..program.types.len() {
+        if selected_types[index] {
+            let name = program.types[index].name.clone();
+            if named_types.insert(name, index).is_some() {
+                return Err(super::problem("exported types need unique normalized semantic names"));
+            }
+        }
+    }
+    let mut type_order = Vec::new();
+    for index in 0usize..primitive_count { type_order.push(index); }
+    for (_, index) in named_types { type_order.push(index); }
+    let mut type_map = vec![None; program.types.len()];
+    for (target, source) in type_order.iter().enumerate() { type_map[*source] = Some(target); }
+    let mut named_functions: BTreeMap<String, usize> = BTreeMap::new();
+    for index in 0usize..program.functions.len() {
+        if selected_functions[index] { named_functions.insert(program.functions[index].name.clone(), index); }
+    }
+    let mut function_order = Vec::new();
+    for (_, index) in named_functions { function_order.push(index); }
+    let mut function_map = vec![None; program.functions.len()];
+    for (target, source) in function_order.iter().enumerate() { function_map[*source] = Some(target); }
+    let mut named_sources: BTreeMap<String, usize> = BTreeMap::new();
+    if !program.sources.is_empty() {
+        for index in &function_order {
+            named_sources.insert(program.sources[program.functions[*index].file].clone(), 0usize);
+            if let Some(bound) = &program.functions[*index].authority {
+                named_sources.insert(program.sources[bound.file].clone(), 0usize);
+            }
+            for clause in &program.functions[*index].requires {
+                named_sources.insert(program.sources[clause.file].clone(), 0usize);
+            }
+            for clause in &program.functions[*index].ensures {
+                named_sources.insert(program.sources[clause.file].clone(), 0usize);
+            }
+        }
+    }
+    let mut source_names = Vec::new();
+    for (name, _) in &named_sources { source_names.push(name.clone()); }
+    for (index, name) in source_names.iter().enumerate() { named_sources.insert(name.clone(), index); }
+    let mut projected_types = Vec::new();
+    let mut projected_layouts = Vec::new();
+    let mut seals = Vec::new();
+    for source in &type_order {
+        let mut ty = super::mapped_type(&program.types[*source], &type_map)?;
+        // The seal retains the original audit identities independently of which
+        // of their signatures happen to be in this projection.
+        ty.seal_members = None;
+        projected_types.push(ty);
+        projected_layouts.push(interface.layouts[*source].clone());
+        let mut seal = interface.seals[*source].clone();
+        if let Some(value) = &mut seal {
+            for at in 0usize..value.arguments.len() {
+                value.arguments[at] = super::mapped(&type_map, value.arguments[at])?;
+            }
+        }
+        seals.push(seal);
+    }
+    let mut projected_functions = Vec::new();
+    let mut defined = Vec::new();
+    let mut origins = Vec::new();
+    let mut effects = Vec::new();
+    let mut mutations = Vec::new();
+    for source in &function_order {
+        let mut function = program.functions[*source].clone();
+        function.result = super::mapped(&type_map, function.result)?;
+        for index in 0usize..function.locals.len() { function.locals[index].ty = super::mapped(&type_map, function.locals[index].ty)?; }
+        if !program.sources.is_empty() {
+            function.file = *named_sources.get(&program.sources[function.file]).expect("selected source has an index");
+            if let Some(bound) = &mut function.authority {
+                bound.file = *named_sources.get(&program.sources[bound.file]).expect("selected source has an index");
+            }
+            for index in 0usize..function.requires.len() {
+                let clause = &mut function.requires[index];
+                clause.file = *named_sources.get(&program.sources[clause.file]).expect("selected source has an index");
+            }
+            for index in 0usize..function.ensures.len() {
+                let clause = &mut function.ensures[index];
+                clause.file = *named_sources.get(&program.sources[clause.file]).expect("selected source has an index");
+            }
+        }
+        projected_functions.push(function);
+        defined.push(interface.defined[*source]);
+        origins.push(interface.origins[*source].clone());
+        effects.push(interface.effects[*source].clone());
+        mutations.push(interface.mutations[*source].clone());
+    }
+    let mut destructors = Vec::new();
+    for (ty, function) in &program.destructors {
+        if selected_types[*ty] { destructors.push((super::mapped(&type_map, *ty)?, super::mapped(&function_map, *function)?)); }
+    }
+    // Destructor declaration ordering is not a semantic fact.
+    let mut sorted_drops: BTreeMap<usize, usize> = BTreeMap::new();
+    for (ty, function) in destructors { sorted_drops.insert(ty, function); }
+    let mut destructors = Vec::new();
+    for (ty, function) in sorted_drops { destructors.push((ty, function)); }
+    let projected = ir::Program { sources: source_names, types: projected_types,
+        functions: projected_functions, destructors, dyn_witnesses: Vec::new() };
+    let result = Interface {
+        name: interface.name, input: interface.input, body: interface.body,
+        admission: interface.admission, native_body: interface.native_body, identity: String::new(),
+        program: projected, defined, seals, origins, dependencies: interface.dependencies,
+        layouts: projected_layouts, effects, mutations, packages: interface.packages,
+    };
+    Ok((result, selected_functions, interface.layouts, type_map))
+}
+
+// Keep the addresses of loan holders used by the ordinary checker. Padding before
+// a holder preserves its ordinal, but no non-view payload type is disclosed.
+fn view_fields(fields: &mut Vec<ir::Field>, views: &crate::facts::Facts) {
+    let mut keep = 0usize;
+    for at in 0usize..fields.len() {
+        if views.at(fields[at].ty) { keep = at + 1usize; }
+        else { fields[at].ty = ir::UNIT; }
+    }
+    while fields.len() > keep { fields.pop(); }
+}
+pub(super) fn opaque_shape(ty: &mut ir::Type, views: &crate::facts::Facts) {
+    // Linear Vec owners need their eligible-loan classification in the
+    // admission projection even when their representation is foreign.
+    if ty.name == "$std::string::String"
+        || matches!(ty.kind, ir::TypeKind::Struct { must_consume: true, .. }) { return; }
+    match &mut ty.kind {
+        ir::TypeKind::Struct { fields, .. } => view_fields(fields, views),
+        ir::TypeKind::Enum { variants, .. } => {
+            let mut keep = 0usize;
+            for at in 0usize..variants.len() {
+                variants[at].name = String::new();
+                view_fields(&mut variants[at].fields, views);
+                if !variants[at].fields.is_empty() { keep = at + 1usize; }
+            }
+            while variants.len() > keep { variants.pop(); }
+        }
+        _ => {}
+    }
+}
+
+// Compaction has no instruction-local type remapping. This exhaustive inventory
+// must be reviewed when an opcode or one of its operands is added. Every field
+// is named explicitly so an extension fails source checking until accounted for.
+fn check_instruction_type_indices(op: &ir::Op) {
+    match op {
+        ir::Op::Text { dst: _, bytes: _ } => {}
+        ir::Op::ImageRef { dst: _, name: _, bytes: _ } => {}
+        ir::Op::Int { dst: _, value: _ } => {}
+        ir::Op::Float { dst: _, bits: _ } => {}
+        ir::Op::Unit { dst: _ } => {}
+        ir::Op::Read { dst: _, place: _, moving: _ } => {}
+        ir::Op::Borrow { dst: _, place: _, mutable: _ } => {}
+        ir::Op::SliceBorrow { dst: _, place: _, mutable: _ } => {}
+        ir::Op::ViewRange { dst: _, place: _, start: _, end: _, inclusive: _, mutable: _ } => {}
+        ir::Op::Array { dst: _, elements: _ } => {}
+        ir::Op::Assign { place: _, src: _ } => {}
+        ir::Op::Drop { place: _ } => {}
+        ir::Op::DropIf { place: _ } => {}
+        ir::Op::Unary { dst: _, op: _, src: _ } => {}
+        ir::Op::Binary { dst: _, op: _, left: _, right: _ } => {}
+        ir::Op::Call { dst: _, function: _, args: _ } => {}
+        ir::Op::Bind { dst: _, function: _, environment: _ } => {}
+        ir::Op::Invoke { dst: _, callee: _, args: _ } => {}
+        ir::Op::DynBind { dst: _, witness: _, source: _ } => {}
+        ir::Op::DynCall { dst: _, callee: _, slot: _, args: _ } => {}
+        ir::Op::Struct { dst: _, fields: _ } => {}
+        ir::Op::Variant { dst: _, variant: _, fields: _ } => {}
+        ir::Op::Discriminant { dst: _, src: _ } => {}
+        ir::Op::TagTest { dst: _, place: _, variant: _ } => {}
+        ir::Op::Intrinsic { dst: _, name: _, args: _ } => {}
+        ir::Op::If { condition: _ } => {}
+        ir::Op::Else => {}
+        ir::Op::End => {}
+        ir::Op::Loop => {}
+        ir::Op::Break => {}
+        ir::Op::Continue => {}
+        ir::Op::BreakTo { depth: _ } => {}
+        ir::Op::ContinueTo { depth: _ } => {}
+        ir::Op::Return { src: _ } => {}
+        ir::Op::Trap { message: _ } => {}
+    }
+}
+
+// The proof checks this compacted Program. Every instruction uses local,
+// function or witness indices; none contains a standalone type index.
+// Keep the primitive prefix, every function's complete local/result row,
+// registered destructors and every dynamic witness, even unused ones.
+pub(super) fn compact_body(mut program: ir::Program, facts: &super::super::TypeFacts)
+    -> Result<(ir::Program, super::super::TypeFacts, Vec<usize>), Diagnostic> {
+    let mut seen = vec![false; program.types.len()];
+    let mut pending = Vec::new();
+    for at in 0usize..ir::primitives().len() { pending.push(at); }
+    for f in &program.functions {
+        pending.push(f.result);
+        for local in &f.locals { pending.push(local.ty); }
+        for instruction in &f.body { check_instruction_type_indices(&instruction.op); }
+    }
+    for (ty, _) in &program.destructors { pending.push(*ty); }
+    for witness in &program.dyn_witnesses {
+        pending.push(witness.interface); pending.push(witness.payload);
+    }
+    while let Some(at) = pending.pop() {
+        if !seen[at] {
+            seen[at] = true;
+            pending.extend_from_slice(&children(&program.types[at].kind));
+        }
+    }
+    let mut sources = Vec::new();
+    let mut remap = vec![None; seen.len()];
+    for at in 0usize..seen.len() {
+        if seen[at] { remap[at] = Some(sources.len()); sources.push(at); }
+    }
+    let mut types = Vec::new();
+    let mut views = crate::facts::Facts::new(sources.len());
+    let mut linear = crate::facts::Facts::new(sources.len());
+    let mut opaque_linear = crate::facts::Facts::new(sources.len());
+    let mut linear_access = crate::facts::Facts::new(sources.len());
+    let mut destructors = Vec::new();
+    let mut release_shells = Vec::new();
+    for (target, source) in sources.iter().enumerate() {
+        types.push(super::mapped_type(&program.types[*source], &remap)?);
+        views.set(target, facts.views.at(*source));
+        linear.set(target, facts.linear.at(*source));
+        opaque_linear.set(target, facts.opaque_linear.at(*source));
+        linear_access.set(target, facts.linear_access.at(*source));
+        destructors.push(facts.destructors[*source]); release_shells.push(facts.release_shells[*source]);
+    }
+    program.types = types;
+    for at in 0usize..program.functions.len() {
+        let f = &mut program.functions[at];
+        f.result = super::mapped(&remap, f.result)?;
+        for local in 0usize..f.locals.len() { f.locals[local].ty = super::mapped(&remap, f.locals[local].ty)?; }
+    }
+    for at in 0usize..program.destructors.len() {
+        program.destructors[at].0 = super::mapped(&remap, program.destructors[at].0)?;
+    }
+    for at in 0usize..program.dyn_witnesses.len() {
+        let witness = &mut program.dyn_witnesses[at];
+        witness.interface = super::mapped(&remap, witness.interface)?;
+        witness.payload = super::mapped(&remap, witness.payload)?;
+    }
+    Ok((program, super::super::TypeFacts { views, linear, linear_access, opaque_linear, destructors, release_shells }, sources))
+}
+
+// Keep concrete cleanup and ownership observations for each retained foreign
+// slot. The projected IR alone no longer contains all their contributing edges.
+pub(super) fn bound_input(name: &str, program: &ir::Program, bindings: UnitBindings,
+    facts: &super::super::TypeFacts, exports: &[usize], type_exports: &[usize],
+) -> Result<BoundDependencyInput, Diagnostic> {
+    let body = sha256::hex_digest(&ir_binary::write(program));
+    let foreign = bindings.seals.iter().any(|seal| seal.as_ref().is_some_and(|owner| owner.unit.as_str() != name));
+    let specialized = bindings.instances.iter().any(|value| value.is_some());
+    let mut native_ir = body.clone();
+    let projection = if foreign || specialized {
+        let mut candidate = program.clone();
+        for (at, seal) in bindings.seals.iter().enumerate() {
+            if seal.as_ref().is_some_and(|owner| owner.unit.as_str() != name) {
+                super::encoding::remove_member_names(&mut candidate.types[at]);
+            }
+        }
+        native_ir = sha256::hex_digest(&ir_binary::write(&candidate));
+        for (at, instance) in bindings.instances.iter().enumerate() {
+            if instance.is_some() {
+                let f = &mut candidate.functions[at];
+                f.locals.truncate(f.params);
+                f.body.clear();
+            }
+        }
+        for (at, seal) in bindings.seals.iter().enumerate() {
+            if seal.as_ref().is_some_and(|owner| owner.unit.as_str() != name) {
+                opaque_shape(&mut candidate.types[at], &facts.views);
+            }
+        }
+        let (program_view, remapped, sources) = compact_body(candidate, facts)?;
+        let mut slots = Vec::new();
+        for source in sources {
+            let observations = if bindings.seals[source].as_ref().is_some_and(|owner| owner.unit.as_str() != name) {
+                let mut calls = BTreeSet::new();
+                let mut operations = BTreeSet::new();
+                super::effects::cleanup(program, &[false; 0], source, &mut calls, &mut operations);
+                Some(ForeignFacts {
+                    copy: super::super::is_copy(&program.types, source),
+                    data: super::super::is_data(&program.types, source),
+                    calls, operations,
+                })
+            } else { None };
+            slots.push(ProjectedSlot { source, foreign: observations });
+        }
+        Some(ProjectedBody { program: program_view, facts: remapped, slots })
+    } else { None };
+    Ok(BoundDependencyInput {
+        name: name.to_string(), bindings, exports: exports.to_vec(), type_exports: type_exports.to_vec(),
+        body, native_ir, foreign, projection,
+    })
+}

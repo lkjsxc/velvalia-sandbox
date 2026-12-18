@@ -1,0 +1,275 @@
+//! Replay declarative expansion from its original token-bearing source program.
+//! Receipts are compared with regenerated topology; flags never authorize an origin.
+use crate::ast::{Diagnostic, MacroPosition, MacroToken, Program, Span};
+use std::collections::BTreeSet;
+
+fn failure(span: Span, detail: &str) -> Diagnostic {
+    Diagnostic::new(span, "E_IDENTITY_ORIGIN", detail)
+}
+fn replay_failure(mut problem: Diagnostic, phase: &str) -> Diagnostic {
+    problem.code = "E_IDENTITY_ORIGIN".to_string();
+    problem.message = format!("{phase}: {}", problem.message);
+    problem
+}
+fn raw_token(program: &Program, token: &MacroToken) -> bool {
+    token.kind <= 6u8 && token.capture.is_none() && token.context == 0usize
+        && token.span == token.origin && token.span.file < program.files.len()
+        && token.span.start <= token.span.end
+}
+fn valid_declaration(program: &Program, owner: usize, span: Span) -> bool {
+    let Some(loaded) = program.loaded_modules.iter().find(|loaded| loaded.scope == owner) else { return false; };
+    (span.file == loaded.file || program.source_includes.iter().any(|included|
+        included.file == span.file && program.macro_invocations.get(included.invocation)
+            .is_some_and(|invocation| invocation.scope == owner))) && span.start <= span.end
+        && program.files.get(span.file).is_some_and(|file|
+            file.crate_root == owner && span.end <= file.byte_len)
+}
+fn has_member_origins(program: &Program) -> bool {
+    program.impls.iter().any(|owner| owner.associated.iter().any(|member| member.member_expansion.is_some()))
+        || program.traits.iter().any(|owner| owner.associated.iter().any(|member| member.member_expansion.is_some()))
+}
+fn source_input(program: &Program) -> Result<(), Diagnostic> {
+    if program.resolved || program.macros_expanded || program.macro_input.is_some()
+        || !program.macro_expansions.is_empty() || !program.macro_aliases.is_empty() || !program.macro_pattern_aliases.is_empty()
+        || !program.macro_inputs.is_empty() || !program.macro_captures.is_empty()
+            || !program.macro_identifier_uses.is_empty() || !program.macro_parse_writes.is_empty()
+            || has_member_origins(program)
+    {
+        return Err(failure(Span::default(), "macro replay input is not an unexpanded source program"));
+    }
+    // Lookup traverses module and block ancestors before ordinary resolution.
+    // Authenticate their structural bounds first; cycles cannot become a hang.
+    for (index, scope) in program.scopes.iter().enumerate() {
+        if scope.crate_root >= program.scopes.len()
+            || scope.parent.is_some_and(|parent| parent >= index)
+            || program.scopes[scope.crate_root].parent.is_some()
+            || program.scopes[scope.crate_root].crate_root != scope.crate_root
+            || scope.parent.is_some_and(|parent| program.scopes[parent].crate_root != scope.crate_root) {
+            return Err(failure(Span::default(), "macro source module has no structural lexical owner"));
+        }
+    }
+    for module in &program.modules {
+        if module.scope >= program.scopes.len() || module.generated_at.is_some() {
+            return Err(failure(module.span, "macro source module scope is absent"));
+        }
+    }
+    for import in &program.uses {
+        if import.generated_at.is_some() {
+            return Err(failure(import.span, "macro source import has a generated position"));
+        }
+    }
+    crate::resolve::validate_import_scopes(program)
+        .map_err(|problem| replay_failure(problem, "macro source lexical scopes refused"))?;
+    let inputs: Vec<crate::ast::macros::MacroProviderInput> = program.macro_providers.iter()
+        .map(|provider| provider.input.clone()).collect();
+    crate::source::validate_macro_provider_inputs(&inputs)
+        .map_err(|message| failure(Span::default(), &message))?;
+    for (index, provider) in program.macro_providers.iter().enumerate() {
+        let span = provider.declaration.unwrap_or(Span::default());
+        if provider.input.name == "std" || provider.input.alias == "std" {
+            return Err(failure(span, "macro provider cannot replace the implicit std crate or prelude"));
+        }
+        if provider.declaration_failed || (provider.macro_use && provider.declaration.is_none()) {
+            return Err(failure(span, "macro provider has a failed or absent authored declaration"));
+        }
+        let Some(root) = provider.root else { return Err(failure(span, "macro provider has no crate root")); };
+        if provider.declaration.is_some_and(|declaration| !valid_declaration(program, 0usize, declaration))
+            || root == 0usize
+            || !program.scopes.get(root).is_some_and(|scope| scope.parent.is_none() && scope.crate_root == root
+                && scope.path == format!("$macro_provider{index}"))
+            || root_path(program, root)? != provider.input.path {
+            return Err(failure(span, "macro provider declaration or source root differs from its input"));
+        }
+        if provider.dependency_declarations.len() != provider.input.dependencies.len() {
+            return Err(failure(span, "macro provider dependency declarations differ from the selected edges"));
+        }
+        for declaration in &provider.dependency_declarations {
+            if declaration.failed || (declaration.macro_use && declaration.span.is_none())
+                || declaration.span.is_some_and(|span| !valid_declaration(program, root, span)) {
+                return Err(failure(declaration.span.unwrap_or(span),
+                    "macro provider dependency declaration has no authored root-file owner"));
+            }
+        }
+    }
+    for definition in &program.macro_definitions {
+        if definition.generated_at.is_some() || definition.scope >= program.scopes.len()
+            || definition.span.file >= program.files.len()
+            || definition.name_span.file != definition.span.file
+        {
+            return Err(failure(definition.span, "macro definition has no source scope"));
+        }
+        for token in &definition.body {
+            if !raw_token(program, token) {
+                return Err(failure(token.span, "macro definition token does not retain its source spelling"));
+            }
+        }
+    }
+    let mut member_calls = BTreeSet::new();
+    for implementation in &program.impls {
+        let Some(syntax) = &implementation.authored else { continue; };
+        if syntax.macro_members.is_empty() { continue; }
+        let target = program.types.get(implementation.target)
+            .ok_or_else(|| failure(syntax.header, "macro implementation target is absent"))?;
+        for member in &syntax.macro_members {
+            let call = program.macro_invocations.get(member.invocation)
+                .ok_or_else(|| failure(syntax.header, "implementation macro invocation is absent"))?;
+            if !member_calls.insert(member.invocation) || call.position != MacroPosition::ImplMember
+                || call.destination != target.scope || call.block != target.block
+                || call.span.file != syntax.header.file || call.span.file != syntax.close.file
+                || call.span.start < syntax.header.end || call.span.end > syntax.close.start
+                || call.span.start >= call.span.end {
+                return Err(failure(call.span, "macro invocation has no unique authored implementation owner"));
+            }
+        }
+    }
+    for (index, invocation) in program.macro_invocations.iter().enumerate() {
+        if invocation.scope >= program.scopes.len() || invocation.span.file >= program.files.len()
+            || invocation.parent.is_some() || invocation.output_offset.is_some()
+            || invocation.destination != invocation.scope
+            || (matches!(invocation.position, MacroPosition::Statement { .. }) && invocation.block.is_none())
+            || (invocation.position == MacroPosition::ImplMember && !member_calls.contains(&index))
+            || invocation.block.is_some_and(|id| id >= program.blocks.len()
+                || program.blocks[id].scope != invocation.destination)
+        {
+            return Err(failure(invocation.span, "macro invocation has no authored source scope"));
+        }
+        for token in &invocation.tokens {
+            if !raw_token(program, token) {
+                return Err(failure(token.span, "macro invocation token does not retain its source spelling"));
+            }
+        }
+    }
+    crate::source::validate_generated_sources(program)
+        .map_err(|message| failure(Span::default(), &message))?;
+    Ok(())
+}
+
+pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
+    let Some(input) = &program.macro_input else {
+        if !program.macro_definitions.is_empty() || !program.macro_invocations.is_empty()
+            || !program.macro_expansions.is_empty() || !program.macro_aliases.is_empty() || !program.macro_pattern_aliases.is_empty()
+            || !program.macro_providers.is_empty() || !program.source_includes.is_empty() || !program.pattern_exports.is_empty()
+            || !program.macro_inputs.is_empty() || !program.macro_captures.is_empty()
+            || !program.macro_identifier_uses.is_empty()
+            || !program.macro_parse_writes.is_empty()
+            || has_member_origins(program)
+        {
+            return Err(failure(Span::default(), "macro origins require their unexpanded token-bearing input"));
+        }
+        return Ok(());
+    };
+    source_input(input)?;
+    let mut replay = (**input).clone();
+    super::expand::replay(&mut replay)
+        .map_err(|problem| replay_failure(problem, "macro origin replay refused"))?;
+    crate::source::validate_generated_bindings(&replay)
+        .map_err(|problem| replay_failure(problem, "generated source binding replay refused"))?;
+    crate::source::replay_macro_includes(&mut replay, &program.macro_inputs)
+        .map_err(|problem| replay_failure(problem, "macro include replay refused"))?;
+    let mut replay = crate::resolve::resolve(&replay)
+        .map_err(|problem| replay_failure(problem, "macro resolution replay refused"))?;
+    let mut presented = program.clone();
+    presented.macro_input = None;
+    replay.macro_input = None;
+    if presented != replay {
+        return Err(failure(Span::default(),
+            "macro origin differs from exact token matching, capture, expansion or resolved AST replay"));
+    }
+    Ok(())
+}
+
+/// Source discovery uses $std; the driver presents the mounted library path.
+/// Replay maps only that namespace and never consults a filesystem.
+fn source_path(path: &str, standard: &Option<String>) -> String {
+    let Some(root) = standard else { return path.to_string(); };
+    if path == "$std/lib.vva" { return root.clone(); }
+    if !path.starts_with("$std/") { return path.to_string(); }
+    let directory = match root.rfind('/') {
+        Some(0usize) => "/",
+        Some(at) => &root[..at],
+        None => "",
+    };
+    if directory.is_empty() { path[5usize..].to_string() }
+    else if directory == "/" { format!("/{}", &path[5usize..]) }
+    else { format!("{directory}/{}", &path[5usize..]) }
+}
+fn root_path(program: &Program, scope: usize) -> Result<String, Diagnostic> {
+    let loaded = program.loaded_modules.iter().find(|loaded| loaded.scope == scope)
+        .ok_or_else(|| failure(Span::default(), "macro source snapshot has no loaded root"))?;
+    program.files.get(loaded.file).map(|file| file.path.clone())
+        .ok_or_else(|| failure(Span::default(), "macro source snapshot root file is absent"))
+}
+
+/// Reparse the authenticated bytes to bind the entire pre-expansion program.
+/// This checks empty token groups, attributes, scopes, inactive syntax and
+/// original capture topology without trusting an origin bit or a partial match.
+fn authenticated_input(input: &Program, inputs: &[(String, Vec<u8>)]) -> Result<(), Diagnostic> {
+    let root = root_path(input, 0usize)?;
+    let standard_scope = input.scopes.iter().position(|scope|
+        scope.parent.is_none() && scope.path == "$std");
+    let standard = match standard_scope {
+        Some(scope) => Some(root_path(input, scope)?),
+        None => None,
+    };
+    let library = if standard.is_some() { Some("$std/lib.vva") } else { None };
+    let providers: Vec<crate::ast::macros::MacroProviderInput> = input.macro_providers.iter()
+        .map(|provider| provider.input.clone()).collect();
+    let mut rebuilt = crate::source::load_report_with_providers(&root, library, &providers, input.configuration, &mut |path: &str| {
+        let path = source_path(path, &standard);
+        Ok(inputs.iter().find(|(candidate, _)| candidate == &path)
+            .map(|(_, bytes)| bytes.clone()))
+    }).into_result().map_err(|problem| replay_failure(problem, "macro authenticated source replay refused"))?;
+    let Some(rebuilt) = rebuilt.macro_input.as_mut() else {
+        return Err(failure(Span::default(), "authenticated source has no declarative macro snapshot"));
+    };
+    for index in 0usize..rebuilt.files.len() {
+        rebuilt.files[index].path = source_path(&rebuilt.files[index].path, &standard);
+    }
+    for index in 0usize..rebuilt.loaded_modules.len() {
+        if !rebuilt.loaded_modules[index].alternate.is_empty() {
+            rebuilt.loaded_modules[index].alternate = source_path(&rebuilt.loaded_modules[index].alternate, &standard);
+        }
+    }
+    if &**rebuilt != input {
+        return Err(failure(Span::default(),
+            "macro replay input differs from the exact authenticated source program"));
+    }
+    Ok(())
+}
+
+/// Snapshot facts bind replay receipts to the actual authenticated inputs.
+/// A changed include payload cannot forge a matching expanded literal.
+pub(crate) fn validate_inputs(program: &Program, inputs: &[(String, Vec<u8>)])
+    -> Result<(), Diagnostic> {
+    let Some(input) = &program.macro_input else { return Ok(()); };
+    source_input(input)?;
+    if program.macro_providers != input.macro_providers || program.source_includes != input.source_includes {
+        return Err(failure(Span::default(), "expanded macro provider selections differ from their source input"));
+    }
+    let mut exact: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (index, (path, bytes)) in inputs.iter().enumerate() {
+        if exact.contains_key(path) {
+            let prior = *exact.get(path).unwrap();
+            if &inputs[prior].1 != bytes {
+                return Err(failure(Span::default(), "conflicting authenticated macro source inputs"));
+            }
+        } else { exact.insert(path.clone(), index); }
+    }
+    for included in &input.source_includes {
+        let path = &input.files[included.file].path;
+        if !inputs.iter().any(|(candidate, bytes)| candidate == path && bytes == &included.bytes) {
+            return Err(failure(Span::default(), "generated source bytes differ from the authenticated selected input"));
+        }
+    }
+    authenticated_input(input, inputs)?;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (path, bytes) in &program.macro_inputs {
+        if !seen.insert(path.clone()) {
+            return Err(failure(Span::default(), "duplicate macro include input"));
+        }
+        if !inputs.iter().any(|(actual_path, actual_bytes)| actual_path == path && actual_bytes == bytes) {
+            return Err(failure(Span::default(), "macro include receipt differs from the authenticated source input"));
+        }
+    }
+    Ok(())
+}

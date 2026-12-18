@@ -1,0 +1,324 @@
+//! Two-limb x86-64 selection for checked 128-bit integers. Storage and calls use
+//! the ordinary complete-value ABI; no host integer type or runtime helper is used.
+use super::*;
+
+// Two's-complement negation preserves the carry from the low limb.
+fn negate(a: &mut Assembler, low: u8, high: u8, zero: u8) {
+    a.immediate(zero, 0);
+    a.negate(low);
+    a.rr(0x11, high, zero, true);
+    a.negate(high);
+}
+
+impl Body<'_> {
+    pub(super) fn wide_type(&self, ty: usize) -> bool {
+        matches!(self.program.types[ty].kind, TypeKind::Int { bits: 128, .. })
+    }
+    pub(super) fn wide_write(&mut self, dst: usize, low: u8, high: u8) {
+        self.write_word(dst, 0, low);
+        self.write_word(dst, 1, high);
+        self.mark(dst);
+    }
+    pub(super) fn wide_unary(&mut self, dst: usize, op: UnaryOp, src: usize) -> Result<(), Diagnostic> {
+        self.read_word(src, 0, A);
+        self.read_word(src, 1, D);
+        if op == UnaryOp::Not {
+            self.a.not(A); self.a.not(D);
+        } else {
+            let valid = self.a.label();
+            self.a.test(A, true); self.a.condition(5, valid);
+            self.a.immediate(C, 1u64 << 63);
+            self.check_compare(D, C, 4, 1);
+            self.a.bind(valid);
+            negate(self.a, A, D, C);
+        }
+        self.wide_write(dst, A, D);
+        Ok(())
+    }
+    pub(super) fn wide_binary(&mut self, dst: usize, op: BinaryOp, left: usize, right: usize) -> Result<(), Diagnostic> {
+        let signed = matches!(self.program.types[self.ty(left)].kind, TypeKind::Int { signed: true, .. });
+        if matches!(op, BinaryOp::Mul | BinaryOp::WrappingMul) {
+            return self.wide_multiply(dst, op, left, right, signed);
+        }
+        if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
+            return self.wide_divide(dst, op, left, right, signed);
+        }
+        self.read_word(left, 0, A); self.read_word(left, 1, D);
+        self.read_word(right, 0, C); self.read_word(right, 1, R11);
+        match op {
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                let high = self.a.label(); let done = self.a.label();
+                self.a.compare(D, R11); self.a.condition(5, high);
+                self.a.compare(A, C);
+                self.a.setcc(A, match op {
+                    BinaryOp::Eq => 4, BinaryOp::Ne => 5, BinaryOp::Lt => 2,
+                    BinaryOp::Le => 6, BinaryOp::Gt => 7, _ => 3,
+                });
+                self.a.jump(done); self.a.bind(high);
+                self.a.setcc(A, match op {
+                    BinaryOp::Eq => 4, BinaryOp::Ne => 5,
+                    BinaryOp::Lt => if signed { 12 } else { 2 },
+                    BinaryOp::Le => if signed { 14 } else { 6 },
+                    BinaryOp::Gt => if signed { 15 } else { 7 },
+                    _ => if signed { 13 } else { 3 },
+                });
+                self.a.bind(done); self.write(dst, A);
+                return Ok(());
+            }
+            BinaryOp::Add | BinaryOp::WrappingAdd => {
+                self.a.rr(0x01, A, C, true); self.a.rr(0x11, D, R11, true);
+                if op == BinaryOp::Add { self.trap_if(if signed { 0 } else { 2 }, 1); }
+            }
+            BinaryOp::Sub | BinaryOp::WrappingSub => {
+                self.a.rr(0x29, A, C, true); self.a.rr(0x19, D, R11, true);
+                if op == BinaryOp::Sub { self.trap_if(if signed { 0 } else { 2 }, 1); }
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                let opcode = match op { BinaryOp::BitAnd => 0x21, BinaryOp::BitOr => 0x09, _ => 0x31 };
+                self.a.rr(opcode, A, C, true); self.a.rr(opcode, D, R11, true);
+            }
+            BinaryOp::Shl | BinaryOp::Shr => self.wide_shift(op, signed),
+            _ => return Err(self.problem("unsupported wide integer operation")),
+        }
+        self.wide_write(dst, A, D);
+        Ok(())
+    }
+    // A:D is the value, C:R11 is the same-typed shift count.
+    fn wide_shift(&mut self, op: BinaryOp, signed: bool) {
+        self.check_test(R11, true, 5, 1);
+        self.a.immediate(R8, 128); self.check_compare(C, R8, 3, 1);
+        let done = self.a.label(); let whole = self.a.label();
+        self.a.test(C, true); self.a.condition(4, done);
+        self.a.immediate(R8, 64); self.a.compare(C, R8); self.a.condition(3, whole);
+        if op == BinaryOp::Shl {
+            self.a.mov(R8, A);
+            self.a.shift_cl(A, 4); self.a.shift_cl(D, 4);
+            self.a.negate(C); self.a.lea(C, C, 64);
+            self.a.shift_cl(R8, 5); self.a.rr(0x09, D, R8, true);
+        } else {
+            self.a.mov(R8, D);
+            self.a.shift_cl(A, 5); self.a.shift_cl(D, if signed { 7 } else { 5 });
+            self.a.negate(C); self.a.lea(C, C, 64);
+            self.a.shift_cl(R8, 4); self.a.rr(0x09, A, R8, true);
+        }
+        self.a.jump(done); self.a.bind(whole);
+        // x86 masks CL to six bits; 64 therefore correctly gives a zero shift.
+        if op == BinaryOp::Shl {
+            self.a.mov(D, A); self.a.shift_cl(D, 4); self.a.immediate(A, 0);
+        } else {
+            self.a.mov(A, D); self.a.shift_cl(A, if signed { 7 } else { 5 });
+            if signed { self.a.shift(D, 7, 63); } else { self.a.immediate(D, 0); }
+        }
+        self.a.bind(done);
+    }
+    fn wide_multiply(&mut self, dst: usize, op: BinaryOp, left: usize, right: usize, signed: bool) -> Result<(), Diagnostic> {
+        self.read_word(left, 0, R8); self.read_word(left, 1, R9);
+        self.read_word(right, 0, R10); self.read_word(right, 1, R11);
+        let checked = op == BinaryOp::Mul;
+        if checked && signed {
+            self.a.mov(A, R9); self.a.rr(0x31, A, R11, true); self.a.shift(A, 5, 63);
+            self.a.store(BP, self.scratch[2], A);
+            let first = self.a.label(); let second = self.a.label();
+            self.a.test(R9, true); self.a.condition(9, first);
+            negate(self.a, R8, R9, A); self.a.bind(first);
+            self.a.test(R11, true); self.a.condition(9, second);
+            negate(self.a, R10, R11, A); self.a.bind(second);
+        }
+        if checked {
+            let valid = self.a.label();
+            self.a.test(R9, true); self.a.condition(4, valid);
+            self.check_test(R11, true, 5, 1); self.a.bind(valid);
+        }
+        self.a.mov(A, R8); self.a.mul(R10);
+        self.a.store(BP, self.scratch[0], A); self.a.store(BP, self.scratch[1], D);
+        self.a.mov(A, R9); self.a.mul(R10);
+        if checked { self.check_test(D, true, 5, 1); }
+        self.a.load(C, BP, self.scratch[1]); self.a.rr(0x01, C, A, true);
+        if checked { self.trap_if(2, 1); }
+        self.a.store(BP, self.scratch[1], C);
+        self.a.mov(A, R8); self.a.mul(R11);
+        if checked { self.check_test(D, true, 5, 1); }
+        self.a.load(D, BP, self.scratch[1]); self.a.rr(0x01, D, A, true);
+        if checked { self.trap_if(2, 1); }
+        self.a.load(A, BP, self.scratch[0]);
+        if checked && signed {
+            let negative = self.a.label(); let valid = self.a.label();
+            self.a.load(C, BP, self.scratch[2]); self.a.test(C, true); self.a.condition(5, negative);
+            self.check_test(D, true, 8, 1); self.a.jump(valid);
+            self.a.bind(negative);
+            self.a.immediate(C, 1u64 << 63); self.check_compare(D, C, 7, 1);
+            let smaller = self.a.label(); self.a.compare(D, C); self.a.condition(2, smaller);
+            self.check_test(A, true, 5, 1); self.a.bind(smaller);
+            negate(self.a, A, D, C); self.a.bind(valid);
+        }
+        self.wide_write(dst, A, D);
+        Ok(())
+    }
+    fn wide_divide(&mut self, dst: usize, op: BinaryOp, left: usize, right: usize, signed: bool) -> Result<(), Diagnostic> {
+        self.read_word(left, 0, R8); self.read_word(left, 1, R9);
+        self.read_word(right, 0, R10); self.read_word(right, 1, R11);
+        self.a.mov(A, R10); self.a.rr(0x09, A, R11, true); self.check_test(A, true, 4, 2);
+        if signed {
+            let valid = self.a.label();
+            self.a.test(R8, true); self.a.condition(5, valid);
+            self.a.immediate(A, 1u64 << 63); self.a.compare(R9, A); self.a.condition(5, valid);
+            self.a.immediate(A, !0u64); self.a.compare(R10, A); self.a.condition(5, valid);
+            self.check_compare(R11, A, 4, 1); self.a.bind(valid);
+            self.a.mov(A, R9); self.a.shift(A, 5, 63); self.a.store(BP, self.scratch[1], A);
+            self.a.mov(A, R9); self.a.rr(0x31, A, R11, true); self.a.shift(A, 5, 63);
+            self.a.store(BP, self.scratch[0], A);
+            let first = self.a.label(); let second = self.a.label();
+            self.a.test(R9, true); self.a.condition(9, first);
+            negate(self.a, R8, R9, A); self.a.bind(first);
+            self.a.test(R11, true); self.a.condition(9, second);
+            negate(self.a, R10, R11, A); self.a.bind(second);
+        }
+        self.a.immediate(SI, 0); self.a.immediate(DI, 0); self.a.immediate(C, 128);
+        let step = self.a.label(); let subtract = self.a.label(); let next = self.a.label();
+        self.a.bind(step);
+        // Shift the dividend into a 129-bit remainder. The carry above DI is
+        // retained before any comparison and forces subtraction when it is set.
+        self.a.rr(0x01, R8, R8, true); self.a.rr(0x11, R9, R9, true);
+        self.a.rr(0x11, SI, SI, true); self.a.rr(0x11, DI, DI, true);
+        self.a.condition(2, subtract);
+        self.a.compare(DI, R11); self.a.condition(7, subtract); self.a.condition(2, next);
+        self.a.compare(SI, R10); self.a.condition(2, next);
+        self.a.bind(subtract);
+        self.a.rr(0x29, SI, R10, true); self.a.rr(0x19, DI, R11, true);
+        self.a.immediate(A, 1); self.a.rr(0x09, R8, A, true);
+        self.a.bind(next); self.a.lea(C, C, -1); self.a.test(C, true); self.a.condition(5, step);
+        if op == BinaryOp::Div { self.a.mov(A, R8); self.a.mov(D, R9); }
+        else { self.a.mov(A, SI); self.a.mov(D, DI); }
+        if signed {
+            let done = self.a.label();
+            self.a.load(C, BP, self.scratch[if op == BinaryOp::Div { 0 } else { 1 }]);
+            self.a.test(C, true); self.a.condition(4, done);
+            negate(self.a, A, D, C); self.a.bind(done);
+        }
+        self.wide_write(dst, A, D);
+        Ok(())
+    }
+}
+
+impl Body<'_> {
+    pub(super) fn wide_cast(&mut self, dst: usize, src: usize) -> Result<(), Diagnostic> {
+        let from = self.program.types[self.ty(src)].kind.clone();
+        let to = self.program.types[self.ty(dst)].kind.clone();
+        if self.wide_type(self.ty(src)) {
+            self.read_word(src, 0, A); self.read_word(src, 1, D);
+            if matches!(to, TypeKind::F32 | TypeKind::F64) {
+                self.wide_to_float(to == TypeKind::F32, matches!(from, TypeKind::Int { signed: true, .. }));
+                self.write(dst, A);
+            } else if self.wide_type(self.ty(dst)) {
+                self.wide_write(dst, A, D);
+            } else {
+                // The checked cast contract allows integer truncation. Ordinary
+                // scalar storage applies the destination sign/zero extension.
+                self.write(dst, A);
+            }
+        } else {
+            self.read(src, A);
+            if matches!(from, TypeKind::F32 | TypeKind::F64) {
+                if from == TypeKind::F32 {
+                    self.a.mov_to_xmm(0, A);
+                    self.a.float_convert(false, 0);
+                    self.a.mov_from_xmm(A, 0);
+                }
+                self.float_to_wide(matches!(to, TypeKind::Int { signed: true, .. }));
+            } else if matches!(from, TypeKind::Int { signed: true, .. }) {
+                self.a.mov(D, A); self.a.shift(D, 7, 63);
+            } else {
+                self.a.immediate(D, 0);
+            }
+            self.wide_write(dst, A, D);
+        }
+        Ok(())
+    }
+    // Round the unsigned magnitude once to the destination precision, including the
+    // guard and sticky bits. Conversion of that exact significand and scaling by
+    // an exact power of two cannot introduce a second rounding error.
+    fn wide_to_float(&mut self, single: bool, signed: bool) {
+        let (precision, bias) = if single { (24u32, 127i64) } else { (53u32, 1023i64) };
+        self.a.immediate(R11, 0);
+        if signed {
+            let positive = self.a.label();
+            self.a.test(D, true); self.a.condition(9, positive);
+            self.a.immediate(R11, 1u64 << if single { 31 } else { 63 }); negate(self.a, A, D, C);
+            self.a.bind(positive);
+        }
+        self.a.mov(R8, A); self.a.mov(R9, D);
+        self.a.immediate(R10, 0); self.a.immediate(SI, 0); self.a.immediate(DI, 0);
+        let inspect = self.a.label(); let shift = self.a.label(); let rounded = self.a.label();
+        self.a.bind(inspect);
+        self.a.test(R9, true); self.a.condition(5, shift);
+        self.a.immediate(A, 1u64 << precision); self.a.compare(R8, A); self.a.condition(2, rounded);
+        self.a.bind(shift);
+        self.a.rr(0x09, SI, DI, true);
+        self.a.mov(DI, R8); self.a.immediate(A, 1); self.a.rr(0x21, DI, A, true);
+        self.a.mov(A, R9); self.a.shift(A, 4, 63);
+        self.a.shift(R8, 5, 1); self.a.rr(0x09, R8, A, true); self.a.shift(R9, 5, 1);
+        self.a.lea(R10, R10, 1); self.a.jump(inspect);
+        self.a.bind(rounded);
+        let exact = self.a.label();
+        self.a.test(DI, true); self.a.condition(4, exact);
+        self.a.mov(A, R8); self.a.immediate(C, 1); self.a.rr(0x21, A, C, true);
+        self.a.rr(0x09, A, SI, true); self.a.test(A, true); self.a.condition(4, exact);
+        self.a.lea(R8, R8, 1); self.a.bind(exact);
+        self.a.int_to_float(single, 0, R8);
+        self.a.lea(A, R10, bias);
+        self.a.shift(A, 4, (precision - 1) as u8);
+        self.a.mov_to_xmm(1, A);
+        self.a.float_op(single, 0x59, 0, 1);
+        self.a.mov_from_xmm(A, 0);
+        self.a.rr(0x09, A, R11, true);
+    }
+    // Decode binary64 directly. Saturation is decided before shifts, so NaNs,
+    // infinities and the signed/unsigned boundaries never invoke a host cast.
+    fn float_to_wide(&mut self, signed: bool) {
+        let zero = self.a.label(); let saturate = self.a.label(); let nan_or_infinite = self.a.label();
+        let done = self.a.label(); let integral = self.a.label(); let high_shift = self.a.label();
+        let magnitude_ready = self.a.label();
+        self.a.mov(R11, A); self.a.shift(R11, 5, 63);
+        self.a.mov(C, A); self.a.shift(C, 5, 52);
+        self.a.immediate(D, 0x7ff); self.a.rr(0x21, C, D, true);
+        self.a.mov(R8, A); self.a.immediate(D, (1u64 << 52) - 1); self.a.rr(0x21, R8, D, true);
+        self.a.immediate(D, 0x7ff); self.a.compare(C, D); self.a.condition(4, nan_or_infinite);
+        if !signed { self.a.test(R11, true); self.a.condition(5, zero); }
+        self.a.immediate(D, 1023); self.a.compare(C, D); self.a.condition(2, zero);
+        self.a.immediate(D, if signed { 1150 } else { 1151 });
+        self.a.compare(C, D); self.a.condition(3, saturate);
+        self.a.immediate(D, 1u64 << 52); self.a.rr(0x09, R8, D, true);
+        self.a.immediate(R9, 0);
+        // C is the unbiased exponent minus the 52 fraction positions.
+        self.a.lea(C, C, -1075); self.a.test(C, true); self.a.condition(9, integral);
+        self.a.negate(C); self.a.shift_cl(R8, 5); self.a.jump(magnitude_ready);
+        self.a.bind(integral);
+        self.a.test(C, true); self.a.condition(4, magnitude_ready);
+        self.a.immediate(D, 64); self.a.compare(C, D); self.a.condition(3, high_shift);
+        self.a.mov(R9, R8); self.a.shift_cl(R8, 4);
+        self.a.negate(C); self.a.lea(C, C, 64); self.a.shift_cl(R9, 5);
+        self.a.jump(magnitude_ready);
+        self.a.bind(high_shift);
+        self.a.mov(R9, R8); self.a.shift_cl(R9, 4); self.a.immediate(R8, 0);
+        self.a.bind(magnitude_ready);
+        self.a.mov(A, R8); self.a.mov(D, R9);
+        if signed {
+            self.a.test(R11, true); self.a.condition(4, done);
+            negate(self.a, A, D, C);
+        }
+        self.a.jump(done);
+        self.a.bind(nan_or_infinite);
+        self.a.test(R8, true); self.a.condition(5, zero);
+        self.a.jump(saturate);
+        self.a.bind(saturate);
+        let positive = self.a.label();
+        self.a.test(R11, true); self.a.condition(4, positive);
+        if signed { self.a.immediate(A, 0); self.a.immediate(D, 1u64 << 63); self.a.jump(done); }
+        else { self.a.jump(zero); }
+        self.a.bind(positive);
+        self.a.immediate(A, !0u64); self.a.immediate(D, if signed { (1u64 << 63) - 1 } else { !0u64 });
+        self.a.jump(done);
+        self.a.bind(zero); self.a.immediate(A, 0); self.a.immediate(D, 0);
+        self.a.bind(done);
+    }
+}

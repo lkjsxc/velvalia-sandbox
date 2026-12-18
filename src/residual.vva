@@ -1,0 +1,379 @@
+//! An untrusted, read-only inventory of post-acquisition instruction and contract traps.
+//! This consumes the authority graph, never changes IR, and proves no judgment.
+use crate::check::CheckedProgram;
+use crate::check::cursor_replay::{prove as prove_cursor_invariants, Proof as CursorProof};
+use crate::ir::{BinaryOp, Function, IntrinsicOp, Op, Place, Program, Projection, TypeKind, UnaryOp};
+
+#[derive(Clone, Copy)]
+pub enum Origin {
+    Instruction(usize),
+    Requires(usize),
+    Ensures(usize),
+}
+#[derive(Clone)]
+pub struct Site {
+    pub origin: Origin,
+    pub kind: String,
+    pub discharged: bool,
+}
+pub struct Report {
+    pub entry: usize,
+    pub reachable: Vec<bool>,
+    pub sites: Vec<Vec<Site>>,
+    pub raw_nonempty: Vec<bool>,
+    pub residual_nonempty: Vec<bool>,
+    cursors: Vec<CursorProof>,
+}
+#[derive(Clone)]
+struct Exclusion {
+    place: Place,
+    variants: Vec<usize>,
+}
+struct Branch {
+    facts: Vec<Exclusion>,
+    predicate: Option<(Place, usize)>,
+}
+fn place_type(program: &Program, function: &Function, place: &Place) -> usize {
+    let mut ty = function.locals[place.local].ty;
+    for projection in &place.projections {
+        ty = match (projection, &program.types[ty].kind) {
+            (Projection::Deref, TypeKind::Ref { inner, .. } | TypeKind::Box { inner }) => *inner,
+            (Projection::Deref, TypeKind::Guard { .. }) => crate::ir::guard_target(&program.types, ty).unwrap().1,
+            (Projection::Field(index), TypeKind::Struct { fields, .. }) => fields[*index].ty,
+            (Projection::Field(_), TypeKind::Array { inner, .. }) => *inner,
+            (Projection::VariantField(variant, index), TypeKind::Enum { variants, .. }) => variants[*variant].fields[*index].ty,
+            (Projection::Index(_), TypeKind::Array { inner, .. } | TypeKind::Vec { inner } | TypeKind::Slice { inner, .. }) => *inner,
+            _ => unreachable!(),
+        };
+    }
+    ty
+}
+fn exclude(facts: &mut Vec<Exclusion>, place: Place, variant: usize) {
+    for index in 0usize..facts.len() {
+        let fact = &mut facts[index];
+        if fact.place == place {
+            if !fact.variants.contains(&variant) { fact.variants.push(variant); }
+            return;
+        }
+    }
+    facts.push(Exclusion { place, variants: vec![variant] });
+}
+fn covered(program: &Program, function: &Function, facts: &[Exclusion]) -> bool {
+    for fact in facts {
+        let ty = place_type(program, function, &fact.place);
+        if let TypeKind::Enum { variants, .. } = &program.types[ty].kind {
+            if !variants.is_empty() && fact.variants.len() == variants.len() { return true; }
+        }
+    }
+    false
+}
+
+fn add(sites: &mut Vec<Site>, instruction: usize, kind: &str, discharged: bool) {
+    sites.push(Site { origin: Origin::Instruction(instruction), kind: kind.to_string(), discharged });
+}
+fn index_site(sites: &mut Vec<Site>, position: usize, place: &Place, discharged: bool) {
+    for projection in &place.projections {
+        if matches!(projection, Projection::Index(_)) {
+            add(sites, position, "index-bounds", discharged);
+            return;
+        }
+    }
+}
+fn local_sites(checked: &CheckedProgram, index: usize, cursor_transition: bool) -> Vec<Site> {
+    let program = checked.program();
+    let function = &program.functions[index];
+    let (live, feasible) = crate::check::instruction_reachability(checked, index);
+    let proved = crate::check::proved_residual_sites(checked, index);
+    let mut sites = Vec::new();
+    for index in 0..function.requires.len() {
+        sites.push(Site { origin: Origin::Requires(index),
+            kind: "precondition".to_string(), discharged: false });
+    }
+    let mut normal_return = false;
+    let mut feasible_return = false;
+    let mut facts: Vec<Exclusion> = Vec::new();
+    let mut branches: Vec<Branch> = Vec::new();
+    for (position, instruction) in function.body.iter().enumerate() {
+        if live[position] {
+            if matches!(instruction.op, Op::Return { .. }) {
+                normal_return = true;
+                feasible_return |= feasible[position];
+            }
+            let first_site = sites.len();
+            match &instruction.op {
+                Op::Trap { .. } => add(&mut sites, position, "explicit-trap", covered(program, function, &facts)),
+                Op::Invoke { .. } | Op::DynCall { .. } => add(&mut sites, position, "borrowed-call", false),
+                Op::Unary { op: UnaryOp::Neg, src, .. } if matches!(program.types[function.locals[*src].ty].kind, TypeKind::Int { .. }) =>
+                    add(&mut sites, position, "checked-arithmetic", false),
+                Op::Binary { op, left, .. } if matches!(program.types[function.locals[*left].ty].kind, TypeKind::Int { .. }) => {
+                    match op {
+                        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => add(&mut sites, position, "checked-arithmetic",
+                            checked.invariant_increment_bound(index, position)),
+                        BinaryOp::Div | BinaryOp::Rem => add(&mut sites, position, "division-remainder", false),
+                        BinaryOp::Shl | BinaryOp::Shr => add(&mut sites, position, "shift", false),
+                        _ => {}
+                    }
+                }
+                Op::ViewRange { place, .. } => {
+                    add(&mut sites, position, "range-bounds", false);
+                    if matches!(program.types[place_type(program, function, place)].kind, TypeKind::Str) {
+                        add(&mut sites, position, "utf8-boundary", false);
+                    }
+                }
+                Op::Intrinsic { name, .. } => {
+                    match name {
+                        IntrinsicOp::Assert => add(&mut sites, position, "assert", false),
+                        IntrinsicOp::DisjointMut => add(&mut sites, position, "index-bounds", false),
+                        IntrinsicOp::WorldArgLen | IntrinsicOp::WorldArgCopy => add(&mut sites, position, "argument-bounds", false),
+                        IntrinsicOp::StdoutWrite | IntrinsicOp::StderrWrite => add(&mut sites, position, "host-write", false),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            match &instruction.op {
+                Op::Read { place, .. } | Op::Borrow { place, .. } | Op::SliceBorrow { place, .. }
+                | Op::ViewRange { place, .. } | Op::Assign { place, .. } | Op::Drop { place }
+                | Op::DropIf { place } | Op::TagTest { place, .. } =>
+                    index_site(&mut sites, position, place, checked.invariant_index_bound(index, position)),
+                _ => {}
+            }
+            for site in first_site..sites.len() {
+                let safe = (sites[site].kind == "index-bounds" && proved.indexes.contains(&position))
+                    || (sites[site].kind == "checked-arithmetic" && proved.arithmetic.contains(&position))
+                    || (sites[site].kind == "range-bounds" && proved.ranges.contains(&position))
+                    || (sites[site].kind == "division-remainder" && proved.division.contains(&position))
+                    || (sites[site].kind == "shift" && proved.shifts.contains(&position))
+                    || (cursor_transition && matches!(sites[site].kind.as_str(),
+                        "checked-arithmetic" | "shift" | "index-bounds" | "range-bounds" | "explicit-trap"));
+                if safe || !feasible[position] { sites[site].discharged = true; }
+            }
+        }
+        // Process lexical structure even when an individual instruction is dead.
+        // False branches restore facts from before the condition, not its true arm.
+        match &instruction.op {
+            Op::If { condition } => {
+                let mut predicate: Option<(Place, usize)> = None;
+                if position > 0usize && !function.locals[*condition].mutable {
+                    if let Op::TagTest { dst, place, variant } = &function.body[position - 1usize].op {
+                        if *dst == *condition { predicate = Some((place.clone(), *variant)); }
+                    }
+                }
+                branches.push(Branch { facts: facts.clone(), predicate });
+            }
+            Op::Else => {
+                let branch = &branches[branches.len() - 1usize];
+                facts = branch.facts.clone();
+                if let Some((place, variant)) = &branch.predicate { exclude(&mut facts, place.clone(), *variant); }
+            }
+            Op::Loop => {
+                facts.clear();
+                branches.push(Branch { facts: Vec::new(), predicate: None });
+            }
+            Op::End => { branches.pop(); facts.clear(); }
+            Op::TagTest { .. } => {}
+            // Includes writes, moves, calls, borrows, intrinsics and transfers.
+            // Forgetting unrelated facts too is intentional and conservative.
+            _ => facts.clear(),
+        }
+    }
+    // Postcondition guards execute only along a normal return edge.
+    // Keep the raw row when literal refinement eliminates every return.
+    if normal_return {
+        for index in 0..function.ensures.len() {
+            sites.push(Site { origin: Origin::Ensures(index),
+                kind: "postcondition".to_string(), discharged: !feasible_return });
+        }
+    }
+    sites
+}
+fn propagate(reverse: &[Vec<usize>], mut nonempty: Vec<bool>) -> Vec<bool> {
+    let mut pending: Vec<usize> = Vec::new();
+    for index in 0usize..nonempty.len() {
+        if nonempty[index] { pending.push(index); }
+    }
+    while let Some(callee) = pending.pop() {
+        for caller in &reverse[callee] {
+            if !nonempty[*caller] {
+                nonempty[*caller] = true;
+                pending.push(*caller);
+            }
+        }
+    }
+    nonempty
+}
+pub fn analyze(checked: &CheckedProgram, entry: usize) -> Result<Report, String> {
+    let program = checked.program();
+    if entry >= program.functions.len() { return Err("E_ENTRY unknown residual entry".to_string()); }
+    let relations = crate::authority::relations(checked);
+    let count = relations.len();
+    let mut reverse: Vec<Vec<usize>> = Vec::new();
+    for _ in 0usize..count { reverse.push(Vec::new()); }
+    for caller in 0usize..count {
+        for (callee, _) in &relations[caller].calls { reverse[*callee].push(caller); }
+    }
+    let mut live = vec![false; count];
+    let mut pending = vec![entry];
+    live[entry] = true;
+    while let Some(caller) = pending.pop() {
+        for (callee, _) in &relations[caller].calls {
+            if !live[*callee] { live[*callee] = true; pending.push(*callee); }
+        }
+    }
+    let cursors = prove_cursor_invariants(checked, entry);
+    let mut sites: Vec<Vec<Site>> = Vec::new();
+    let mut raw = vec![false; count];
+    let mut residual = vec![false; count];
+    for index in 0usize..count {
+        let cursor_transition = cursors.iter().any(|proof: &CursorProof|
+            proof.transitions.contains(&index) || proof.constructors.contains(&index));
+        let listed = if live[index] { local_sites(checked, index, cursor_transition) } else { Vec::new() };
+        raw[index] = !listed.is_empty();
+        for site in &listed { if !site.discharged { residual[index] = true; } }
+        sites.push(listed);
+    }
+    Ok(Report {
+        entry, reachable: live, sites,
+        raw_nonempty: propagate(&reverse, raw),
+        residual_nonempty: propagate(&reverse, residual),
+        cursors,
+    })
+}
+fn quoted(value: &str) -> String {
+    let mut bytes = Vec::new();
+    crate::json::write_string(&mut bytes, value);
+    String::from_utf8(bytes).unwrap()
+}
+fn location(function: &Function, origin: Origin) -> (usize, usize, usize) {
+    match origin {
+        Origin::Instruction(index) => {
+            let instruction = &function.body[index];
+            (instruction.file.unwrap_or(function.file), instruction.line, instruction.column)
+        }
+        Origin::Requires(index) => {
+            let clause = &function.requires[index];
+            (clause.file, clause.line, clause.column)
+        }
+        Origin::Ensures(index) => {
+            let clause = &function.ensures[index];
+            (clause.file, clause.line, clause.column)
+        }
+    }
+}
+fn origin_text(origin: Origin) -> String {
+    match origin {
+        Origin::Instruction(index) => format!("{index}"),
+        Origin::Requires(index) => format!("requires:{index}"),
+        Origin::Ensures(index) => format!("ensures:{index}"),
+    }
+}
+fn expected_message(function: &Function, origin: Origin) -> Option<String> {
+    match origin {
+        Origin::Instruction(index) => match &function.body[index].op {
+            Op::Trap { message } => Some(message.clone()), _ => None,
+        },
+        Origin::Requires(_) => Some("precondition failed".to_string()),
+        Origin::Ensures(_) => Some("postcondition failed".to_string()),
+    }
+}
+pub fn render(checked: &CheckedProgram, report: &Report) -> String {
+    let program = checked.program();
+    let mut out = format!("residual entry {}\n", quoted(&program.functions[report.entry].name));
+    out.push_str("scope: checked instructions and contract guards after entry grant acquisition; arguments already supplied\n");
+    out.push_str("excluded: allocation and stack exhaustion (including allocation identity representation exhaustion)\n");
+    out.push_str("status: untrusted conservative report; site discounts change no IR or checked judgment\n");
+    out.push_str("coordinates: current input only; instruction numbers and requires:/ensures: clause indices are not persistent identities\n");
+    let kinds = vec!["precondition".to_string(), "postcondition".to_string(), "explicit-trap".to_string(), "checked-arithmetic".to_string(), "division-remainder".to_string(), "shift".to_string(), "index-bounds".to_string(), "range-bounds".to_string(), "utf8-boundary".to_string(), "assert".to_string(), "argument-bounds".to_string(), "host-write".to_string()];
+    for kind in kinds {
+        let mut raw = 0usize;
+        let mut residual = 0usize;
+        for sites in &report.sites {
+            for site in sites {
+                if site.kind == kind {
+                    raw += 1usize;
+                    if !site.discharged { residual += 1usize; }
+                }
+            }
+        }
+        out.push_str(&format!("kind\t{kind}\t{raw}\t{residual}\n"));
+    }
+    for proof in &report.cursors {
+        out.push_str(&format!("cursor-invariant\t{}\n", proof.representation));
+        for (function, instruction) in &proof.representation_sites {
+            out.push_str(&format!("cursor-site\t{}\t{function}\t{instruction}\n", proof.representation));
+        }
+    }
+    for index in 0usize..program.functions.len() {
+        if !report.reachable[index] { continue; }
+        let function = &program.functions[index];
+        out.push_str(&format!("function\t{index}\t{}\t{}\t{}\n",
+            quoted(&function.name), report.raw_nonempty[index], report.residual_nonempty[index]));
+        for site in &report.sites[index] {
+            let (file, line, column) = location(function, site.origin);
+            let path = program.sources.get(file).map_or("", |path| path.as_str());
+            out.push_str(&format!("site\t{index}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                origin_text(site.origin), site.kind, if site.discharged { "discharged" } else { "residual" },
+                file, line, column, quoted(path)));
+            if let Some(message) = expected_message(function, site.origin) {
+                out.push_str(&format!("\t{}", quoted(&message)));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+
+/// Finite gate witness. A diagnostic may identify several instructions on one
+/// source line; require a residual instruction or clause with the matching trap class.
+/// This uses current source coordinates, not a persistent site identity.
+pub fn witness(checked: &CheckedProgram, entry: usize, fallback: &str, diagnostic: &str) -> Result<&'static str, String> {
+    let marker = match diagnostic.find(": R") { Some(marker) => marker, None => return Ok("not-trap") };
+    let tail = &diagnostic[marker + 2usize..];
+    let space = tail.find(' ').ok_or("E_RESIDUAL malformed trap diagnostic")?;
+    let code = match tail[1usize..space].parse::<u64>() {
+        Ok(code) => code,
+        Err(_) => return Err("E_RESIDUAL malformed trap code".to_string()),
+    };
+    if code == 6u64 || code == 8u64 { return Ok("excluded-resource"); }
+    let message = crate::runtime_diagnostics::decoded(&tail[space + 1usize..]).ok_or("E_RESIDUAL malformed trap message")?;
+    // These host identities are raised by entry acquisition, including an
+    // explicitly granted native profiling prefix; they execute before user IR.
+    if code == 7u64 {
+        for identity in vec!["Directory ".to_string(), "ReadDirectory ".to_string(), "ForeignCommand ".to_string(), "File unix:".to_string(), "Listener ".to_string(), "Readiness ".to_string(), "Stop ".to_string(), "NullDevice ".to_string(), "Profile ".to_string()] {
+            if message.starts_with(&identity) { return Ok("pre-entry"); }
+        }
+    }
+    let report = analyze(checked, entry)?;
+    let program = checked.program();
+    for function in 0usize..report.sites.len() {
+        for site in &report.sites[function] {
+            if site.discharged { continue; }
+            let kind = site.kind.as_str();
+            let compatible = match code {
+                1u64 => kind == "checked-arithmetic" || kind == "division-remainder" || kind == "shift",
+                2u64 => kind == "division-remainder",
+                3u64 => kind == "index-bounds" || kind == "range-bounds" || kind == "utf8-boundary" || kind == "argument-bounds",
+                5u64 => kind == "assert",
+                7u64 => kind == "host-write",
+                9u64 => kind == "precondition",
+                10u64 => kind == "postcondition",
+                _ => code >= 16u64 && kind == "explicit-trap",
+            };
+            if !compatible { continue; }
+            let declaration = &program.functions[function];
+            let (file, line, _) = location(declaration, site.origin);
+            let path = program.sources.get(file).map_or(fallback, |path| path.as_str());
+            let prefix = format!("{}:{}: ", crate::runtime_diagnostics::escaped(path, !0usize, true), line);
+            if !diagnostic.starts_with(&prefix) { continue; }
+            if let Some(expected) = expected_message(declaration, site.origin) {
+                if expected != message { continue; }
+            }
+            return Ok(match site.origin {
+                Origin::Instruction(_) => "matched-instruction",
+                _ => "matched-clause",
+            });
+        }
+    }
+    Err(format!("E_RESIDUAL observed trap has no residual site: {diagnostic}"))
+}

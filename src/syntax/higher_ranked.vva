@@ -1,0 +1,112 @@
+//! Locate callable binders by their written input and result positions.
+use super::*;
+
+pub(crate) const CALLABLE_PREFIX: &str = "$for:";
+
+pub(crate) fn bound_reference(program: &Program, arguments: TypeId, lifetime: &str)
+    -> Option<(usize, TypeId)> {
+    let Type::Tuple(parameters) = &program.types[arguments].kind else { unreachable!() };
+    for (position, parameter) in parameters.iter().enumerate() {
+        if matches!(&program.types[*parameter].kind, Type::Ref { lifetime: name, .. }
+            if name.as_str() == lifetime) {
+            return Some((position, *parameter));
+        }
+    }
+    None
+}
+
+pub(crate) fn direct_reference_input(program: &Program, arguments: TypeId) -> Option<usize> {
+    let Type::Tuple(parameters) = &program.types[arguments].kind else { return None; };
+    let mut input = None;
+    for (position, parameter) in parameters.iter().enumerate() {
+        if !matches!(&program.types[*parameter].kind, Type::Ref { .. }) { continue; }
+        if input.is_some() { return None; }
+        input = Some(position);
+    }
+    input
+}
+
+impl Parser {
+    pub(super) fn higher_ranked_bound(&mut self) -> Result<TypeId, Diagnostic> {
+        let (span, lifetime) = self.higher_ranked_binder()?;
+        self.higher_ranked_trait(span, lifetime)
+    }
+
+    pub(super) fn higher_ranked_binder(&mut self) -> Result<(Span, String), Diagnostic> {
+        let span = self.token().span;
+        self.expect("for")?;
+        self.expect("<")?;
+        if self.token().kind != TokenKind::Lifetime || self.is("'_") || self.is("'static") {
+            return Err(self.err("expected a named lifetime in higher-ranked bound"));
+        }
+        let lifetime = self.token().text.clone();
+        self.at += 1usize;
+        if self.is(":") {
+            return Err(self.unsupported("outlives bounds on higher-ranked lifetime parameters"));
+        }
+        if self.take(",") && self.token().kind == TokenKind::Lifetime {
+            return Err(self.unsupported("multiple higher-ranked lifetime parameters"));
+        }
+        self.gt()?;
+        Ok((span, lifetime))
+    }
+
+    pub(super) fn higher_ranked_trait(&mut self, span: Span, lifetime: String) -> Result<TypeId, Diagnostic> {
+        if self.token().kind == TokenKind::Lifetime {
+            return Err(Diagnostic::new(span, "E_UNSUPPORTED", "higher-ranked outlives predicates"));
+        }
+        let callable = matches!(identifier_name(&self.token().text), "Fn" | "FnMut" | "FnOnce")
+            && self.tokens[self.at + 1usize].text == "(";
+        let first = self.program.types.len();
+        let bound = self.ty()?;
+        if self.macro_type_materialization(bound) {
+            return Err(Diagnostic::new(span, "E_MACRO_EXPANSION", "type captures cannot be used as trait bounds"));
+        }
+        let Type::Path(mut path) = self.program.types[bound].kind.clone() else {
+            return Err(Diagnostic::new(span, "E_UNSUPPORTED", "higher-ranked bounds require a trait path"));
+        };
+        let mut input = None;
+        let mut lending = false;
+        if callable {
+            if let Some((position, reference)) = bound_reference(&self.program, path.args[0usize], &lifetime) {
+                input = Some(reference);
+                lending = path.name != "FnOnce"
+                    && direct_reference_input(&self.program, path.args[0usize]) == Some(position)
+                    && !self.macro_type_materialization(path.args[1usize])
+                    && matches!(&self.program.types[path.args[1usize]].kind,
+                        Type::Ref { lifetime: name, .. } if *name == lifetime);
+            }
+        } else {
+            for argument in &path.args {
+                if matches!(&self.program.types[*argument].kind, Type::Ref { lifetime: name, .. } if *name == lifetime) {
+                    input = Some(*argument);
+                    break;
+                }
+            }
+        }
+        let mut uses = 0usize;
+        for node in &self.program.types[first..] {
+            if matches!(&node.kind, Type::Ref { lifetime: name, .. } if *name == lifetime)
+                || matches!(&node.kind, Type::Path(path) if path.name == lifetime) {
+                uses += 1usize;
+            }
+        }
+        let expected_uses = if lending { 2usize } else { 1usize };
+        if !input.is_some_and(|input| uses == expected_uses && !self.macro_type_materialization(input)) {
+            return Err(Diagnostic::new(span, "E_UNSUPPORTED",
+                if callable && path.name != "FnOnce" {
+                    "higher-ranked callable lifetime must occur on one direct input and optionally its direct result"
+                } else if callable { "higher-ranked callable lifetime must occur once on a direct input reference" }
+                else { "higher-ranked trait lifetime must occur once on a direct positional reference" }));
+        }
+        if callable {
+            // Keep the binder until ordinary lexical lookup confirms this is the builtin.
+            path.name = format!("{CALLABLE_PREFIX}{}:{lifetime}", path.name);
+            self.program.types[bound].kind = Type::Path(path);
+        } else {
+            self.program.types[bound].higher_ranked = Some(lifetime);
+        }
+        self.program.types[bound].span = self.finish_span(span);
+        Ok(bound)
+    }
+}

@@ -1,0 +1,440 @@
+//! Checker-private immutable slice descriptor and observed-length must facts.
+//! Report analysis retains order between immutable slice parameters at loops.
+use crate::facts::scalar::{Interval, Root, State, Storage, Term, Test, Value};
+use crate::ir::{self, BinaryOp, Function, IntrinsicOp, Op, Place, Program, Projection, TypeKind, UnaryOp};
+use std::collections::BTreeMap;
+use super::spec_flow::{self, Edge, follow_lower_bound, forward, invalidate, live_guard, unsigned_value, writer};
+
+fn slice(program: &Program, function: &Function, slot: usize) -> bool {
+    match program.types[function.locals[slot].ty].kind {
+        TypeKind::Ref { inner, mutable: false } =>
+            matches!(program.types[inner].kind, TypeKind::Slice { mutable: false, .. }),
+        _ => false,
+    }
+}
+
+fn deref(place: &Place) -> bool {
+    place.projections.len() == 1usize && place.projections[0] == Projection::Deref
+}
+
+// Only the ordinary single-index slice place is in scope. No evidence
+// about a field, nested index, or arbitrary dereference is transferred.
+fn index_place(op: &Op) -> Option<&Place> {
+    match op {
+        Op::Read { place, moving: false, .. } | Op::Borrow { place, mutable: false, .. }
+            if place.projections.len() == 2usize && place.projections[0] == Projection::Deref
+                && matches!(place.projections[1], Projection::Index(_)) => Some(place),
+        _ => None,
+    }
+}
+
+fn dependency(dependents: &mut BTreeMap<usize, Vec<usize>>, src: usize, dst: usize) {
+    if dependents.contains_key(&src) { dependents.get_mut(&src).unwrap().push(dst); }
+    else { dependents.insert(src, vec![dst]); }
+}
+
+// A descriptor slot can name only its own current extent, never the extent
+// of another slot. Restrict its producers to parameters, fresh shared slice
+// borrows and copies, and whole transfers or exact shared reborrows. Propagate
+// disqualification through those producer dependencies. Storage address-taking
+// and any second syntactic writer disqualify even immutable locals.
+fn eligible_slots(program: &Program, function: &Function, report: bool) -> Vec<bool> {
+    let mut eligible = Vec::new();
+    let mut written = Vec::new();
+    let mut addressed = vec![false; function.locals.len()];
+    let mut dependents = BTreeMap::new();
+    for (slot, local) in function.locals.iter().enumerate() {
+        eligible.push(!local.mutable && (local.ty == ir::U64 || local.ty == ir::BOOL || slice(program, function, slot)));
+        written.push(false);
+    }
+    for instruction in &function.body {
+        match &instruction.op {
+            Op::Int { dst, value } => writer(function, &mut eligible, &mut written, *dst, *value >= 0i64),
+            Op::Read { dst, place, moving } => {
+                let descriptor = slice(program, function, *dst);
+                // A projected copy produces a fresh shared descriptor value.
+                // It starts without any bound or link to the supplying place.
+                let supported = !*moving && (place.projections.is_empty() || (report && descriptor));
+                writer(function, &mut eligible, &mut written, *dst, supported);
+                if supported && descriptor && place.projections.is_empty() {
+                    dependency(&mut dependents, place.local, *dst);
+                }
+            }
+            Op::Binary { dst, .. } =>
+                writer(function, &mut eligible, &mut written, *dst, function.locals[*dst].ty == ir::BOOL),
+            Op::Assign { place, src } => {
+                let supported = place.projections.is_empty();
+                writer(function, &mut eligible, &mut written, place.local, supported);
+                if supported && slice(program, function, place.local) {
+                    dependency(&mut dependents, *src, place.local);
+                }
+            }
+            Op::Borrow { dst, place, mutable } => {
+                if *mutable || place.projections.is_empty() {
+                    eligible[place.local] = false;
+                    addressed[place.local] = true;
+                }
+                let supported = !*mutable && deref(place) && slice(program, function, place.local)
+                    && slice(program, function, *dst);
+                writer(function, &mut eligible, &mut written, *dst, supported);
+                if supported { dependency(&mut dependents, place.local, *dst); }
+            }
+            Op::SliceBorrow { dst, place, mutable } => {
+                if *mutable || place.projections.is_empty() { eligible[place.local] = false; }
+                writer(function, &mut eligible, &mut written, *dst, !*mutable && slice(program, function, *dst));
+            }
+            Op::ViewRange { dst, place, mutable, .. } => {
+                if *mutable || place.projections.is_empty() { eligible[place.local] = false; }
+                writer(function, &mut eligible, &mut written, *dst, false);
+            }
+            Op::Intrinsic { dst, name, .. } =>
+                writer(function, &mut eligible, &mut written, *dst, *name == IntrinsicOp::VecLen),
+            Op::Unary { dst, op, .. } => writer(function, &mut eligible, &mut written,
+                *dst, report && *op == UnaryOp::Not && function.locals[*dst].ty == ir::BOOL),
+            Op::Text { dst, .. } | Op::ImageRef { dst, .. } | Op::Float { dst, .. }
+            | Op::Unit { dst } | Op::Array { dst, .. }
+            | Op::Call { dst, .. } | Op::Bind { dst, .. } | Op::Invoke { dst, .. }
+            | Op::DynBind { dst, .. } | Op::DynCall { dst, .. } | Op::Struct { dst, .. }
+            | Op::Variant { dst, .. } | Op::Discriminant { dst, .. } | Op::TagTest { dst, .. } =>
+                writer(function, &mut eligible, &mut written, *dst, false),
+            Op::Drop { .. } | Op::DropIf { .. } | Op::If { .. } | Op::Else | Op::End
+            | Op::Loop | Op::Break | Op::Continue | Op::BreakTo { .. } | Op::ContinueTo { .. }
+            | Op::Return { .. } | Op::Trap { .. } => {}
+        }
+    }
+    // A scalar slot with no address can name its own current occupant.
+    // Each direct write kills its old relations, including mutable loop
+    // counters. This relaxation does not apply to the slice descriptors.
+    if report {
+        for (slot, local) in function.locals.iter().enumerate() {
+            if local.ty == ir::U64 { eligible[slot] = !addressed[slot]; }
+        }
+    }
+    let mut bad = Vec::new();
+    for slot in 0..eligible.len() {
+        if !slice(program, function, slot) { continue; }
+        if !eligible[slot] || (slot >= function.params && !written[slot]) {
+            eligible[slot] = false;
+            bad.push(slot);
+        }
+    }
+    while let Some(src) = bad.pop() {
+        if let Some(slots) = dependents.remove(&src) {
+            for dst in slots {
+                if eligible[dst] {
+                    eligible[dst] = false;
+                    bad.push(dst);
+                }
+            }
+        }
+    }
+    eligible
+}
+
+const WORD: Interval = Interval { minimum: 0i128, maximum: u64::MAX as i128 };
+
+fn scalar(slot: usize) -> Term { Term::Value(Storage::local(slot)) }
+
+fn extent(slot: usize) -> Value { Value::Origin(Term::Length(Storage::local(slot))) }
+
+fn interval(state: &State, operand: &Value) -> Interval {
+    state.materialize(operand).unwrap_or(WORD)
+}
+
+fn difference_floor(left: i128, right: i128) -> i128 {
+    (left - right).max(0i128)
+}
+
+// A result fact applies on the normal edge of the exact checked operation.
+fn arithmetic_interval(state: &State, op: BinaryOp, left: &Value, right: &Value) -> Option<Interval> {
+    let lhs = interval(state, left);
+    let rhs = interval(state, right);
+    let maximum = match op {
+        BinaryOp::Add if lhs.maximum <= WORD.maximum - rhs.maximum => lhs.maximum + rhs.maximum,
+        BinaryOp::Sub => return Some(Interval {
+            minimum: difference_floor(lhs.minimum, rhs.maximum),
+            maximum: difference_floor(lhs.maximum, rhs.minimum),
+        }),
+        BinaryOp::Mul if rhs.maximum == 0i128 => 0i128,
+        BinaryOp::Mul if lhs.maximum <= WORD.maximum / rhs.maximum => lhs.maximum * rhs.maximum,
+        _ => return None,
+    };
+    Some(Interval { minimum: 0i128, maximum })
+}
+
+fn read_value(state: &State, program: &Program, function: &Function, eligible: &[bool],
+    dst: usize, place: &Place, report: bool) -> Option<Value> {
+    if !eligible[place.local] || !place.projections.is_empty() { return None; }
+    if slice(program, function, dst) { return Some(Value::Descriptor(Storage::local(place.local))); }
+    if report {
+        if let Some(value) = unsigned_value(state, function, eligible, place.local) { return Some(value); }
+    }
+    state.value(place).cloned()
+}
+
+fn compare(state: &State, function: &Function, eligible: &[bool],
+    op: BinaryOp, left: usize, right: usize, dst: usize, report: bool) -> Option<Value> {
+    if !report {
+        let lhs = state.value(&Place::local(left))?;
+        let rhs = state.value(&Place::local(right))?;
+        return live_guard(op, lhs, rhs, left, right, dst);
+    }
+    if !crate::facts::scalar::comparison(op) { return None; }
+    let lhs = unsigned_value(state, function, eligible, left)?;
+    let rhs = unsigned_value(state, function, eligible, right)?;
+    let value = Value::Test(Box::new(Test { op, left: lhs, right: rhs, bounds: WORD }));
+    for slot in [left, right, dst] {
+        if value.depends_on(&Storage::local(slot)) { return None; }
+    }
+    Some(value)
+}
+
+fn negated_test(state: &State, src: usize) -> Option<Value> {
+    let Value::Test(test) = state.value(&Place::local(src))? else { return None; };
+    let op = (**test).opposite()?;
+    Some(Value::Test(Box::new(Test { op, left: test.left.clone(), right: test.right.clone(), bounds: WORD })))
+}
+
+fn transfer(state: &mut State, program: &Program, function: &Function, eligible: &[bool], op: &Op, report: bool) {
+    let mut snapshot = None;
+    let binding = match op {
+        Op::Int { dst, value } if function.locals[*dst].ty == ir::U64 && (report || *value >= 0i64) =>
+            Some((*dst, Some(Value::Number(Interval::literal(*value as u64 as i128))))),
+        Op::Read { dst, place, moving: false } =>
+            Some((*dst, read_value(state, program, function, eligible, *dst, place, report))),
+        Op::Borrow { dst, place, mutable: false } if !place.projections.is_empty() => {
+            // A shared reborrow reads the referent and leaves its extent live.
+            state.kill(eligible, *dst);
+            if eligible[*dst] && eligible[place.local] && deref(place)
+                && slice(program, function, *dst) && slice(program, function, place.local) {
+                state.set(Place::local(*dst), Value::Descriptor(Storage::local(place.local)));
+            }
+            return;
+        }
+        Op::Intrinsic { dst, name: IntrinsicOp::VecLen, args }
+            if args.len() == 1usize && slice(program, function, args[0]) => {
+            let value = match state.value(&Place::local(args[0])) {
+                Some(Value::Descriptor(origin)) if origin.root != Root::Local(args[0])
+                    && origin.root != Root::Local(*dst) => Some(Value::Origin(Term::Length(origin.clone()))),
+                _ => None,
+            };
+            Some((*dst, value))
+        }
+        Op::Binary { dst, op, left, right } if function.locals[*dst].ty == ir::BOOL =>
+            Some((*dst, compare(state, function, eligible, *op, *left, *right, *dst, report))),
+        Op::Binary { dst, op, left, right } if report && function.locals[*dst].ty == ir::U64 => {
+            if let (Some(lhs), Some(rhs)) = (unsigned_value(state, function, eligible, *left),
+                unsigned_value(state, function, eligible, *right)) {
+                snapshot = arithmetic_interval(state, *op, &lhs, &rhs);
+            }
+            Some((*dst, None))
+        }
+        Op::Assign { place, src } if place.projections.is_empty() => {
+            // An assignment starts a fresh scalar or descriptor identity.
+            // A proved numeric interval survives as a snapshot of the source.
+            if report {
+                snapshot = unsigned_value(state, function, eligible, *src)
+                    .and_then(|value| state.materialize(&value));
+            }
+            let value = match state.value(&Place::local(*src)) {
+                Some(Value::Descriptor(_) | Value::Origin(Term::Value(_))) => None,
+                value => value.cloned(),
+            };
+            Some((place.local, value))
+        }
+        Op::Unary { dst, op: UnaryOp::Not, src } if report && function.locals[*dst].ty == ir::BOOL =>
+            Some((*dst, negated_test(state, *src))),
+        _ => None,
+    };
+    invalidate(state, eligible, op);
+    if let Some((dst, value)) = binding {
+        if !eligible[dst] { return; }
+        if let Some(value) = value { state.set(Place::local(dst), value); }
+        if let Some(range) = snapshot { state.constrain(scalar(dst), range); }
+    }
+}
+
+// A strict upper bound representable as usize gives one representable
+// successor. A bound on another scalar does not prove a slice index.
+fn bounded_successor(state: &State, left: &Value, right: &Value) -> bool {
+    let origin = if left.constant() == Some(1i128) { right }
+        else if right.constant() == Some(1i128) { left }
+        else { return false; };
+    matches!(origin, Value::Origin(Term::Value(_))) && !state.upper_bounds(origin, true).is_empty()
+}
+
+fn within_descriptor(state: &State, end: &Value, descriptor: usize) -> bool {
+    if state.comparison(BinaryOp::Le, end, &extent(descriptor), WORD) == Some(true) { return true; }
+    // An exact shared reborrow or copy retains both endpoints while its
+    // source descriptor remains live. Slicing creates a different descriptor.
+    let Some(Value::Descriptor(source)) = state.value(&Place::local(descriptor)) else { return false; };
+    state.comparison(BinaryOp::Le, end, &Value::Origin(Term::Length(source.clone())), WORD) == Some(true)
+}
+
+fn ordered_endpoints(state: &State, start: &Value, end: &Value) -> bool {
+    if state.comparison(BinaryOp::Le, start, end, WORD) == Some(true) { return true; }
+    if let Value::Origin(Term::Length(storage)) = end {
+        if let Root::Local(descriptor) = storage.root {
+            return within_descriptor(state, start, descriptor);
+        }
+    }
+    false
+}
+
+fn bounded_index(state: &State, index: &Value, descriptor: usize) -> bool {
+    let length = Term::Length(Storage::local(descriptor));
+    for upper in state.upper_bounds(index, true) {
+        if upper == length || (matches!(upper, Term::Length(_)) && state.has_order(&upper, &length, false)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bounded_range(state: &State, function: &Function, eligible: &[bool], descriptor: usize,
+    start: usize, end: usize) -> bool {
+    let (Some(first), Some(last)) = (unsigned_value(state, function, eligible, start),
+        unsigned_value(state, function, eligible, end)) else { return false; };
+    ordered_endpoints(state, &first, &last) && within_descriptor(state, &last, descriptor)
+}
+
+pub(super) struct Proofs {
+    pub(super) constant: Vec<super::IndexBoundsProof>,
+    pub(super) relative: Vec<usize>,
+    pub(super) arithmetic: Vec<usize>,
+    pub(super) division: Vec<usize>,
+    pub(super) shifts: Vec<usize>,
+    pub(super) ranges: Vec<usize>,
+}
+
+fn record_right_operand(state: &State, proof: &mut Proofs, site: usize, op: BinaryOp, value: &Value) {
+    let range = interval(state, value);
+    match op {
+        BinaryOp::Div | BinaryOp::Rem if range.minimum > 0i128 => proof.division.push(site),
+        BinaryOp::Shl | BinaryOp::Shr if range.maximum < 64i128 => proof.shifts.push(site),
+        _ => {}
+    }
+}
+
+pub(super) fn proofs(checked: &crate::check::CheckedProgram, index: usize, include_report_sites: bool) -> Proofs {
+    let program = checked.program();
+    let function = &program.functions[index];
+    let mut proved = Proofs { constant: Vec::new(), relative: Vec::new(), arithmetic: Vec::new(),
+        division: Vec::new(), shifts: Vec::new(), ranges: Vec::new() };
+    // Allocate per-local state only when a matching bound and proof site
+    // can occur in this function.
+    let has_slice_access = function.body.iter().any(|instruction| {
+        index_place(&instruction.op).is_some_and(|place| slice(program, function, place.local))
+            || (include_report_sites && matches!(&instruction.op,
+                Op::ViewRange { place, inclusive: false, mutable: false, .. }
+                    if deref(place) && slice(program, function, place.local)))
+    });
+    let has_length = has_slice_access && function.body.iter().any(|instruction| {
+        matches!(&instruction.op, Op::Intrinsic { name: IntrinsicOp::VecLen, args, .. }
+            if args.len() == 1usize && slice(program, function, args[0]))
+    });
+    let has_word_site = include_report_sites && function.body.iter().any(|instruction| {
+        matches!(instruction.op, Op::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div |
+                BinaryOp::Rem | BinaryOp::Shl | BinaryOp::Shr, left, ..
+        } if function.locals[left].ty == ir::U64)
+    });
+    if !has_length && !has_word_site { return proved; }
+    let eligible = eligible_slots(program, function, include_report_sites);
+    let edges = spec_flow::edges(function);
+    let mut stable = Vec::new();
+    if include_report_sites {
+        for slot in 0usize..function.params {
+            if eligible[slot] && slice(program, function, slot) {
+                stable.push(Term::Length(Storage::local(slot)));
+            }
+        }
+    }
+    let mut pending = BTreeMap::new();
+    pending.insert(0usize, State::new());
+    for (site, instruction) in function.body.iter().enumerate() {
+        let Some(mut state) = pending.remove(&site) else { continue; };
+        if let Some(place) = index_place(&instruction.op) {
+            if eligible[place.local] && slice(program, function, place.local) {
+                let Projection::Index(slot) = place.projections[1] else { unreachable!() };
+                match unsigned_value(&state, function, &eligible, slot) {
+                    Some(value) if value.constant().is_some() => {
+                        let k = value.constant().unwrap();
+                        let minimum = interval(&state, &extent(place.local)).minimum;
+                        if k < minimum {
+                            proved.constant.push(super::IndexBoundsProof { site, descriptor: place.local,
+                                projection: 1usize, index: k as u64, minimum: minimum as u64,
+                                evidence: super::IndexBoundsEvidence::GuardRefinedSliceLength });
+                        }
+                    }
+                    Some(value) if include_report_sites && matches!(&value, Value::Origin(Term::Value(_)))
+                        && bounded_index(&state, &value, place.local) =>
+                        proved.relative.push(site),
+                    _ => {}
+                }
+            }
+        }
+        if include_report_sites {
+            match &instruction.op {
+                Op::Binary { op, left, right, .. } if function.locals[*left].ty == ir::U64 => {
+                    let left_value = unsigned_value(&state, function, &eligible, *left);
+                    let right_value = unsigned_value(&state, function, &eligible, *right);
+                    if let Some(rhs) = right_value {
+                        record_right_operand(&state, &mut proved, site, *op, &rhs);
+                        if let Some(lhs) = left_value {
+                            let maximum = WORD.maximum;
+                            let lhs_max = interval(&state, &lhs).maximum;
+                            let rhs_max = interval(&state, &rhs).maximum;
+                            let safe = match op {
+                                BinaryOp::Add => lhs_max <= maximum - rhs_max
+                                    || bounded_successor(&state, &lhs, &rhs),
+                                BinaryOp::Sub => ordered_endpoints(&state, &rhs, &lhs),
+                                BinaryOp::Mul => rhs_max == 0i128 || lhs_max <= maximum / rhs_max,
+                                _ => false,
+                            };
+                            if safe { proved.arithmetic.push(site); }
+                        }
+                    }
+                }
+                Op::ViewRange { place, start, end, inclusive: false, mutable: false, .. }
+                    if deref(place) && eligible[place.local] && slice(program, function, place.local) => {
+                    if bounded_range(&state, function, &eligible, place.local, *start, *end) {
+                        proved.ranges.push(site);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The public proof query carries canonical lower guards. Report
+        // analysis can also track strict order and checked arithmetic.
+        if !include_report_sites {
+            if matches!(edges[site], Edge::Next) {
+                transfer(&mut state, program, function, &eligible, &instruction.op, false);
+            }
+            follow_lower_bound(&mut pending, site, edges[site], &instruction.op, state, &eligible, WORD);
+            continue;
+        }
+        match edges[site] {
+            Edge::Branch(alternative) => {
+                let Op::If { condition } = &instruction.op else { unreachable!() };
+                let guard = state.value(&Place::local(*condition)).cloned();
+                invalidate(&mut state, &eligible, &instruction.op);
+                let mut otherwise = state.clone();
+                if let Some(Value::Test(test)) = guard {
+                    (*test).assume(&mut state, true);
+                    (*test).assume(&mut otherwise, false);
+                }
+                forward(&mut pending, site, site + 1usize, state);
+                forward(&mut pending, site, alternative, otherwise);
+            }
+            Edge::Next => {
+                transfer(&mut state, program, function, &eligible, &instruction.op, true);
+                forward(&mut pending, site, site + 1usize, state);
+            }
+            Edge::Jump(target) => forward(&mut pending, site, target, state),
+            Edge::Reset(target) => forward(&mut pending, site, target, state.orders_within(&stable)),
+            Edge::Stop => {}
+        }
+    }
+    proved
+}

@@ -1,0 +1,147 @@
+//! Sealed interior-mutation storage. The library declares Cell, RefCell and
+//! their guards as ordinary structs. This module authenticates those exact
+//! declarations, selects their checked IR storage, and supplies the bodies of
+//! the library's private primitives. Everything else is ordinary source, and
+//! the independent checker validates every operation emitted here.
+use super::{Compiler, Instance, Result, a, err, ir};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Storage {
+    Cell,
+    RefCell,
+    Shared,
+    Exclusive,
+}
+
+/// Guards dereference to their payload wherever a reference or Box would.
+pub(super) fn guard_name(name: &str) -> bool {
+    matches!(storage(name), Some(Storage::Shared | Storage::Exclusive))
+}
+
+pub(super) fn storage(name: &str) -> Option<Storage> {
+    match name {
+        "$std::cell::Cell" => Some(Storage::Cell),
+        "$std::cell::RefCell" => Some(Storage::RefCell),
+        "$std::cell::Ref" => Some(Storage::Shared),
+        "$std::cell::RefMut" => Some(Storage::Exclusive),
+        _ => None,
+    }
+}
+
+impl Compiler<'_> {
+    /// The checked storage of one authenticated declaration and its fields.
+    pub(super) fn cell_kind(
+        &self,
+        storage: Storage,
+        fields: &[ir::Field],
+        span: a::Span,
+    ) -> Result<ir::TypeKind> {
+        if fields.len() != 1usize {
+            return Err(err(span, "E_TYPE", "cell storage requires its one-field library declaration"));
+        }
+        let field = fields[0usize].ty;
+        match storage {
+            Storage::Cell | Storage::RefCell => {
+                // A stored view could be replaced through any shared alias,
+                // which per-holder provenance cannot follow.
+                if self.has_view(field) {
+                    return Err(err(
+                        span,
+                        "E_BORROW",
+                        "views cannot be stored in a cell; help: store an owned value or an owner index, and keep views in locals or view structs",
+                    ));
+                }
+                Ok(if storage == Storage::Cell {
+                    ir::TypeKind::Cell { inner: field }
+                } else {
+                    ir::TypeKind::RefCell { inner: field }
+                })
+            }
+            Storage::Shared | Storage::Exclusive => {
+                let valid = match self.types[field].kind {
+                    ir::TypeKind::Ref { inner, mutable: false } => {
+                        matches!(self.types[inner].kind, ir::TypeKind::RefCell { .. })
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(err(span, "E_TYPE", "guard requires a shared reference to its RefCell"));
+                }
+                Ok(ir::TypeKind::Guard {
+                    reference: field,
+                    mutable: storage == Storage::Exclusive,
+                })
+            }
+        }
+    }
+
+    /// Referent of a reference, Box or guard: what an explicit or member
+    /// dereference of a place of this type reaches.
+    pub(super) fn pointee(&self, ty: usize) -> Option<usize> {
+        match self.types[ty].kind {
+            ir::TypeKind::Ref { inner, .. } | ir::TypeKind::Box { inner } => Some(inner),
+            ir::TypeKind::Guard { .. } => match ir::guard_target(&self.types, ty) {
+                Some((_, payload, _)) => Some(payload),
+                None => None,
+            },
+            _ => None,
+        }
+    }
+    /// Referent selected implicitly for methods and indexing: references and
+    /// guards, but not Box, which keeps its existing explicit rules.
+    pub(super) fn borrowed_pointee(&self, ty: usize) -> Option<usize> {
+        match self.types[ty].kind {
+            ir::TypeKind::Ref { inner, .. } => Some(inner),
+            ir::TypeKind::Guard { .. } => self.pointee(ty),
+            _ => None,
+        }
+    }
+
+    /// A sealed primitive's body is exactly the checked operation it names.
+    pub(super) fn library_primitive(&self, index: usize, instance: &Instance) -> Option<ir::Function> {
+        if !super::library_definition(self.source, instance.source) {
+            return None;
+        }
+        let source = &self.source.functions[instance.source];
+        let name = match super::qualified(&source.module, &source.name).as_str() {
+            "$std::cell::__velvalia_cell_new" | "$std::cell::__velvalia_refcell_new" => {
+                ir::IntrinsicOp::CellNew
+            }
+            "$std::cell::__velvalia_cell_into_inner"
+            | "$std::cell::__velvalia_refcell_into_inner" => ir::IntrinsicOp::CellIntoInner,
+            "$std::cell::__velvalia_cell_get" => ir::IntrinsicOp::CellGet,
+            "$std::arena::__velvalia_arena_incarnation" => ir::IntrinsicOp::ArenaIncarnation,
+            "$std::cell::__velvalia_cell_replace" => ir::IntrinsicOp::CellReplace,
+            "$std::cell::__velvalia_refcell_try_borrow" => ir::IntrinsicOp::RefCellTryBorrow,
+            "$std::cell::__velvalia_refcell_try_borrow_mut" => {
+                ir::IntrinsicOp::RefCellTryBorrowMut
+            }
+            _ => return None,
+        };
+        let mut function = self.functions[index].clone();
+        let dst = function.locals.len();
+        let result = function.result;
+        function.locals.push(ir::Local {
+            name: String::new(),
+            ty: result,
+            mutable: false,
+        });
+        let mut args = Vec::new();
+        for parameter in 0usize..function.params {
+            args.push(parameter);
+        }
+        function.body.push(ir::Instruction {
+            op: ir::Op::Intrinsic { dst, name, args },
+            file: None,
+            line: source.span.line,
+            column: source.span.column,
+        });
+        function.body.push(ir::Instruction {
+            op: ir::Op::Return { src: dst },
+            file: None,
+            line: source.span.line,
+            column: source.span.column,
+        });
+        Some(function)
+    }
+}

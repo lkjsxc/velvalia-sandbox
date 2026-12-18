@@ -1,0 +1,744 @@
+//! Token-tree expansion is an untrusted source producer. Captures retain syntax context.
+mod matcher;
+mod expand;
+pub(crate) mod imports;
+pub(crate) mod provenance;
+use super::{FormatOrigin, ImplementationMembers, Parser, Token, TokenKind, recovery_binding_name, identifier_name, identifier_source, lint_attribute};
+use crate::ast::*;
+use crate::diagnostics::{BlockedRegion, Recovery};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// State appended or materialized by a speculative syntax parse.
+pub(super) struct ParseCheckpoint {
+    inventory: MacroInventory,
+    expansions: usize,
+    writes: usize,
+    pattern_exports: usize,
+    no_std: usize,
+}
+
+// These arenas own inert syntax and provenance records. Removing a suffix
+// preserves the prefix storage and needs no forward destructor order.
+fn discard_suffix<T>(values: &mut Vec<T>, length: usize) {
+    while values.len() > length { values.pop(); }
+}
+
+impl ParseCheckpoint {
+    pub(super) fn new(program: &Program) -> Self {
+        Self { inventory: crate::ast::macros::inventory(program),
+            expansions: program.macro_expansions.len(), writes: program.macro_parse_writes.len(),
+            pattern_exports: program.pattern_exports.len(), no_std: program.no_std.len() }
+    }
+
+    pub(super) fn rollback(self, program: &mut Program) {
+        use crate::ast::macros::MacroParseWrite;
+        // Undo appends to existing provenance records before truncating the
+        // speculative arena suffix. Nested matcher probes share these writes.
+        while program.macro_parse_writes.len() > self.writes {
+            match program.macro_parse_writes.pop().unwrap() {
+                MacroParseWrite::CaptureExpression(id, prior) => {
+                    program.macro_captures[id].expression = prior;
+                    program.macro_captures[id].materializations.pop();
+                }
+                MacroParseWrite::CaptureType(id, prior) => {
+                    program.macro_captures[id].ty = prior;
+                    program.macro_captures[id].type_materializations.pop();
+                }
+                MacroParseWrite::CapturePattern(id, prior) => {
+                    program.macro_captures[id].pattern = prior;
+                    program.macro_captures[id].pattern_materializations.pop();
+                }
+                MacroParseWrite::OriginType(id) => { program.macro_expansions[id].types.pop(); }
+                MacroParseWrite::OriginExpression(id) => { program.macro_expansions[id].expressions.pop(); }
+                MacroParseWrite::OriginPattern(id) => { program.macro_expansions[id].patterns.pop(); }
+            }
+        }
+        discard_suffix(&mut program.pattern_exports, self.pattern_exports);
+        discard_suffix(&mut program.no_std, self.no_std);
+        let counts = self.inventory;
+        for id in counts.functions..program.functions.len() { program.function_patterns.remove(&id); }
+        for id in counts.types..program.types.len() {
+            program.impl_traits.remove(&id); program.constant_arguments.remove(&id);
+            program.value_argument_lists.remove(&id); program.array_length_spans.remove(&id); program.relaxed_bounds.remove(&id);
+            program.array_length_constants.remove(&id);
+        }
+        for id in counts.patterns..program.patterns.len() { program.macro_pattern_bindings.remove(&id); }
+        for id in counts.scopes..program.scopes.len() { program.macro_use_modules.remove(&id); }
+        discard_suffix(&mut program.types, counts.types);
+        discard_suffix(&mut program.exprs, counts.exprs);
+        discard_suffix(&mut program.patterns, counts.patterns);
+        discard_suffix(&mut program.blocks, counts.blocks);
+        discard_suffix(&mut program.functions, counts.functions);
+        discard_suffix(&mut program.structs, counts.structs);
+        discard_suffix(&mut program.enums, counts.enums);
+        discard_suffix(&mut program.traits, counts.traits);
+        discard_suffix(&mut program.impls, counts.impls);
+        discard_suffix(&mut program.uses, counts.uses);
+        discard_suffix(&mut program.modules, counts.modules);
+        discard_suffix(&mut program.aliases, counts.aliases);
+        discard_suffix(&mut program.constants, counts.constants);
+        discard_suffix(&mut program.scopes, counts.scopes);
+        discard_suffix(&mut program.attrs, counts.attrs);
+        discard_suffix(&mut program.macro_definitions, counts.macro_definitions);
+        discard_suffix(&mut program.macro_identifier_uses, counts.identifier_uses);
+        discard_suffix(&mut program.macro_invocations, counts.macro_invocations);
+        discard_suffix(&mut program.macro_captures, counts.macro_captures);
+        discard_suffix(&mut program.macro_expansions, self.expansions);
+    }
+}
+
+fn error(span: Span, code: &str, message: &str) -> Diagnostic {
+    Diagnostic::new(span, code, message)
+}
+fn opening(text: &str) -> bool { text == "(" || text == "[" || text == "{" }
+fn closing(text: &str) -> bool { text == ")" || text == "]" || text == "}" }
+pub(crate) fn builtin_macro(name: &str) -> bool {
+    matches!(name, "assert" | "assert_eq" | "assert_ne" | "panic" | "vec" | "format" | "format_args" | "concat"
+        | "write" | "writeln" | "matches" | "cfg" | "unreachable" | "debug_assert" | "debug_assert_eq"
+        | "debug_assert_ne" | "include_str" | "include_bytes" | "module_path" | "file" | "line" | "print" | "println" | "eprint" | "eprintln")
+}
+fn partner(text: &str) -> String {
+    match text { "(" => ")".to_string(), "[" => "]".to_string(), "{" => "}".to_string(), _ => String::new() }
+}
+const BLOCK_FRAGMENT: u8 = 10u8;
+const PATTERN_FRAGMENT: u8 = 11u8;
+const PATH_FRAGMENT: u8 = 12u8;
+const LITERAL_FRAGMENT: u8 = 13u8;
+
+fn token_kind(kind: &TokenKind) -> u8 {
+    match kind {
+        TokenKind::Ident => 0u8, TokenKind::Number => 1u8, TokenKind::String => 2u8,
+        TokenKind::Char => 3u8, TokenKind::Bytes => 4u8, TokenKind::Lifetime => 5u8,
+        TokenKind::Symbol => 6u8, TokenKind::End => 7u8, TokenKind::Expression(_) => 8u8,
+        TokenKind::Type(_) => 9u8, TokenKind::Block(_) => BLOCK_FRAGMENT,
+        TokenKind::Pattern(_) => PATTERN_FRAGMENT, TokenKind::Path(_) => PATH_FRAGMENT,
+        TokenKind::Literal(_) => LITERAL_FRAGMENT,
+    }
+}
+fn capture_token(token: &Token) -> MacroToken {
+    MacroToken { kind: token_kind(&token.kind), text: token.text.clone(), literal_spelling: token.literal_spelling.clone(), span: token.span,
+        origin: token.origin, context: token.context,
+        capture: match token.kind { TokenKind::Expression(id) | TokenKind::Type(id) | TokenKind::Block(id)
+            | TokenKind::Pattern(id) | TokenKind::Path(id) | TokenKind::Literal(id) => Some(id), _ => None } }
+}
+pub(super) fn restore_token(token: MacroToken) -> Token {
+    let kind = match token.kind {
+        0u8 => TokenKind::Ident, 1u8 => TokenKind::Number, 2u8 => TokenKind::String,
+        3u8 => TokenKind::Char, 4u8 => TokenKind::Bytes, 5u8 => TokenKind::Lifetime,
+        6u8 => TokenKind::Symbol, 8u8 => TokenKind::Expression(token.capture.unwrap()),
+        9u8 => TokenKind::Type(token.capture.unwrap()),
+        kind if kind == BLOCK_FRAGMENT => TokenKind::Block(token.capture.unwrap()),
+        kind if kind == PATTERN_FRAGMENT => TokenKind::Pattern(token.capture.unwrap()),
+        kind if kind == PATH_FRAGMENT => TokenKind::Path(token.capture.unwrap()),
+        kind if kind == LITERAL_FRAGMENT => TokenKind::Literal(token.capture.unwrap()),
+        _ => TokenKind::End,
+    };
+    Token { kind, text: token.text, literal_spelling: token.literal_spelling, span: token.span, origin: token.origin, context: token.context }
+}
+fn symbol(token: &MacroToken, text: &str) -> bool { token.kind == 6u8 && token.text == text }
+fn group_end(tokens: &[MacroToken], start: usize) -> Result<usize, Diagnostic> {
+    if start >= tokens.len() || tokens[start].kind != 6u8 || !opening(&tokens[start].text) {
+        return Err(error(tokens.get(start).map(|token| token.span).unwrap_or(Span::default()),
+            "E_MACRO_RULE", "expected a delimited token tree"));
+    }
+    let mut stack = vec![partner(&tokens[start].text).to_string()];
+    let mut at = start + 1usize;
+    while at < tokens.len() {
+        if tokens[at].kind == 6u8 {
+            if opening(&tokens[at].text) { stack.push(partner(&tokens[at].text).to_string()); }
+            else if closing(&tokens[at].text) {
+                if stack.last().unwrap() != &tokens[at].text {
+                    return Err(error(tokens[at].span, "E_MACRO_RULE", "mismatched token-tree delimiter"));
+                }
+                stack.pop();
+                if stack.is_empty() { return Ok(at); }
+            }
+        }
+        at += 1usize;
+    }
+    Err(error(tokens[start].span, "E_MACRO_RULE", "unclosed token-tree delimiter"))
+}
+impl Parser {
+    /// Presentation uses the expansion destination, never a token's lookup context.
+    /// Internal crate roots remain unchanged for resolution and exact origin replay.
+    pub(super) fn module_path_value(&self, span: Span) -> Result<String, Diagnostic> {
+        let scope = self.program.scopes.get(self.scope)
+            .ok_or_else(|| error(span, "E_PARSE", "module_path! has no destination module"))?;
+        let root = self.program.scopes.get(scope.crate_root)
+            .ok_or_else(|| error(span, "E_PARSE", "module_path! has no destination crate"))?;
+        let name = if let Some(provider) = self.program.macro_providers.iter()
+            .find(|provider| provider.root == Some(scope.crate_root)) {
+            provider.input.name.clone()
+        } else if root.path == "$std" {
+            "std".to_string()
+        } else {
+            let file = if let Some(loaded) = self.program.loaded_modules.iter()
+                .find(|loaded| loaded.scope == scope.crate_root) { loaded.file }
+            else { self.program.files.iter().position(|file| file.crate_root == scope.crate_root)
+                .ok_or_else(|| error(span, "E_PARSE", "module_path! has no crate source"))? };
+            let file = self.program.files.get(file)
+                .ok_or_else(|| error(span, "E_PARSE", "module_path! crate source is absent"))?;
+            let path = file.path.as_str();
+            if path == "<source>" { "source".to_string() } else {
+                let base = match path.rfind('/') { Some(at) => &path[at + 1usize..], None => path };
+                let stem = match base.rfind('.') { Some(at) => &base[..at], None => base };
+                stem.replace("-", "_")
+            }
+        };
+        let relative = if root.path.is_empty() { scope.path.as_str() }
+            else if scope.path == root.path { "" }
+            else {
+                let prefix = format!("{}::", root.path);
+                if !scope.path.starts_with(&prefix) {
+                    return Err(error(span, "E_PARSE", "module_path! destination is outside its crate"));
+                }
+                &scope.path[prefix.len()..]
+            };
+        Ok(if relative.is_empty() { name } else { format!("{name}::{relative}") })
+    }
+    pub(super) fn macro_provider_declaration(&mut self, attrs: &[Attribute], public: &Visibility)
+        -> Result<bool, Diagnostic> {
+        if !self.tokens.get(self.at + 1usize).is_some_and(|token| token.text == "crate") {
+            return Ok(false);
+        }
+        let name = match self.tokens.get(self.at + 2usize) {
+            Some(token) => identifier_name(&token.text).to_string(),
+            None => return Ok(false),
+        };
+        let alias = if self.tokens.get(self.at + 3usize).is_some_and(|token| token.text == "as") {
+            self.tokens.get(self.at + 4usize).map(|token: &Token| -> String { identifier_name(&token.text).to_string() })
+                .unwrap_or(String::new())
+        } else { name.clone() };
+        let root = self.program.scopes[self.scope].crate_root;
+        let owner = self.program.macro_providers.iter().position(|provider| provider.root == Some(root));
+        let mut index = None;
+        if root == 0usize {
+            for at in 0usize..self.program.macro_providers.len() {
+                if self.program.macro_providers[at].input.alias == alias { index = Some(at); break; }
+            }
+            if index.is_none() {
+                for at in 0usize..self.program.macro_providers.len() {
+                    let input = &self.program.macro_providers[at].input;
+                    if input.name == name || input.alias == name { index = Some(at); break; }
+                }
+            }
+        } else if let Some(owner) = owner {
+            let dependencies = &self.program.macro_providers[owner].input.dependencies;
+            for at in 0usize..dependencies.len() {
+                if dependencies[at].alias == alias { index = Some(at); break; }
+            }
+            if index.is_none() {
+                for at in 0usize..dependencies.len() {
+                    if dependencies[at].name == name || dependencies[at].alias == name { index = Some(at); break; }
+                }
+            }
+        }
+        let Some(index) = index else { return Ok(false); };
+        let result = self.selected_macro_provider_declaration(owner, index, attrs, public);
+        if result.is_err() && !self.fragment {
+            if let Some(owner) = owner {
+                self.program.macro_providers[owner].dependency_declarations[index].failed = true;
+            } else { self.program.macro_providers[index].declaration_failed = true; }
+        }
+        result
+    }
+
+    fn selected_macro_provider_declaration(&mut self, owner: Option<usize>, index: usize,
+        attrs: &[Attribute], public: &Visibility) -> Result<bool, Diagnostic> {
+        let span = self.token().span;
+        if self.fragment || self.scope != self.program.scopes[self.scope].crate_root
+            || !matches!(public, Visibility::Private)
+            || attrs.iter().any(|attribute| attribute.name == "macro_use" && !attribute.args.is_empty()) {
+            return Err(error(span, "E_MACRO_PROVIDER", "expected an authored private crate-root extern crate declaration"));
+        }
+        self.expect("extern")?;
+        self.expect("crate")?;
+        let name = self.ident()?;
+        let alias = if self.take("as") { self.ident()? } else { name.clone() };
+        let (selected_name, selected_alias, declaration) = if let Some(owner) = owner {
+            let provider = &self.program.macro_providers[owner];
+            let dependency = &provider.input.dependencies[index];
+            (dependency.name.clone(), dependency.alias.clone(), provider.dependency_declarations[index].span)
+        } else {
+            let provider = &self.program.macro_providers[index];
+            (provider.input.name.clone(), provider.input.alias.clone(), provider.declaration)
+        };
+        // The selected edge authenticates both the crate identity and its owner-visible alias.
+        // Rust's corresponding --extern key is the authored source name.
+        if name != selected_name && name != selected_alias {
+            return Err(error(span, "E_MACRO_PROVIDER", "extern crate name differs from the selected macro provider identity"));
+        }
+        if selected_alias != alias {
+            return Err(error(span, "E_MACRO_PROVIDER", "extern crate alias differs from the selected macro provider alias"));
+        }
+        if declaration.is_some() {
+            return Err(error(span, "E_MACRO_PROVIDER", "duplicate macro provider declaration"));
+        }
+        self.expect(";")?;
+        let declaration = self.finish_span(span);
+        let macro_use = attrs.iter().any(|attribute| attribute.name == "macro_use");
+        if let Some(owner) = owner {
+            let state = &mut self.program.macro_providers[owner].dependency_declarations[index];
+            state.span = Some(declaration);
+            state.macro_use = macro_use;
+        } else {
+            let provider = &mut self.program.macro_providers[index];
+            provider.declaration = Some(declaration);
+            provider.macro_use = macro_use;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn macro_statement_ahead(&self) -> Result<Option<(bool, bool)>, Diagnostic> {
+        if !self.macro_item_ahead() { return Ok(None); }
+        let mut at = self.at;
+        let mut name = String::new();
+        while at < self.tokens.len() && self.tokens[at].text != "!" {
+            name.push_str(identifier_name(&self.tokens[at].text)); at += 1usize;
+        }
+        if (name == "macro_rules" && self.tokens[self.at].text == "macro_rules") || builtin_macro(&name) {
+            return Ok(None);
+        }
+        at += 1usize;
+        if at >= self.tokens.len() || !opening(&self.tokens[at].text) { return Ok(None); }
+        let braces = self.tokens[at].text == "{";
+        let mut stack = vec![partner(&self.tokens[at].text)];
+        at += 1usize;
+        while at < self.tokens.len() && self.tokens[at].kind != TokenKind::End {
+            let token = &self.tokens[at];
+            if token.kind == TokenKind::Symbol {
+                if opening(&token.text) { stack.push(partner(&token.text)); }
+                else if closing(&token.text) {
+                    if stack.last() != Some(&token.text) { return Err(error(token.span, "E_MACRO_RULE", "mismatched token-tree delimiter")); }
+                    stack.pop();
+                    if stack.is_empty() {
+                        let Some(next) = self.tokens.get(at + 1usize) else { return Ok(None); };
+                        let semicolon = next.kind == TokenKind::Symbol && next.text == ";";
+                        if semicolon || next.kind == TokenKind::End || (braces && next.text != "." && next.text != "?") {
+                            return Ok(Some((semicolon, braces)));
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+            at += 1usize;
+        }
+        Ok(None)
+    }
+    fn record_macro_identifiers(&mut self) {
+        if self.probing { return; }
+        for at in 0usize..self.at {
+            let token = &self.tokens[at];
+            if token.kind == TokenKind::Ident && token.context == 0usize && token.span == token.origin
+                && !self.macro_carriers.iter().any(|(start, end)| *start <= at && at < *end) {
+                self.program.macro_identifier_uses.push(token.origin);
+            }
+        }
+    }
+    pub(super) fn macro_item_ahead(&self) -> bool {
+        let mut at = self.at;
+        if self.tokens[at].kind == TokenKind::Symbol && self.tokens[at].text == "::" { at += 1usize; }
+        if self.tokens[at].kind != TokenKind::Ident { return false; }
+        loop {
+            at += 1usize;
+            if self.tokens[at].kind != TokenKind::Symbol { return false; }
+            if self.tokens[at].text == "!" { return true; }
+            if self.tokens[at].text != "::" { return false; }
+            at += 1usize;
+            if self.tokens[at].kind != TokenKind::Ident { return false; }
+        }
+    }
+    pub(super) fn macro_terminator(&mut self, braces: bool) -> Result<(), Diagnostic> {
+        if self.token().kind == TokenKind::Symbol && self.take(";") { return Ok(()); }
+        if braces { return Ok(()); }
+        Err(self.err("parenthesized or bracketed macro items require a semicolon"))
+    }
+    pub(super) fn item_macro_invocation(&mut self, attrs: &[Attribute], public: Visibility,
+        position: MacroPosition) -> Result<usize, Diagnostic> {
+        let span = self.token().span;
+        if public != Visibility::Private {
+            return Err(error(span, "E_MACRO_RULE", "macro item visibility belongs to the expanded declarations"));
+        }
+        if attrs.iter().any(|attribute| !lint_attribute(&attribute.name)
+            && !matches!(attribute.name.as_str(), "cfg" | "rustfmt::skip")) {
+            return Err(error(span, "E_UNSUPPORTED_MACRO", "attributes on declarative macro invocations are not supported"));
+        }
+        let path = self.value_path()?;
+        let name_span = self.tokens[self.at - 1usize].span;
+        self.expect("!")?;
+        let braces = self.is("{");
+        let invocation = self.macro_invocation(path.name, span, name_span, position)?;
+        // In an associated item list a braced invocation is already complete.
+        if position != MacroPosition::ImplMember || !braces {
+            if let Err(problem) = self.macro_terminator(braces) {
+                if position == MacroPosition::ImplMember { self.program.macro_invocations.pop(); }
+                return Err(problem);
+            }
+        }
+        if position == MacroPosition::ImplMember {
+            self.program.macro_invocations[invocation].span = self.finish_span(span);
+        }
+        Ok(invocation)
+    }
+    fn expanded_implementation_members(&mut self, constant_owner: Option<TypeId>, trait_impl: bool)
+        -> Result<ImplementationMembers, Diagnostic> {
+        let mut members = ImplementationMembers::default();
+        while self.token().kind != TokenKind::End {
+            if let Some(member) = self.implementation_member(constant_owner, trait_impl, true)? { members.push(member); }
+        }
+        Ok(members)
+    }
+    fn macro_tree(&mut self) -> Result<Vec<MacroToken>, Diagnostic> {
+        if self.token().kind != TokenKind::Symbol || !opening(&self.token().text) { return Err(self.err("expected macro delimiter")); }
+        let start = self.token().span;
+        let carrier = self.at + 1usize;
+        let mut stack = vec![partner(&self.token().text).to_string()];
+        self.at += 1usize;
+        let mut tokens = Vec::new();
+        while self.tokens[self.at].kind != TokenKind::End {
+            let token = self.tokens[self.at].clone();
+            if token.kind == TokenKind::Symbol {
+                if opening(&token.text) { stack.push(partner(&token.text)); }
+                else if closing(&token.text) {
+                    if stack.last().unwrap() != &token.text {
+                        return Err(error(token.span, "E_MACRO_RULE", "mismatched token-tree delimiter"));
+                    }
+                    stack.pop();
+                    if stack.is_empty() { self.macro_carriers.push((carrier, self.at)); self.at += 1usize; return Ok(tokens); }
+                }
+            }
+            tokens.push(capture_token(&token));
+            self.at += 1usize;
+        }
+        Err(error(start, "E_MACRO_RULE", "unclosed macro token tree"))
+    }
+    pub(super) fn generated_macro_position(&self, offset: usize) -> Option<(usize, usize)> {
+        if self.macro_scope.is_some() { return None; }
+        self.expansion.map(|expansion| (expansion, offset))
+    }
+    pub(super) fn macro_definition(&mut self, attrs: &[Attribute], public: &Visibility) -> Result<(), Diagnostic> {
+        let span = self.token().span;
+        let generated_at = self.generated_macro_position(self.at);
+        if self.fragment && (self.block.is_some() || generated_at.is_none()) {
+            return Err(error(span, "E_UNSUPPORTED_MACRO", "generated macro definitions require module item position"));
+        }
+        if !matches!(public, Visibility::Private) {
+            return Err(error(span, "E_MACRO_RULE", "macro_rules visibility uses macro_export"));
+        }
+        self.expect("macro_rules")?;
+        if self.token().kind != TokenKind::Symbol { return Err(self.err("expected ! after macro_rules")); }
+        self.expect("!")?;
+        let name_span = self.token().span;
+        let name = self.ident()?;
+        if builtin_macro(&name) {
+            return Err(error(name_span, "E_UNSUPPORTED_MACRO", "built-in macro names are reserved"));
+        }
+        for attribute in attrs {
+            if !lint_attribute(&attribute.name)
+                && !matches!(attribute.name.as_str(), "macro_export" | "cfg" | "doc" | "deprecated" | "rustfmt::skip") {
+                return Err(error(attribute.span, "E_UNSUPPORTED_MACRO", "unsupported attribute on macro definition"));
+            }
+            if attribute.name == "macro_export" && !attribute.args.is_empty()
+                && (attribute.args.len() != 1usize || attribute.args[0] != "local_inner_macros") {
+                return Err(error(attribute.span, "E_MACRO_RULE", "macro_export only accepts local_inner_macros"));
+            }
+        }
+        let braces = self.is("{");
+        let body = self.macro_tree()?;
+        self.macro_terminator(braces)?;
+        let exported = attrs.iter().any(|attribute| attribute.name == "macro_export");
+        if generated_at.is_some() && exported {
+            return Err(error(name_span, "E_UNSUPPORTED_MACRO", "generated macro exports are not supported"));
+        }
+        if generated_at.is_some() && body.iter().any(|token| token.capture.is_some()) {
+            return Err(error(name_span, "E_UNSUPPORTED_MACRO",
+                "a generated macro definition requires transparent outer captures"));
+        }
+        let local_inner = attrs.iter().any(|attribute| attribute.name == "macro_export"
+            && attribute.args.iter().any(|argument| argument == "local_inner_macros"));
+        self.program.macro_definitions.push(MacroDefinition { name, scope: self.scope,
+            span: self.finish_span(span), name_span, body, exported, local_inner, generated_at });
+        Ok(())
+    }
+    pub(super) fn macro_invocation(&mut self, name: String, span: Span, name_span: Span, position: MacroPosition)
+        -> Result<usize, Diagnostic> {
+        let output_offset = self.generated_macro_position(self.at).map(|(_, offset)| offset);
+        let tokens = self.macro_tree()?;
+        let id = self.program.macro_invocations.len();
+        self.program.macro_invocations.push(MacroInvocation { name,
+            scope: self.macro_scope.unwrap_or(self.scope), destination: self.scope, block: self.block,
+            span: self.finish_span(span), name_span, tokens, self_context: self.self_context,
+            parent: self.expansion, output_offset, position });
+        Ok(id)
+    }
+}
+fn parser(program: &mut Program, tokens: &[MacroToken], invocation: &MacroInvocation,
+    expansion: Option<usize>) -> Parser {
+    let mut restored = Vec::new();
+    for token in tokens { restored.push(restore_token(token.clone())); }
+    let span = tokens.last().map(|token| token.span).unwrap_or(invocation.span);
+    restored.push(Token { kind: TokenKind::End, text: String::new(), literal_spelling: String::new(), span, origin: span, context: 0usize });
+    Parser { tokens: restored, documentation: BTreeMap::new(), at: 0usize, module: program.scopes[invocation.destination].path.clone(),
+        scope: invocation.destination, block: invocation.block, macro_scope: None, program: std::mem::replace(program, Program::default()),
+        diagnostics: Vec::new(), blocked: Vec::<BlockedRegion>::new(), recovery: Vec::new(), qualified_recovery: Vec::new(), diagnostic_keys: BTreeSet::new(),
+        self_context: invocation.self_context, expansion, probing: false, fragment: true, macro_carriers: Vec::new(), edit_statement_spans: None,
+        declaration_probe: false, member_refusals: Vec::new() }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParsedFragment { Expression, Type, Block, Pattern, PatternParam, Path, Literal }
+
+fn fragment_mode(program: &mut Program, tokens: &[MacroToken], invocation: &MacroInvocation,
+    expansion: Option<usize>, fragment: ParsedFragment, complete: bool, probing: bool,
+    macro_scope: Option<ModuleId>) -> Result<(usize, usize, Option<MacroToken>), Diagnostic> {
+    let mut parser = parser(program, tokens, invocation, expansion);
+    parser.probing = probing;
+    parser.macro_scope = macro_scope;
+    let span = parser.token().span;
+    let mut result = match fragment {
+        ParsedFragment::Expression => parser.expr(true),
+        ParsedFragment::Type => parser.ty(),
+        ParsedFragment::Pattern => parser.pattern(),
+        ParsedFragment::PatternParam => parser.pattern_atom(),
+        ParsedFragment::Path => parser.macro_path_fragment(),
+        ParsedFragment::Literal => parser.macro_literal_fragment(),
+        ParsedFragment::Block => parser.block().map(|block| {
+            let span = parser.program.blocks[block].span;
+            parser.add_expr(Expr::Block(block), span)
+        }),
+    };
+    let inferred = match &result { Ok(id) => *id == 0usize, Err(_) => false };
+    if fragment == ParsedFragment::Type && inferred {
+        result = Ok(parser.add_type(Type::Infer, span));
+    }
+    if let Some(diagnostic) = parser.diagnostics.first().cloned() { result = Err(diagnostic); }
+    if result.is_ok() && complete && parser.token().kind != TokenKind::End {
+        result = Err(error(parser.token().span, "E_MACRO_EXPANSION",
+            match fragment {
+                ParsedFragment::Type => "macro capture must be one complete type",
+                ParsedFragment::Pattern | ParsedFragment::PatternParam => "macro expansion must be one complete pattern",
+                ParsedFragment::Path => "macro capture must be one complete path",
+                ParsedFragment::Literal => "macro capture must be one complete literal",
+                ParsedFragment::Block => "macro capture must be one complete block",
+                ParsedFragment::Expression => "statement-list expansion needs statement position; help: use a brace call, a semicolon after the call, or a block template",
+            }));
+    }
+    let consumed = parser.at;
+    let remainder = if consumed < tokens.len() && parser.token().text != tokens[consumed].text {
+        Some(capture_token(parser.token()))
+    } else { None };
+    if result.is_ok() { parser.record_macro_identifiers(); }
+    *program = parser.program;
+    result.map(|id| (id, consumed, remainder))
+}
+fn expression(program: &mut Program, tokens: &[MacroToken], invocation: &MacroInvocation,
+    expansion: Option<usize>, complete: bool) -> Result<(ExprId, usize), Diagnostic> {
+    if tokens.is_empty() { return Err(error(invocation.span, "E_MACRO_EXPANSION", "empty expansion in expression position")); }
+    if tokens.first().is_some_and(|token| token.kind == 0u8 && matches!(token.text.as_str(), "let" | "use" | "fn" | "struct" | "enum" | "type")) {
+        return Err(error(invocation.span, "E_MACRO_EXPANSION", "statement-list expansion needs statement position; help: use a brace call, a semicolon after the call, or a block template"));
+    }
+    fragment_mode(program, tokens, invocation, expansion, ParsedFragment::Expression, complete, false, None)
+        .map(|(id, consumed, _)| (id, consumed))
+}
+fn pattern(program: &mut Program, tokens: &[MacroToken], invocation: &MacroInvocation,
+    expansion: usize) -> Result<PatternId, Diagnostic> {
+    if tokens.is_empty() { return Err(error(invocation.span, "E_MACRO_EXPANSION", "empty expansion in pattern position")); }
+    fragment_mode(program, tokens, invocation, Some(expansion), ParsedFragment::Pattern, true, false, None)
+        .map(|(id, _, _)| id)
+}
+fn probe_fragment(program: &mut Program, tokens: &[MacroToken], invocation: &MacroInvocation, fragment: ParsedFragment)
+    -> Result<(usize, usize, Option<MacroToken>), Diagnostic> {
+    fragment_mode(program, tokens, invocation, invocation.parent, fragment, false, true, None)
+}
+impl Parser {
+    pub(super) fn macro_type_materialization(&self, id: TypeId) -> bool {
+        self.program.macro_captures.iter().any(|capture| capture.type_materializations.contains(&id))
+    }
+    fn macro_capture(&mut self, id: usize, fragment: ParsedFragment) -> Result<usize, Diagnostic> {
+        let tokens = self.program.macro_captures[id].tokens.clone();
+        let scope = self.program.macro_captures[id].scope;
+        let span = self.program.macro_captures[id].span;
+        let parent = self.program.macro_captures[id].parent;
+        let invocation = MacroInvocation { name: "$capture".to_string(), scope,
+            destination: self.scope, block: self.block, span, name_span: span, tokens: Vec::new(),
+            self_context: self.self_context, parent, output_offset: None, position: MacroPosition::Expression };
+        let (node, _, _) = fragment_mode(&mut self.program, &tokens, &invocation,
+            parent, fragment, true, self.probing, Some(scope))?;
+        if fragment == ParsedFragment::Type {
+            let prior = self.program.macro_captures[id].ty;
+            self.program.macro_parse_writes.push(crate::ast::macros::MacroParseWrite::CaptureType(id, prior));
+            let capture = &mut self.program.macro_captures[id];
+            if capture.ty.is_none() { capture.ty = Some(node); }
+            capture.type_materializations.push(node);
+        } else if matches!(fragment, ParsedFragment::Pattern | ParsedFragment::PatternParam) {
+            let prior = self.program.macro_captures[id].pattern;
+            self.program.macro_parse_writes.push(crate::ast::macros::MacroParseWrite::CapturePattern(id, prior));
+            let capture = &mut self.program.macro_captures[id];
+            if capture.pattern.is_none() { capture.pattern = Some(node); }
+            capture.pattern_materializations.push(node);
+        } else {
+            let prior = self.program.macro_captures[id].expression;
+            self.program.macro_parse_writes.push(crate::ast::macros::MacroParseWrite::CaptureExpression(id, prior));
+            let capture = &mut self.program.macro_captures[id];
+            if capture.expression.is_none() { capture.expression = Some(node); }
+            capture.materializations.push(node);
+        }
+        Ok(node)
+    }
+    // Recover the literal token's context through opaque expression captures.
+    // Macro-produced strings have no implicit captures, matching Rust's format contract.
+    pub(super) fn literal_origin(&self, character: bool) -> FormatOrigin {
+        let token = self.token();
+        if matches!(token.kind, TokenKind::String) || character && matches!(token.kind, TokenKind::Char) { return FormatOrigin::Literal(token.context); }
+        if matches!(token.kind, TokenKind::Ident) && matches!(identifier_name(&token.text), "concat" | "module_path" | "file") { return FormatOrigin::Expansion; }
+        let mut id = match &token.kind { TokenKind::Expression(id) => *id, _ => return FormatOrigin::Other };
+        for _ in 0usize..self.program.macro_captures.len() {
+            let Some(capture) = self.program.macro_captures.get(id) else { return FormatOrigin::Other; };
+            let Some(token) = capture.tokens.first() else { return FormatOrigin::Other; };
+            if token.kind == 2u8 || character && token.kind == 3u8 { return FormatOrigin::Literal(token.context); }
+            if token.kind == 0u8 && matches!(identifier_name(&token.text), "concat" | "module_path" | "file") { return FormatOrigin::Expansion; }
+            if token.kind != 8u8 { return FormatOrigin::Other; }
+            let Some(next) = token.capture else { return FormatOrigin::Other; }; id = next;
+        }
+        FormatOrigin::Other
+    }
+    pub(super) fn macro_capture_pattern(&mut self, id: usize) -> Result<PatternId, Diagnostic> {
+        self.macro_capture(id, ParsedFragment::Pattern)
+    }
+    pub(super) fn macro_capture_path(&mut self, id: usize) -> Result<Path, Diagnostic> {
+        let node = self.macro_capture(id, ParsedFragment::Path)?;
+        let Expr::Path(path) = &self.program.exprs[node].kind else { unreachable!() };
+        Ok(path.clone())
+    }
+    pub(super) fn macro_capture_literal(&mut self, id: usize) -> Result<ExprId, Diagnostic> {
+        self.macro_capture(id, ParsedFragment::Literal)
+    }
+    fn macro_path_fragment(&mut self) -> Result<ExprId, Diagnostic> {
+        let span = self.token().span;
+        let captured_path = self.token().kind.clone();
+        // A forwarded type can contain a path. Materialize it in the path
+        // arena so retiring the parsing wrapper cannot corrupt capture.ty.
+        if let TokenKind::Path(id) | TokenKind::Type(id) = captured_path {
+            self.at += 1usize;
+            return self.macro_capture(id, ParsedFragment::Path);
+        }
+        if self.token().kind == TokenKind::Ident && super::raw_identifier_keyword(&self.token().text) {
+            return Err(error(span, "E_PARSE", "expected a path identifier"));
+        }
+        let ty = self.ty()?;
+        let kind = self.program.types[ty].kind.clone();
+        let Type::Path(path) = kind else {
+            return Err(error(span, "E_MACRO_EXPANSION", "path fragment requires a path"));
+        };
+        // The outer node is only a parsing wrapper: a path chooses its namespace
+        // at the use site. Retain its arena identity for capture replay, without
+        // resolving value paths such as constants as types. Arguments and
+        // qualified receivers remain ordinary type nodes. Every capture use
+        // materializes fresh syntax, so this cannot rewrite another use's type.
+        self.program.types[ty].kind = Type::Infer;
+        Ok(self.add_finished_expr(Expr::Path(path), span))
+    }
+    fn macro_literal_fragment(&mut self) -> Result<ExprId, Diagnostic> {
+        let span = self.token().span;
+        let captured_literal = self.token().kind.clone();
+        if let TokenKind::Literal(id) = captured_literal {
+            self.at += 1usize;
+            return self.macro_capture(id, ParsedFragment::Literal);
+        }
+        let captured_expression = self.token().kind.clone();
+        if let TokenKind::Expression(id) = captured_expression {
+            self.at += 1usize;
+            let value = self.macro_capture_expression(id)?;
+            let literal = match &self.program.exprs[value].kind {
+                Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Char(_) | Expr::Bytes(_) => true,
+                Expr::Unary { op, value } => op == "-" && matches!(self.program.exprs[*value].kind,
+                    Expr::Int(_) | Expr::Float(_)),
+                _ => false,
+            };
+            if literal { return Ok(value); }
+            return Err(error(span, "E_MACRO_EXPANSION", "expression capture is not a literal"));
+        }
+        let negative = self.take("-");
+        let value = self.literal()?;
+        if negative && !matches!(self.program.exprs[value].kind, Expr::Int(_) | Expr::Float(_)) {
+            return Err(error(span, "E_MACRO_EXPANSION", "negation requires a numeric literal"));
+        }
+        if negative { Ok(self.add_finished_expr(Expr::Unary { op: "-".to_string(), value }, span)) }
+        else { Ok(value) }
+    }
+    pub(super) fn macro_capture_expression(&mut self, id: usize) -> Result<ExprId, Diagnostic> {
+        self.macro_capture(id, ParsedFragment::Expression)
+    }
+    pub(super) fn macro_capture_type(&mut self, id: usize) -> Result<TypeId, Diagnostic> {
+        self.macro_capture(id, ParsedFragment::Type)
+    }
+    pub(super) fn macro_capture_block_expression(&mut self, id: usize) -> Result<ExprId, Diagnostic> {
+        self.macro_capture(id, ParsedFragment::Block)
+    }
+    pub(super) fn macro_capture_block(&mut self, id: usize) -> Result<BlockId, Diagnostic> {
+        let expression = self.macro_capture_block_expression(id)?;
+        let Expr::Block(block) = self.program.exprs[expression].kind else { unreachable!() };
+        Ok(block)
+    }
+}
+fn items(program: &mut Program, tokens: &[MacroToken], invocation: &MacroInvocation,
+    expansion: usize) -> Result<Vec<Item>, Diagnostic> {
+    let first_function = program.functions.len();
+    let first_impl = program.impls.len();
+    let mut parser = parser(program, tokens, invocation, Some(expansion));
+    let result = parser.items(false);
+    let diagnostic = parser.diagnostics.first().cloned();
+    if result.is_ok() && diagnostic.is_none() { parser.record_macro_identifiers(); }
+    *program = parser.program;
+    if let Some(diagnostic) = diagnostic { return Err(diagnostic); }
+    let items = result?;
+    for id in first_function..program.functions.len() { program.macro_expansions[expansion].functions.push(id); }
+    for id in first_impl..program.impls.len() { program.macro_expansions[expansion].implementations.push(id); }
+    program.macro_expansions[expansion].items = items.clone();
+    Ok(items)
+}
+
+fn implementation_members(program: &mut Program, tokens: &[MacroToken], invocation: &MacroInvocation,
+    expansion: usize, constant_owner: Option<TypeId>, trait_impl: bool) -> Result<ImplementationMembers, Diagnostic> {
+    let first_function = program.functions.len();
+    let first_impl = program.impls.len();
+    let mut parser = parser(program, tokens, invocation, Some(expansion));
+    let result = parser.expanded_implementation_members(constant_owner, trait_impl);
+    let diagnostic = parser.diagnostics.first().cloned();
+    if result.is_ok() && diagnostic.is_none() { parser.record_macro_identifiers(); }
+    *program = parser.program;
+    if let Some(problem) = diagnostic { return Err(problem); }
+    let mut members = result?;
+    for index in 0usize..members.associated.len() {
+        members.associated[index].member_expansion = Some(expansion);
+    }
+    let origin = &mut program.macro_expansions[expansion];
+    for id in first_function..program.functions.len() { origin.functions.push(id); }
+    for id in first_impl..program.impls.len() { origin.implementations.push(id); }
+    for id in &members.methods { origin.items.push(Item::Function(*id)); }
+    for id in &members.constants { origin.items.push(Item::Constant(*id)); }
+    Ok(members)
+}
+
+fn statements(program: &mut Program, tokens: &[MacroToken], invocation: &MacroInvocation,
+    expansion: usize) -> Result<(Vec<Stmt>, Option<ExprId>), Diagnostic> {
+    let mut parser = parser(program, tokens, invocation, Some(expansion));
+    let result = parser.block_contents(true);
+    let diagnostic = parser.diagnostics.first().cloned();
+    if result.is_ok() && diagnostic.is_none() { parser.record_macro_identifiers(); }
+    *program = parser.program;
+    if let Some(problem) = diagnostic { return Err(problem); }
+    result
+}
+
+pub(crate) fn expand(program: &mut Program) -> Result<(), Diagnostic> { expand::run(program) }
+
+#[derive(Default)]
+pub(crate) struct ExpansionReport {
+    pub diagnostics: Vec<Diagnostic>,
+    pub blocked: Vec<BlockedRegion>,
+    pub recovery: Vec<Recovery>,
+    pub attempts: usize,
+}
+pub(crate) fn expand_report(program: &mut Program, recovery: Vec<Recovery>) -> ExpansionReport {
+    expand::report(program, ExpansionReport { recovery, ..ExpansionReport::default() })
+}

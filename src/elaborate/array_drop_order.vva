@@ -1,0 +1,271 @@
+//! Source-only ordering of partial fixed-array cleanup. Checked IR still owns
+//! initialization: every emitted conditional drop is independently validated.
+use super::{a, err, ir, Result};
+use ir::Op;
+use std::collections::BTreeMap;
+
+type Paths = BTreeMap<usize, Vec<Vec<ir::Projection>>>;
+
+fn predecessors(body: &[ir::Instruction], jumps: &[Option<usize>]) -> Vec<Vec<usize>> {
+    let mut incoming = vec![Vec::new(); body.len()];
+    let mut reachable = vec![false; body.len()];
+    let mut work = vec![0usize];
+    reachable[0] = true;
+    while let Some(at) = work.pop() {
+        let next = Some(at + 1);
+        let successors = match body[at].op {
+            Op::If { .. } => [next, jumps[at]],
+            Op::Else | Op::Break | Op::Continue | Op::BreakTo { .. } | Op::ContinueTo { .. } =>
+                [jumps[at], None],
+            Op::End => [jumps[at].or(next), None],
+            Op::Return { .. } | Op::Trap { .. } => [None, None],
+            _ => [next, None],
+        };
+        for edge in &successors[..] {
+            if let Some(target) = *edge {
+                if target >= body.len() { continue; }
+                incoming[target].push(at);
+                if !reachable[target] {
+                    reachable[target] = true;
+                    work.push(target);
+                }
+            }
+        }
+    }
+    incoming
+}
+
+fn mixed_moves(body: &[ir::Instruction], incoming: &[Vec<usize>], cleanup: usize, owner: usize) -> bool {
+    let mut work = incoming[cleanup].clone();
+    let mut seen = vec![false; body.len()];
+    let mut whole = false;
+    let mut partial = false;
+    while let Some(at) = work.pop() {
+        if seen[at] { continue; }
+        seen[at] = true;
+        match &body[at].op {
+            Op::Read { place, moving: true, .. } if place.local == owner => {
+                if place.projections.is_empty() {
+                    if partial { return true; }
+                    whole = true;
+                    continue;
+                }
+                if matches!(place.projections.first(), Some(ir::Projection::Field(_))) {
+                    if whole { return true; }
+                    partial = true;
+                }
+            }
+            Op::Assign { place, .. } | Op::Drop { place } | Op::DropIf { place }
+                if place.local == owner && place.projections.is_empty() => continue,
+            Op::Array { dst, .. } | Op::Read { dst, .. } | Op::Call { dst, .. }
+                | Op::Intrinsic { dst, .. } | Op::Invoke { dst, .. } | Op::DynCall { dst, .. }
+                if *dst == owner => continue,
+            _ => {}
+        }
+        for before in &incoming[at] { work.push(*before); }
+    }
+    false
+}
+
+pub(super) fn refuse_optional_drop(types: &[ir::Type], function: &ir::Function) -> Result<()> {
+    let mut cleanups = Vec::new();
+    for (at, instruction) in function.body.iter().enumerate() {
+        if let Op::DropIf { place } = &instruction.op {
+            if place.projections.is_empty()
+                && matches!(types[function.locals[place.local].ty].kind, ir::TypeKind::Array { .. })
+            {
+                // The builder emits old-value destruction immediately before
+                // a whole-owner assignment. That replacement begins a fresh
+                // owner generation and keeps its existing cleanup behavior.
+                if let Some(next) = function.body.get(at + 1) {
+                    if matches!(&next.op, Op::Assign { place: target, .. }
+                        if target.local == place.local && target.projections.is_empty())
+                    {
+                        continue;
+                    }
+                }
+                cleanups.push((at, place.local));
+            }
+        }
+    }
+    if cleanups.is_empty() { return Ok(()); }
+    // Follow the edges that reach each cleanup, including loop exits.
+    // Whole moves, replacement and earlier cleanup end an owner generation.
+    // The independent checker still handles malformed control flow.
+    let Some(jumps) = crate::interpreter::control_jumps(&function.body).ok() else { return Ok(()); };
+    let incoming = predecessors(&function.body, &jumps);
+    for (at, owner) in cleanups {
+        if mixed_moves(&function.body, &incoming, at, owner) {
+            let instruction = &function.body[at];
+            let span = a::Span {
+                file: instruction.file.unwrap_or(function.file),
+                line: instruction.line,
+                column: instruction.column,
+                ..a::Span::default()
+            };
+            return Err(err(span, "E_UNSUPPORTED",
+                "fixed array cleanup after both whole and partial moves on different paths is unsupported"));
+        }
+    }
+    Ok(())
+}
+
+struct Flow {
+    before: Paths,
+    first: Option<Paths>,
+    loop_body: bool,
+}
+
+fn join(into: &mut Paths, other: &Paths) {
+    for (owner, paths) in other {
+        if !into.contains_key(owner) { into.insert(*owner, Vec::new()); }
+        let recorded = into.get_mut(owner).unwrap();
+        for path in paths {
+            if !recorded.contains(path) { recorded.push(path.clone()); }
+        }
+    }
+}
+
+fn drop_if(template: &ir::Instruction, place: ir::Place, body: &mut Vec<ir::Instruction>) {
+    let mut instruction = template.clone();
+    instruction.op = ir::Op::DropIf { place };
+    body.push(instruction);
+}
+
+fn field(mut place: ir::Place, slot: usize) -> ir::Place {
+    place.projections.push(ir::Projection::Field(slot));
+    place
+}
+
+// rustc's partial-array MIR separates intact ranges at each possibly moved
+// element. The ranges and conditional elements are dropped right-to-left;
+// each intact range retains the ordinary left-to-right array drop order.
+// Descending into a partially moved array element applies the same partition.
+fn split_drop(
+    types: &[ir::Type],
+    ty: usize,
+    place: ir::Place,
+    moves: &[Vec<ir::Projection>],
+    template: &ir::Instruction,
+    body: &mut Vec<ir::Instruction>,
+) {
+    let (inner, len) = match types[ty].kind {
+        ir::TypeKind::Array { inner, len } => (inner, len),
+        _ => {
+            drop_if(template, place, body);
+            return;
+        }
+    };
+    let mut marked = vec![false; len];
+    for path in moves {
+        if let Some(ir::Projection::Field(slot)) = path.first() {
+            if *slot < len { marked[*slot] = true; }
+        }
+    }
+    if !marked.iter().any(|marked| *marked) {
+        drop_if(template, place, body);
+        return;
+    }
+    let mut end = len;
+    while end > 0 {
+        let mut chosen = None;
+        let mut position = end;
+        while position > 0 {
+            position -= 1;
+            if marked[position] {
+                chosen = Some(position);
+                break;
+            }
+        }
+        let Some(index) = chosen else {
+            for slot in 0..end { drop_if(template, field(place.clone(), slot), body); }
+            break;
+        };
+        for slot in index + 1..end {
+            drop_if(template, field(place.clone(), slot), body);
+        }
+        let mut suffixes = Vec::new();
+        for path in moves {
+            if let Some(ir::Projection::Field(slot)) = path.first() {
+                if *slot == index { suffixes.push(path[1..].to_vec()); }
+            }
+        }
+        // A whole-element move may leave that child absent on a branch. Do
+        // not descend through its potentially absent shell.
+        if suffixes.iter().any(|path: &Vec<ir::Projection>| path.is_empty()) {
+            drop_if(template, field(place.clone(), index), body);
+        } else {
+            split_drop(types, inner, field(place.clone(), index), &suffixes, template, body);
+        }
+        end = index;
+    }
+    // The old array remains a live, now-empty shell after element drops.
+    drop_if(template, place, body);
+}
+
+pub(super) fn lower(types: &[ir::Type], function: &mut ir::Function) {
+    // This is only a source-producer hint. Record projected moves reaching the
+    // current drop, not every move in the function: replacing an entire array
+    // resets its order boundary and must not reorder the previous array value.
+    // `if` joins unite possible paths; an `else` begins from its entry snapshot.
+    let mut paths = Paths::new();
+    let mut flow = Vec::new();
+    let previous = std::mem::replace(&mut function.body, Vec::new());
+    for instruction in previous {
+        match &instruction.op {
+            ir::Op::If { .. } | ir::Op::Loop => {
+                flow.push(Flow {
+                    before: paths.clone(),
+                    first: None,
+                    loop_body: matches!(instruction.op, ir::Op::Loop),
+                });
+            }
+            ir::Op::Else => {
+                if let Some(frame) = flow.last_mut() {
+                    frame.first = Some(paths.clone());
+                    paths = frame.before.clone();
+                }
+            }
+            ir::Op::End => {
+                if let Some(frame) = flow.pop() {
+                    if frame.loop_body {
+                        join(&mut paths, &frame.before);
+                    } else if let Some(first) = frame.first {
+                        join(&mut paths, &first);
+                    } else {
+                        join(&mut paths, &frame.before);
+                    }
+                }
+            }
+            ir::Op::Read { place, moving: true, .. } => {
+                if place.projections.is_empty() {
+                    paths.remove(&place.local);
+                } else if matches!(types[function.locals[place.local].ty].kind, ir::TypeKind::Array { .. }) {
+                    if !paths.contains_key(&place.local) { paths.insert(place.local, Vec::new()); }
+                    let recorded = paths.get_mut(&place.local).unwrap();
+                    if !recorded.contains(&place.projections) { recorded.push(place.projections.clone()); }
+                }
+            }
+            ir::Op::Assign { place, .. } if place.projections.is_empty() => {
+                paths.remove(&place.local);
+            }
+            ir::Op::Drop { place } | ir::Op::DropIf { place } if place.projections.is_empty() => {
+                if matches!(instruction.op, ir::Op::Drop { .. }) {
+                    // Take the owner paths out of the flow map before splitting;
+                    // neither the source checker nor lowering needs a borrowed
+                    // map entry across this mutation.
+                    if let Some(moves) = paths.remove(&place.local) {
+                        let ty = function.locals[place.local].ty;
+                        if matches!(types[ty].kind, ir::TypeKind::Array { .. }) {
+                            split_drop(types, ty, place.clone(), &moves, &instruction, &mut function.body);
+                            continue;
+                        }
+                    }
+                }
+                paths.remove(&place.local);
+            }
+            _ => {}
+        }
+        function.body.push(instruction);
+    }
+}

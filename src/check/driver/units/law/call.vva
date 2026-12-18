@@ -1,0 +1,86 @@
+//! Bind the operand of one checked call before replaying its classifier.
+use super::{error, link_binding, model, owner, selected, Records, Replay, Unit};
+use super::site::Site;
+use super::transition::{reachable_imports, scalar_result};
+use crate::{ir, store};
+use std::collections::BTreeSet;
+
+fn domain(unit: &Unit, id: usize) -> Option<u64> {
+    let f = &unit.program.functions[id];
+    if unit.imports[id].is_some() || f.params != 1usize || f.result != ir::BOOL { return None; }
+    let ir::TypeKind::Int { bits, signed: false } = unit.program.types[f.locals[0usize].ty].kind else { return None; };
+    if bits != 8u8 { return None; }
+    Some(1u64 << bits)
+}
+
+fn boolean(program: &ir::Program, input: u64, role: &str) -> Result<bool, String> {
+    let result = scalar_result(program, 0usize, input, role)?;
+    if result.len() != 1usize || result[0usize] > 1u64 {
+        return Err(error(&format!("{role} {input} did not return a Boolean")));
+    }
+    Ok(result[0usize] == 1u64)
+}
+
+pub(super) fn replay(claim: &str, entry: &str, root: &str, store: &mut store::Store,
+    records: &mut Records) -> Result<Replay, String> {
+    let words: Vec<String> = claim.split(' ').map(|word: &str| word.to_string()).collect();
+    if words.len() != 6usize || words.iter().any(|word| word.is_empty()) {
+        return Err(error("expected v1 MODEL at CALLER FILE:LINE:COLUMN CALLEE"));
+    }
+    let model_name = words[1usize].as_str();
+    let caller_name = words[3usize].as_str();
+    let expected = words[5usize].as_str();
+    let Some(site) = Site::read(&words[4usize]) else {
+        return Err(error("expected a source-root-relative FILE:LINE:COLUMN"));
+    };
+    let physical = site.physical(root);
+    let client = owner(entry);
+    let principal = owner(caller_name);
+    if owner(model_name) != client || principal == client || owner(expected) != principal {
+        return Err(site.refuse(&physical, "call law requires a client model and one distinct provider"));
+    }
+
+    let consumer = selected(store, records, client)?;
+    let entry_slot = consumer.function(entry)?;
+    let slot = consumer.function(caller_name)?;
+    let Some(binding) = consumer.imports[slot].clone() else {
+        return Err(site.refuse(&physical, "call law caller must be a selected entry import"));
+    };
+    if consumer.imports[entry_slot].is_some() || binding.unit.as_str() != principal || binding.name.as_str() != caller_name
+        || !reachable_imports(&consumer, entry_slot).contains(&slot) {
+        return Err(site.refuse(&physical, &format!("entry does not use selected import {caller_name}")));
+    }
+    link_binding(records, &binding)?;
+    let provider = selected(store, records, &binding.unit)?;
+    let caller = provider.function(&binding.name)?;
+    if provider.imports[caller].is_some() {
+        return Err(site.refuse(&physical, "caller is not a selected provider definition"));
+    }
+    let (instruction, callee) = site.select(&provider.program, caller, &physical)?;
+    let actual = &provider.program.functions[callee].name;
+    if actual.as_str() != expected || provider.imports[callee].is_some() {
+        return Err(site.refuse(&physical, &format!("call target differs: expected local {expected}, observed {actual}")));
+    }
+    let model_slot = consumer.function(model_name)?;
+    let Some(limit) = domain(&provider, callee) else {
+        return Err(site.refuse(&physical, "call target must have signature u8 -> bool"));
+    };
+    if domain(&consumer, model_slot) != Some(limit) {
+        return Err(site.refuse(&physical, "client model must be a local definition with signature u8 -> bool"));
+    }
+    let client_body = consumer.body_identity.clone();
+    let provider_body = provider.body_identity.clone();
+    let allowed_imports = BTreeSet::new();
+    let model = model::project(consumer, client, &[model_slot], &allowed_imports, store, records)?;
+    let target = model::project(provider, principal, &[callee], &allowed_imports, store, records)?;
+    for input in 0u64..limit {
+        let expected = boolean(model.program(), input, "client model input")?;
+        let observed = boolean(target.program(), input, "call target input")?;
+        if expected != observed {
+            return Err(site.refuse(&physical, &format!("call law at input {input} expected {expected}, observed {observed}")));
+        }
+    }
+    let certificate = format!("VELVALIA_UNIT_CALL_LAW entry={entry} import_slot={slot} caller={caller_name} caller_slot={caller} site={} instruction={instruction} callee={expected} callee_slot={callee} model={model_name} model_slot={model_slot} domain=u8 inputs={limit} client_body={client_body} provider_body={provider_body}\n",
+        words[4usize]);
+    Ok(Replay::Call { inputs: limit as usize, certificate })
+}

@@ -1,0 +1,308 @@
+//! Ring 0 leaf encodings for OVMF x64 on q35. Checked code never sees these addresses.
+use super::machine::Leaf;
+use super::platform::Platform;
+use crate::diagnostic::Span;
+use crate::x86::*;
+
+pub(super) const STATE_BYTES: usize = 8192;
+const IMAGE: i64 = 256;
+const BOOT_TABLE: i64 = 264;
+const FIRMWARE_SP: i64 = 272;
+const PHASE: i64 = 280;
+const TOKEN: i64 = 288;
+const CHECKED_SP: i64 = 296;
+const RESULT_PTR: i64 = 304;
+const MAP_PTR: i64 = 312;
+const MAP_SIZE: i64 = 320;
+const MAP_KEY: i64 = 328;
+const MAP_STRIDE: i64 = 336;
+const MAP_VERSION: i64 = 344;
+const IDTR: i64 = 352;
+const EVENT: i64 = 368;
+const FIRMWARE_FLAGS: i64 = 376;
+const IDT: i64 = 4096;
+const VECTOR: u64 = 0x20;
+
+const COM1: u64 = 0x3f8;
+
+pub(super) fn out(a: &mut Assembler, port: u64, byte: u64) {
+    a.immediate(D, port);
+    a.immediate(A, byte);
+    a.raw(&[0xee]); // out dx, al
+}
+
+pub(super) fn phase(a: &mut Assembler, state: u64, fail: usize) {
+    a.load(A, CONTEXT, PHASE);
+    a.immediate(R11, state);
+    a.compare(A, R11);
+    a.condition(5, fail);
+}
+
+pub(super) fn set_phase(a: &mut Assembler, state: u64) {
+    a.immediate(A, state);
+    a.store(CONTEXT, PHASE, A);
+}
+
+pub(super) fn token(a: &mut Assembler, address: u8, word: u64, fail: usize) {
+    a.load(A, address, 0);
+    a.immediate(R11, word);
+    a.compare(A, R11);
+    a.condition(5, fail);
+}
+
+pub(super) fn entry(a: &mut Assembler, stack: usize) {
+    // Save Microsoft x64 entry arguments and the firmware call stack.
+    a.raw(&[0x9c]); // pushfq
+    a.veneer_pop(R11);
+    a.raw(&[0xfa]); // cli before using the private checked stack
+    a.store(CONTEXT, FIRMWARE_FLAGS, R11);
+    a.store(CONTEXT, IMAGE, C);
+    a.load(A, D, 96); // EFI_SYSTEM_TABLE.BootServices
+    a.store(CONTEXT, BOOT_TABLE, A);
+    a.store(CONTEXT, FIRMWARE_SP, SP);
+    set_phase(a, 1);
+    a.store(CONTEXT, TOKEN, A);
+    a.lea(DI, CONTEXT, TOKEN);
+    a.veneer_stack(stack);
+}
+
+fn enter_firmware(a: &mut Assembler) {
+    // Call with 32 bytes of shadow space and one stack parameter slot.
+    a.store(CONTEXT, CHECKED_SP, SP);
+    a.veneer_load_sp(FIRMWARE_SP);
+    a.veneer_lea_sp(SP, -56);
+    a.load(R11, CONTEXT, FIRMWARE_FLAGS);
+    a.immediate(A, 1u64 << 9);
+    a.rr(0x21, R11, A, true);
+    let ready = a.label();
+    a.condition(4, ready);
+    a.raw(&[0xfb]); // sti on the firmware's stack if IF was set at entry
+    a.bind(ready);
+}
+
+fn leave_firmware(a: &mut Assembler) {
+    a.raw(&[0xfa, 0xfc]); // cli; cld
+    a.veneer_load_sp(CHECKED_SP);
+}
+
+fn firmware(a: &mut Assembler, fail: usize) {
+    // Checked ABI is (return storage, BootServices by address, mode, &mut [u64] by address).
+    // The incoming view points into checked stack storage and has an independently checked extent.
+    phase(a, 1, fail);
+    token(a, SI, 1, fail);
+    a.store(CONTEXT, RESULT_PTR, DI);
+    a.load(R10, C, 0);
+    a.load(R8, C, 8);
+    a.test(R10, true);
+    a.condition(4, fail);
+    a.mov(R11, R10);
+    a.immediate(A, 7);
+    a.rr(0x21, R11, A, true);
+    a.condition(5, fail);
+    a.immediate(R11, 1);
+    a.compare(D, R11);
+    let exit = a.label();
+    a.condition(4, exit);
+    a.test(D, true);
+    a.condition(5, fail);
+
+    a.immediate(R11, 8);
+    a.compare(R8, R11);
+    a.condition(2, fail);
+    a.immediate(R11, 8192);
+    a.compare(R8, R11);
+    a.condition(7, fail);
+    a.store(CONTEXT, MAP_PTR, R10);
+    a.lea(R8, R8, -3);
+    a.shift(R8, 4, 3);
+    a.store(CONTEXT, MAP_SIZE, R8);
+    enter_firmware(a);
+    a.lea(C, CONTEXT, MAP_SIZE);
+    a.lea(D, R10, 24);
+    a.lea(R8, CONTEXT, MAP_KEY);
+    a.lea(R9, CONTEXT, MAP_STRIDE);
+    a.lea(R11, CONTEXT, MAP_VERSION);
+    a.store(SP, 32, R11);
+    a.load(R11, CONTEXT, BOOT_TABLE);
+    a.load(R11, R11, 56); // EFI_BOOT_SERVICES.GetMemoryMap
+    a.call_register(R11);
+    leave_firmware(a);
+    a.load(R10, CONTEXT, MAP_PTR);
+    a.load(R11, CONTEXT, MAP_SIZE);
+    a.store(R10, 0, R11);
+    a.load(R11, CONTEXT, MAP_KEY);
+    a.store(R10, 8, R11);
+    a.load(R11, CONTEXT, MAP_STRIDE);
+    a.store(R10, 16, R11);
+    let finish = a.label();
+    a.jump(finish);
+
+    a.bind(exit);
+    a.immediate(R11, 1);
+    a.compare(R8, R11);
+    a.condition(5, fail);
+    enter_firmware(a);
+    a.load(C, CONTEXT, IMAGE);
+    a.load(D, R10, 0);
+    a.load(R11, CONTEXT, BOOT_TABLE);
+    a.load(R11, R11, 232); // EFI_BOOT_SERVICES.ExitBootServices
+    a.call_register(R11);
+    leave_firmware(a);
+    a.test(A, true);
+    let handoff = a.label();
+    a.condition(4, handoff);
+    a.mov(SI, A);
+    out(a, 0xe9, b'S' as u64);
+    a.mov(A, SI);
+    a.jump(finish);
+    a.bind(handoff);
+    set_phase(a, 2);
+    a.immediate(A, 0);
+
+    a.bind(finish);
+    a.load(R10, CONTEXT, RESULT_PTR);
+    a.store(R10, 0, A);
+    a.immediate(A, 1);
+    a.store(R10, 8, A);
+    a.ret();
+}
+
+fn split(a: &mut Assembler, fail: usize) {
+    phase(a, 3, fail);
+    token(a, SI, 2, fail);
+    set_phase(a, 4);
+    a.immediate(A, 3);
+    a.store(DI, 0, A);
+    a.immediate(A, 4);
+    a.store(DI, 8, A);
+    serial_setup(a);
+    a.ret();
+}
+
+pub(super) fn serial_setup(a: &mut Assembler) {
+    out(a, COM1 + 1, 0); // disable UART interrupts
+    out(a, COM1 + 3, 0x80); // divisor latch
+    out(a, COM1, 1);
+    out(a, COM1 + 1, 0);
+    out(a, COM1 + 3, 3); // 8N1, divisor latch closed
+    out(a, COM1 + 2, 7); // enable FIFO and clear it
+    out(a, COM1 + 4, 3);
+}
+
+fn serial(a: &mut Assembler, read: bool, fail: usize) {
+    phase(a, 4, fail);
+    token(a, DI, 3, fail);
+    if read { out(a, 0xe9, b'R' as u64); } // host synchronization, outside the serial trace
+    let poll = a.label();
+    a.bind(poll);
+    a.immediate(D, COM1 + 5);
+    a.raw(&[0xec, 0xa8, if read { 1 } else { 0x20 }]); // in al, dx; test al, LSR bit
+    a.condition(4, poll);
+    a.immediate(D, COM1);
+    if read {
+        a.immediate(A, 0);
+        a.raw(&[0xec]); // in al, dx
+    } else {
+        a.mov(A, SI);
+        a.raw(&[0xee]); // out dx, al
+    }
+    a.ret();
+}
+
+pub(super) fn pic_setup(a: &mut Assembler) {
+    out(a, 0x20, 0x11);
+    out(a, 0xa0, 0x11);
+    out(a, 0x21, VECTOR);
+    out(a, 0xa1, VECTOR + 8);
+    out(a, 0x21, 4);
+    out(a, 0xa1, 2);
+    out(a, 0x21, 1);
+    out(a, 0xa1, 1);
+    out(a, 0xa1, 0xff);
+    out(a, 0x21, 0xff);
+}
+
+fn timer(a: &mut Assembler, p: Platform, site: Span, fail: usize) {
+    phase(a, 4, fail);
+    token(a, DI, 4, fail);
+    // An interrupt saves five words and the veneer saves two more.
+    crate::native::stack_available(a, p, 64, site);
+    let irq = a.label();
+    let gate = IDT + 16 * VECTOR as i64;
+    a.immediate(A, 0);
+    a.store(CONTEXT, EVENT, A);
+    a.address(R11, irq);
+    a.store_width(CONTEXT, gate, R11, 2);
+    a.raw(&[0x66, 0x8c, 0xc8]); // mov ax, cs
+    a.store_width(CONTEXT, gate + 2, A, 2);
+    a.immediate(A, 0x8e00); // IST 0, present ring 0 interrupt gate
+    a.store_width(CONTEXT, gate + 4, A, 2);
+    a.shift(R11, 5, 16);
+    a.store_width(CONTEXT, gate + 6, R11, 2);
+    a.shift(R11, 5, 16);
+    a.store_width(CONTEXT, gate + 8, R11, 4);
+    a.immediate(A, 4095);
+    a.store_width(CONTEXT, IDTR, A, 2);
+    a.lea(A, CONTEXT, IDT);
+    a.store(CONTEXT, IDTR + 2, A);
+    a.system_memory(3, CONTEXT, IDTR); // lidt [r12 + IDTR]
+
+    // Reinitialize the two 8259s. All IRQs except the optional PIT edge stay masked.
+    pic_setup(a);
+    out(a, 0x43, 0x30); // PIT channel 0, lsb/msb, one shot in mode 0
+    out(a, 0x40, 0);
+    out(a, 0x40, 0x40);
+    let armed = a.label();
+    a.test(SI, true);
+    a.condition(5, armed);
+    out(a, 0x21, 0xfe);
+    a.bind(armed);
+    out(a, 0xe9, b'T' as u64);
+    let idle = a.label();
+    a.bind(idle);
+    a.raw(&[0xfb, 0xf4, 0xfa]); // sti; hlt; cli
+    a.load(A, CONTEXT, EVENT);
+    a.test(A, true);
+    a.condition(4, idle);
+    a.mov(SI, A);
+    out(a, 0x21, 0xff);
+    a.mov(A, SI);
+    a.ret();
+
+    a.bind(irq);
+    a.veneer_push(A);
+    a.veneer_push(D);
+    a.immediate(A, VECTOR);
+    a.store(CONTEXT, EVENT, A);
+    out(a, 0x20, 0x20); // non-specific EOI
+    out(a, 0xe9, VECTOR); // test trace of the vector delivered to this veneer
+    a.veneer_pop(D);
+    a.veneer_pop(A);
+    a.raw(&[0x48, 0xcf]); // iretq
+}
+
+pub(super) fn emit(a: &mut Assembler, p: Platform, label: usize, leaf: Leaf, site: Span) {
+    a.bind(label);
+    let fail = a.label();
+    match leaf {
+        Leaf::Firmware => firmware(a, fail),
+        Leaf::Promote => {
+            phase(a, 2, fail);
+            token(a, SI, 1, fail);
+            set_phase(a, 3);
+            a.immediate(A, 2);
+            a.store(DI, 0, A);
+            a.ret();
+        }
+        Leaf::Split => split(a, fail),
+        Leaf::Read => serial(a, true, fail),
+        Leaf::Write => serial(a, false, fail),
+        Leaf::Wait => timer(a, p, site, fail),
+        _ => unreachable!(),
+    }
+    a.bind(fail);
+    a.immediate(A, 0); // target-specific machine leaf refusal
+    a.immediate(LINE, site.line as u64);
+    a.immediate(FILE, site.file as u64);
+    a.jump(p.trap);
+}

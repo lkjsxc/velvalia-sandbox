@@ -1,0 +1,504 @@
+//! Qualified source paths select a declared trait, never a same-spelled member.
+//! These producer witnesses erase to the existing concrete types and calls.
+use super::{Compiler, Instance, Result, a, err};
+use super::generic_check::{MethodSelection, MethodTarget};
+use crate::generics::TraitIdentity;
+use std::collections::BTreeMap;
+
+impl Compiler<'_> {
+    fn validate_parameter_defaults(&mut self, parameters: &[a::GenericParam],
+        environment: &BTreeMap<String, usize>, alias: bool) -> Result<()> {
+        for parameter in parameters {
+            let Some(default) = parameter.default else { continue; };
+            let dependent = crate::generics::defaults::dependent(self.source, default, parameters, "");
+            let span = self.source.types[default].span;
+            let value = self.resolve(default, environment).map_err(|problem| {
+                if (dependent || alias) && crate::generics::defaults::deferred_obligation(&problem) {
+                    err(span, "E_UNSUPPORTED", &format!(
+                        "type argument default requires deferred well-formedness: {}", problem.message))
+                } else { problem }
+            })?;
+            // An earlier parameter is still abstract even when it has a default
+            // of its own. Its default-dependent bounds are obligations at each
+            // actual omission, not universal bounds on the earlier parameter.
+            if dependent { continue; }
+            let mut declared = environment.clone();
+            declared.insert(parameter.name.clone(), value);
+            let mut bounds = Vec::new();
+            for bound in &parameter.bounds {
+                if !crate::generics::defaults::dependent(self.source, *bound, parameters, &parameter.name) {
+                    bounds.push(*bound);
+                }
+            }
+            let mut concrete = parameter.clone();
+            concrete.bounds = bounds;
+            self.bounds(&vec![concrete], &declared).map_err(|problem| {
+                if alias && crate::generics::defaults::deferred_obligation(&problem) {
+                    err(span, "E_UNSUPPORTED", &format!(
+                        "type alias default requires deferred well-formedness: {}", problem.message))
+                } else { super::at_use_site(problem, span) }
+            })?;
+        }
+        Ok(())
+    }
+
+    fn contains_qualified_type(&self, first: a::TypeId) -> bool {
+        let mut pending = vec![first];
+        while let Some(ty) = pending.pop() {
+            match &self.source.types[ty].kind {
+                a::Type::Path(path) => {
+                    if path.qualification.is_some() { return true; }
+                    pending.extend_from_slice(&path.args);
+                }
+                a::Type::Ref { inner, .. } | a::Type::Slice(inner)
+                | a::Type::Array { inner, .. } => pending.push(*inner),
+                a::Type::Tuple(items) | a::Type::Dyn(items) => pending.extend_from_slice(items),
+                a::Type::Function { params, result, .. } => {
+                    pending.extend_from_slice(params);
+                    pending.push(*result);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn validate_qualified_headers(&mut self) -> Result<()> {
+        // Declaration signatures are obligations even when no body or concrete
+        // instantiation is demanded. Alias bodies keep their existing lazy rule;
+        // dependent default obligations remain with actual applications.
+        for index in 0..self.source.declarations.len() {
+            let alias = matches!(self.source.declarations[index].item, a::Item::Alias(_));
+            let (parameters, predicates, fields) = match self.source.declarations[index].item {
+                a::Item::Struct(index) => {
+                    let item = &self.source.structs[index];
+                    (item.generics.clone(), item.predicates.clone(), item.fields.clone())
+                }
+                a::Item::Enum(index) => {
+                    let item = &self.source.enums[index];
+                    let mut fields: Vec<a::Field> = Vec::new();
+                    for variant in &item.variants { fields.extend_from_slice(&variant.fields); }
+                    (item.generics.clone(), item.predicates.clone(), fields)
+                }
+                a::Item::Alias(index) if self.source.aliases[index].generics.iter()
+                    .any(|parameter| parameter.default.is_some()) => {
+                    let item = &self.source.aliases[index];
+                    let fields: Vec<a::Field> = Vec::new();
+                    (item.generics.clone(), item.predicates.clone(), fields)
+                }
+                _ => continue,
+            };
+            // Storage obligations apply to unused nominal declarations too.
+            let mut environment = BTreeMap::new();
+            self.declare_parameters_with_predicates(&parameters, &predicates, &mut environment)?;
+            self.validate_parameter_defaults(&parameters, &environment, alias)?;
+            for field in &fields {
+                let ty = self.resolve(field.ty, &environment)?;
+                self.require_source_sized(ty, field.span)?;
+            }
+        }
+        for index in 0..self.source.traits.len() {
+            let declaration = self.source.traits[index].clone();
+            self.validate_trait_families(index)?;
+            if !declaration.predicates.is_empty() || !declaration.constants.is_empty() {
+                let environment = self.trait_parameters(index)?;
+                let self_type = environment.get(&"Self".to_string()).copied();
+                for member in &declaration.constants {
+                    let ty = self.resolve(member.ty, &environment)?;
+                    if Some(ty) != self_type { self.require_source_sized(ty, member.span)?; }
+                }
+            }
+            for method in &declaration.methods {
+                let function = self.source.functions[*method].clone();
+                if function.body.is_some() { continue; }
+                let environment = self.definition_parameters(*method)?;
+                let self_type = environment.get(&"Self".to_string()).copied();
+                for parameter in &function.params {
+                    let ty = self.resolve(parameter.ty, &environment)?;
+                    // Abstract trait signatures may name Self by value. Every
+                    // nested storage position and ordinary parameter still checks.
+                    if Some(ty) != self_type { self.require_source_sized(ty, parameter.span)?; }
+                }
+                let result = self.resolve(function.result, &environment)?;
+                if Some(result) != self_type { self.require_source_sized(result, function.span)?; }
+            }
+        }
+        // An unused, methodless implementation still has a source contract.
+        // Only rigid parameter targets become assumptions; a concrete target
+        // such as bool must actually satisfy the written predicate.
+        for index in 0..self.source.impls.len() {
+            let implementation = self.source.impls[index].clone();
+            let mut environment = BTreeMap::new();
+            let predicates = self.parameter_where_predicates(&implementation.predicates);
+            self.declare_parameters_with_predicates(&implementation.generics, &predicates, &mut environment)?;
+            let receiver = self.resolve(implementation.target, &environment)?;
+            environment.insert("Self".to_string(), receiver);
+            environment.insert(format!("$family::implementation:{index}"), receiver);
+            self.assume_where_predicates(&implementation.predicates, &environment)?;
+            self.validate_implementation_families(index, &environment)?;
+            let _ = self.implementation_associated(index, environment)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn qualified_trait(&mut self, receiver: usize, qualification: &a::QualifiedPath,
+        substitutions: &BTreeMap<String, usize>, span: a::Span) -> Result<TraitIdentity> {
+        let Some(trait_ty) = qualification.trait_ty else {
+            return Err(err(span, "E_UNSUPPORTED", "associated type projections require an explicit declared trait"));
+        };
+        let a::Type::Path(path) = self.source.types[trait_ty].kind.clone() else {
+            return Err(err(span, "E_TRAIT", "fully qualified path requires a declared trait"));
+        };
+        if !path.bindings.is_empty() {
+            return Err(err(path.bindings[0].span, "E_TRAIT",
+                "associated-type equality bindings are not allowed in a qualified as-clause"));
+        }
+        let span = self.source.types[trait_ty].span;
+        let identity = self.trait_identity(receiver, &path, substitutions, span)?;
+        if identity.declaration().is_none() {
+            return Err(err(span, "E_TRAIT", "fully qualified path requires a declared trait"));
+        }
+        Ok(identity)
+    }
+
+    pub(super) fn qualified_associated_type(
+        &mut self,
+        receiver: usize,
+        qualification: &a::QualifiedPath,
+        name: &str,
+        span: a::Span,
+        substitutions: &BTreeMap<String, usize>,
+    ) -> Result<usize> {
+        let identity = self.qualified_trait(receiver, qualification, substitutions, span)?;
+        self.associated_type_for_identity(receiver, &identity, name, qualification.member_span)
+    }
+
+    pub(super) fn associated_type_for_trait(&mut self, receiver: usize, owner: usize, name: &str, span: a::Span) -> Result<usize> {
+        self.associated_type_for_identity(receiver, &TraitIdentity::Declared(owner), name, span)
+    }
+
+    pub(super) fn associated_type_for_identity(&mut self, receiver: usize, identity: &TraitIdentity, name: &str, span: a::Span) -> Result<usize> {
+        let owner = identity.declaration().unwrap();
+        if !self.source.traits[owner].associated.iter().any(|item| item.name == name) {
+            return Err(err(span, "E_TRAIT",
+                &format!("fully qualified associated type {name} is not declared by the selected trait")));
+        }
+        self.trait_argument_contract(receiver, identity, span)?;
+        if let Some(value) = self.active_associated_type(receiver, identity, name) {
+            return Ok(value);
+        }
+        if !self.satisfies_identity(receiver, identity) {
+            return Err(err(span, "E_TRAIT", &format!(
+                "fully qualified associated type requires its declared trait bound: {} as {} for {name}",
+                self.display_type(receiver), self.source.traits[owner].name)));
+        }
+        let abstract_receiver = self.contracts.as_ref()
+            .is_some_and(|contracts| contracts.traits.contains_key(&(receiver, identity.clone())));
+        if abstract_receiver {
+            return self.associated_identity(receiver, identity, name);
+        }
+        let mut witness = self.implementation_witness(receiver, identity).ok_or_else(||
+            err(span, "E_TRAIT", "fully qualified associated type has no implementation witness"))?;
+        witness.substitutions.insert("Self".to_string(), receiver);
+        self.implementation_associated_member(witness.implementation, witness.substitutions, name)
+    }
+
+    pub(super) fn qualified_method(
+        &mut self,
+        receiver: usize,
+        qualification: &a::QualifiedPath,
+        name: &str,
+        expression: a::ExprId,
+        span: a::Span,
+        substitutions: &BTreeMap<String, usize>,
+    ) -> Result<Instance> {
+        let identity = self.qualified_trait(receiver, qualification, substitutions, span)?;
+        self.declared_associated_method(receiver, &identity, name, expression, qualification.member_span, span, substitutions)
+    }
+
+    pub(super) fn declared_associated_method(
+        &mut self, receiver: usize, identity: &TraitIdentity, name: &str, expression: a::ExprId,
+        member_span: a::Span, span: a::Span,
+        caller: &BTreeMap<String, usize>,
+    ) -> Result<Instance> {
+        let owner = identity.declaration().unwrap();
+        let declaration = self.source.traits[owner].clone();
+        let mut method = None;
+        for index in &declaration.methods {
+            if self.source.functions[*index].name == name { method = Some(*index); break; }
+        }
+        let method = method.ok_or_else(|| err(member_span, "E_TRAIT",
+            &format!("fully qualified function {name} is not declared by the selected trait")))?;
+        self.trait_argument_contract(receiver, identity, span)?;
+        if !self.satisfies_identity(receiver, identity) {
+            return Err(err(span, "E_TRAIT", "fully qualified function requires its declared trait bound"));
+        }
+        let abstract_receiver = self.contracts.as_ref()
+            .is_some_and(|contracts| contracts.has_trait_assumption(receiver, identity));
+        let (source, mut substitutions) = if abstract_receiver {
+            (method, self.trait_environment(receiver, identity))
+        } else {
+            let witness = self.implementation_witness(receiver, identity).ok_or_else(||
+                err(span, "E_TRAIT", "fully qualified function has no implementation witness"))?;
+            let implementation = &self.source.impls[witness.implementation];
+            let mut selected = None;
+            for index in &implementation.methods {
+                if self.source.functions[*index].name == name { selected = Some(*index); break; }
+            }
+            let source = if let Some(selected) = selected { selected }
+                else if self.source.functions[method].body.is_some() { method }
+                else { return Err(err(member_span, "E_TRAIT",
+                    "fully qualified function has no implementation definition")); };
+            // A provided body has the trait's parameter scope. Implementation
+            // parameter spellings must not capture its own method parameters.
+            let substitutions = if source == method { self.trait_environment(receiver, identity) }
+                else { witness.substitutions };
+            (source, substitutions)
+        };
+        substitutions.insert("Self".to_string(), receiver);
+        for item in &declaration.associated {
+            if !item.generics.is_empty() { continue; }
+            let ty = self.associated_type_for_identity(receiver, identity, &item.name, span)?;
+            substitutions.insert(format!("Self::{}", item.name), ty);
+        }
+        let target = self.bound_method_target(identity, caller, span)?;
+        self.method_selections.insert(expression, MethodSelection {
+            autoref: None,
+            dereferences: 0,
+            target,
+        });
+        Ok(Instance { source, substitutions })
+    }
+}
+
+impl super::Builder<'_, '_> {
+    fn scoped_associated_contract(
+        &mut self, receiver: usize, name: &str, expression: a::ExprId, span: a::Span,
+    ) -> Result<Option<Instance>> {
+        if self.compiler.contracts.is_none() {
+            return self.compiler.static_contract(receiver, name, expression, span, &self.sub);
+        }
+        let mut candidates = Vec::new();
+        for candidate in self.compiler.declared_methods(receiver, name)? {
+            if self.compiler.source.functions[candidate.method].params.first()
+                .is_some_and(|parameter| parameter.name == "self") { continue; }
+            let mut visible = false;
+            for (declaration, item) in self.compiler.source.declarations.iter().enumerate() {
+                if matches!(item.item, a::Item::Trait(index) if index == candidate.declaration) {
+                    visible = self.compiler.names.trait_in_scope(self.scope, declaration, span);
+                    break;
+                }
+            }
+            if visible { candidates.push(candidate); }
+        }
+        if candidates.len() > 1 {
+            return Err(err(span, "E_TRAIT", "associated function is ambiguous between declared traits in scope"));
+        }
+        if let Some(candidate) = candidates.pop() {
+            let target = self.compiler.bound_method_target(&candidate.identity, &self.sub, span)?;
+            self.compiler.method_selections.insert(expression, MethodSelection {
+                autoref: None,
+                dereferences: 0,
+                target,
+            });
+            return Ok(Some(Instance { source: candidate.method, substitutions: candidate.substitutions }));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn associated_receiver(
+        &mut self,
+        receiver: usize,
+        name: &str,
+        expression: a::ExprId,
+        arguments: &[a::ExprId],
+        explicit_receiver: bool,
+        span: a::Span,
+    ) -> Result<Option<Instance>> {
+        let contract = if explicit_receiver {
+            self.scoped_associated_contract(receiver, name, expression, span)?
+        } else { self.compiler.static_contract(receiver, name, expression, span, &self.sub)? };
+        if let Some(instance) = contract {
+            return Ok(Some(instance));
+        }
+        // Type aliases preserve Error identity. They cannot turn an ambient
+        // errno observation into an ordinary source-associated call.
+        if name == "last_os_error" && self.compiler.applications.get(&receiver)
+            .is_some_and(|(owner, _)| owner == "$std::io_values::Error") {
+            if let Some(error) = crate::syntax::capability_error("std::io::Error::last_os_error", span) {
+                return Err(error);
+            }
+        }
+        let fixed: Option<usize> = if explicit_receiver && self.compiler.contracts.is_none() {
+            match self.compiler.method_selections.get(&expression) {
+                Some(MethodSelection { target: MethodTarget::Source(source), .. }) => Some(*source),
+                _ => None,
+            }
+        } else { None };
+        let provider_name = match self.compiler.primitive_name(receiver) {
+            Some(primitive) => super::primitive_methods::provider(primitive, name), None => None,
+        };
+        let provider = match provider_name {
+            Some((module, provider)) => match self.compiler.names.library_type(module, provider, span) {
+                Ok(path) => path.declaration, Err(_) => None,
+            },
+            None => None,
+        };
+        let implementations = self.compiler.implementations.associated_method_candidates(
+            self.compiler.source, &self.compiler.types, &self.compiler.applications, receiver, name);
+        let mut candidates: Vec<(usize, usize, BTreeMap<String, usize>)> = Vec::new();
+        let mut inherent: Vec<(usize, usize, BTreeMap<String, usize>)> = Vec::new();
+        let mut incompatible_inherent: Vec<(usize, usize, BTreeMap<String, usize>)> = Vec::new();
+        let mut provided: Vec<(usize, usize, BTreeMap<String, usize>)> = Vec::new();
+        let mut prerequisite_problem = None;
+        for index in implementations {
+            let implementation = self.compiler.source.impls[index].clone();
+            let declaration = implementation.trait_ty.and_then(|ty| match &self.compiler.source.types[ty].kind {
+                a::Type::Path(path) => path.declaration, _ => None,
+            });
+            let canonical = provider.is_some() && declaration == provider;
+            let mut methods = Vec::new();
+            if let Some(candidate) = crate::generics::implementation_method(self.compiler.source, index, name) {
+                let function = &self.compiler.source.functions[candidate];
+                let selected = match fixed { Some(source) => source == candidate, None => true };
+                if function.name == name
+                    && (canonical || function.params.first().is_none_or(|parameter| parameter.name != "self"))
+                    && selected
+                {
+                    methods.push(candidate);
+                }
+            }
+            if methods.is_empty() { continue; }
+            let mut substitutions = BTreeMap::new();
+            if !self.infer_type_matches(implementation.target, receiver, &mut substitutions)? { continue; }
+            substitutions.insert("Self".to_string(), receiver);
+            if self.compiler.resolve(implementation.target, &substitutions).ok() != Some(receiver)
+                || (!canonical && !self.trait_available(&implementation, receiver, span)) {
+                continue;
+            }
+            if let Err(problem) = self.compiler.implementation_bounds(index, &substitutions) {
+                prerequisite_problem.get_or_insert(problem);
+                continue;
+            }
+            for candidate in methods {
+                if implementation.trait_ty.is_none() {
+                    // Keep inherent priority for every compatible or unknown
+                    // input. An owned argument cannot satisfy a written &T
+                    // parameter without an explicit borrow, so that proven
+                    // mismatch may proceed to an ordinary trait constructor.
+                    let parameters = self.compiler.source.functions[candidate].params.clone();
+                    let mut incompatible = false;
+                    if parameters.len() == arguments.len() {
+                        for position in 0usize..arguments.len() {
+                            if !matches!(self.compiler.source.types[parameters[position].ty].kind, a::Type::Ref { .. }) { continue; }
+                            let argument = arguments[position];
+                            let actual = self.hint(argument).or_else(|| self.inferred.expressions.get(&argument).copied());
+                            if let Some(actual) = actual {
+                                let rigid = self.compiler.contracts.as_ref().is_some_and(|contracts|
+                                    contracts.rigid.contains_key(&actual));
+                                if !rigid && !matches!(self.compiler.types[actual].kind, super::ir::TypeKind::Ref { .. }) {
+                                    incompatible = true;
+                                }
+                            }
+                        }
+                    }
+                    if incompatible { incompatible_inherent.push((index, candidate, substitutions.clone())); }
+                    else { inherent.push((index, candidate, substitutions.clone())); }
+                }
+                else if canonical { provided.push((index, candidate, substitutions.clone())); }
+                else { candidates.push((index, candidate, substitutions.clone())); }
+            }
+        }
+        if !inherent.is_empty() { candidates = inherent; }
+        else if !provided.is_empty() { candidates = provided; }
+        else if fixed.is_none() && (!candidates.is_empty() || incompatible_inherent.is_empty()) {
+            if let Some(primitive) = self.compiler.primitive_name(receiver) {
+                if super::primitive_methods::member(primitive, name).is_some() {
+                    return Err(super::primitive_methods::unsupported(primitive, name, span));
+                }
+            }
+        }
+
+        // Different applications of one declared trait are resolved by the
+        // ordinary argument equations (for example From<String> versus the
+        // identity From<Self>). Distinct traits remain ambiguous, and this
+        // probe never evaluates an argument or creates an extra reborrow site.
+        if candidates.len() > 1usize {
+            let mut family: Option<usize> = None;
+            let mut same_family = true;
+            for (implementation, _, _) in &candidates {
+                let declared = self.compiler.source.impls[*implementation].trait_ty.and_then(|ty| {
+                    match &self.compiler.source.types[ty].kind {
+                        a::Type::Path(path) => crate::generics::bound_identity(self.compiler.source, path).declaration(),
+                        _ => None,
+                    }
+                });
+                if declared.is_none() || family.is_some_and(|owner: usize| Some(owner) != declared) {
+                    same_family = false;
+                }
+                family = declared;
+            }
+            if same_family {
+                let mut matching = Vec::new();
+                for (implementation, source, mut substitutions) in candidates {
+                    let parameters = self.compiler.source.functions[source].params.clone();
+                    let mut compatible = parameters.len() == arguments.len();
+                    if compatible {
+                        for index in 0usize..arguments.len() {
+                            let argument = arguments[index];
+                            let actual = self.hint(argument).or_else(|| {
+                                if matches!(self.compiler.source.exprs[argument].kind, a::Expr::Int(_)) { None }
+                                else { self.inferred.expressions.get(&argument).copied() }
+                            });
+                            if let Some(actual) = actual {
+                                if !self.compiler.infer_argument_bindings(parameters[index].ty, actual, &mut substitutions)? {
+                                    compatible = false;
+                                    break;
+                                }
+                                // Binding inference only solves generic variables. It does
+                                // not prove equality of already concrete scalar inputs.
+                                // Such inputs have no implicit value conversion or reborrow.
+                                if let Some(expected) = self.compiler.resolve_if_known(parameters[index].ty, &substitutions)? {
+                                    let scalar = matches!(self.compiler.types[expected].kind,
+                                        super::ir::TypeKind::Unit | super::ir::TypeKind::Bool | super::ir::TypeKind::Char
+                                        | super::ir::TypeKind::Int { .. } | super::ir::TypeKind::F32 | super::ir::TypeKind::F64)
+                                        || matches!(self.compiler.types[actual].kind,
+                                            super::ir::TypeKind::Unit | super::ir::TypeKind::Bool | super::ir::TypeKind::Char
+                                            | super::ir::TypeKind::Int { .. } | super::ir::TypeKind::F32 | super::ir::TypeKind::F64);
+                                    if scalar && expected != actual { compatible = false; break; }
+                                }
+                            }
+                        }
+                    }
+                    if compatible { matching.push((implementation, source, substitutions)); }
+                }
+                candidates = matching;
+            }
+        }
+        // If no alternative survived, let the ordinary argument checker
+        // explain the incompatible inherent call rather than losing its name.
+        if candidates.is_empty() { candidates = incompatible_inherent; }
+        if candidates.len() > 1 { return Err(err(span, "E_TRAIT", "ambiguous associated function")); }
+        if let Some((implementation, source, substitutions)) = candidates.pop() {
+            if matches!(self.compiler.source.function_owner(a::FunctionId { index: source }), a::FunctionOwner::Trait(_)) {
+                let bound = self.compiler.source.impls[implementation].trait_ty.unwrap();
+                let a::Type::Path(path) = self.compiler.source.types[bound].kind.clone() else { unreachable!() };
+                let identity = self.compiler.trait_identity(receiver, &path, &substitutions, span)?;
+                let instance = self.compiler.declared_associated_method(receiver, &identity, name, expression, span, span, &self.sub)?;
+                return Ok(Some(instance));
+            }
+            if explicit_receiver && self.compiler.contracts.is_some() {
+                self.compiler.method_selections.insert(expression, MethodSelection {
+                    autoref: None,
+                    dereferences: 0, target: MethodTarget::Source(source),
+                });
+            }
+            return Ok(Some(Instance { source, substitutions }));
+        }
+        if let Some(problem) = prerequisite_problem { return Err(problem); }
+        if fixed.is_some() {
+            return Err(err(span, "E_GENERIC", "checked associated function no longer matches its receiver"));
+        }
+        Ok(None)
+    }
+}

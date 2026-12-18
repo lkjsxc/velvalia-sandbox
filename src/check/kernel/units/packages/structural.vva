@@ -1,0 +1,332 @@
+//! StructuralEquivalence/v1. All evidence is reconstructed from the final
+//! instruction rows. No derive names, imported summaries or producer DAGs.
+use super::super::super::{check_function, check_structure, spec_flow, TypeFacts};
+use crate::ir::{self, BinaryOp, Function, Op, Program, Projection, TypeKind};
+use std::collections::{BTreeMap, BTreeSet};
+mod origins;
+mod regions;
+
+#[derive(Clone)]
+pub(super) enum Failure {
+    Structure,
+    Binding,
+    Claim,
+    Coverage,
+    Certificate,
+    Unsupported(String),
+    UnsupportedInteger(String),
+    ResourceExhausted { phase: String, work: usize, bytes: usize },
+}
+impl Failure {
+    pub(super) fn unsupported(reason: &str) -> Failure { Failure::Unsupported(reason.to_string()) }
+    pub(super) fn describe(self) -> String {
+        match self {
+            Failure::Structure => "Structure".to_string(),
+            Failure::Binding => "Binding".to_string(),
+            Failure::Claim => "Claim".to_string(),
+            Failure::Coverage => "Coverage".to_string(),
+            Failure::Certificate => "Certificate".to_string(),
+            Failure::Unsupported(reason) => format!("Unsupported StructuralEquivalence/v1 {reason}"),
+            Failure::UnsupportedInteger(reason) => format!("Unsupported IntegerOrigins/v1 {reason}"),
+            Failure::ResourceExhausted { phase, work, bytes } =>
+                format!("ResourceExhausted {phase} work={work} bytes={bytes}"),
+        }
+    }
+}
+
+// A new ledger per root. Rates are units of the v1 policy, independent of
+// allocator layout, timing and the order of other judgments. A temporary
+// region's charges remain live until its entire scratch arena is released.
+pub(super) struct Meter {
+    limits: [usize; 3],
+    work: usize,
+    bytes: usize,
+    live: usize,
+    peak: usize,
+    rows: usize,
+    edges: usize,
+    transfers: usize,
+    ranks: usize,
+    payloads: usize,
+}
+impl Meter {
+    pub(super) fn new(limits: Option<[usize; 3]>) -> Meter {
+        Meter { limits: limits.unwrap_or([268435456usize, 134217728usize, 67108864usize]),
+            work: 0, bytes: 0, live: 0, peak: 0, rows: 0, edges: 0, transfers: 0, ranks: 0, payloads: 0 }
+    }
+    fn exhausted(&self, phase: &str) -> Failure {
+        Failure::ResourceExhausted { phase: phase.to_string(), work: self.work, bytes: self.bytes }
+    }
+    pub(super) fn charge(&mut self, phase: &str, count: usize, steps: usize, size: usize)
+        -> Result<(), Failure> {
+        let amount = count.checked_mul(steps).ok_or_else(|| self.exhausted(phase))?;
+        let work = self.work.checked_add(amount).ok_or_else(|| self.exhausted(phase))?;
+        let cost = count.checked_mul(size).ok_or_else(|| self.exhausted(phase))?;
+        let bytes = self.bytes.checked_add(cost).ok_or_else(|| self.exhausted(phase))?;
+        let live = self.live.checked_add(cost).ok_or_else(|| self.exhausted(phase))?;
+        if work > self.limits[0usize] || bytes > self.limits[1usize] || live > self.limits[2usize] {
+            return Err(self.exhausted(phase));
+        }
+        self.work = work;
+        self.bytes = bytes;
+        self.live = live;
+        self.peak = self.peak.max(live);
+        Ok(())
+    }
+    fn transfer(&mut self) -> Result<(), Failure> {
+        // Includes a typed summary lookup, local operations and up to
+        // 128 bits of relation work. No user integer arithmetic is executed.
+        self.charge("transfer", 1, 512, 0)?;
+        self.transfers += 1usize;
+        Ok(())
+    }
+    pub(super) fn report(&self, nodes: usize) -> [usize; 9] {
+        [nodes, self.rows, self.edges, self.transfers, self.ranks, self.payloads,
+            self.work, self.bytes, self.peak]
+    }
+}
+
+// The ordinary structure prerequisite excludes inline type cycles. Preserve
+// postorder for commitment to original declarations and ordered selectors.
+struct TransparentRep {
+    members: BTreeSet<usize>,
+    order: Vec<usize>,
+}
+fn children(fields: &[ir::Field], stack: &mut Vec<(usize, bool)>, meter: &mut Meter)
+    -> Result<(), Failure> {
+    meter.charge("field", fields.len(), 256, 128)?;
+    for field in fields {
+        meter.charge("field key", field.name.len(), 8, 8)?;
+        stack.push((field.ty, false));
+    }
+    Ok(())
+}
+fn transparent(program: &Program, root: usize, facts: &TypeFacts, meter: &mut Meter)
+    -> Result<TransparentRep, Failure> {
+    meter.charge("subject", 1, 128, 64)?;
+    let mut stack = vec![(root, false)];
+    let mut members = BTreeSet::new();
+    let mut order = Vec::new();
+    while let Some((ty, done)) = stack.pop() {
+        meter.charge("type node", 1, 512, 256)?;
+        if done { order.push(ty); continue; }
+        if !members.insert(ty) { continue; }
+        let row = program.types.get(ty).ok_or(Failure::Structure)?;
+        if facts.destructors[ty] { return Err(Failure::unsupported("custom cleanup")); }
+        meter.charge("type key", row.name.len(), 8, 8)?;
+        stack.push((ty, true));
+        match &row.kind {
+            TypeKind::Unit | TypeKind::Bool | TypeKind::Int { bits: 8 | 16 | 32 | 64 | 128, .. } => {}
+            TypeKind::Struct { sealed: false, copy: true, must_consume: false, fields } =>
+                children(fields, &mut stack, meter)?,
+            TypeKind::Enum { sealed: false, copy: true, variants } if !variants.is_empty() => {
+                meter.charge("tag", variants.len(), 128, 128)?;
+                for variant in variants {
+                    meter.charge("tag key", variant.name.len(), 8, 8)?;
+                    children(&variant.fields, &mut stack, meter)?;
+                }
+            }
+            _ => return Err(Failure::unsupported("opaque or non-value representation")),
+        }
+    }
+    Ok(TransparentRep { members, order })
+}
+
+#[derive(Clone, Copy)]
+struct Node { function: usize, subject: usize }
+
+// DeterministicValueFrame/v1. Only derive_frame can produce this evidence.
+// The program borrow pins every local index to this exact immutable image.
+struct DeterministicValueFrame<'a> {
+    program: &'a Program,
+    root: Node,
+    ordering: usize,
+    model: TransparentRep,
+    closure: Vec<Node>,
+    immutable_extensional_inputs: ImmutableExtensionalInputs,
+    no_observable_effects: NoObservableEffects,
+}
+struct ImmutableExtensionalInputs {}
+struct NoObservableEffects {}
+struct NormalTotalNoTrap {}
+
+fn signature(program: &Program, f: &Function, ordering: usize, model: &TransparentRep,
+    facts: &TypeFacts, meter: &mut Meter) -> Result<usize, Failure> {
+    if f.body.is_empty() { return Err(Failure::unsupported("import")); }
+    if f.authority.is_some() || f.test || f.return_source.is_some()
+        || !f.requires.is_empty() || !f.ensures.is_empty() {
+        return Err(Failure::unsupported("nonordinary signature"));
+    }
+    if f.params != 2usize || f.locals[0usize].mutable || f.locals[1usize].mutable
+        || f.locals[0usize].ty != f.locals[1usize].ty
+        || (f.result != ordering && f.result != ir::I32 && f.result != ir::BOOL) {
+        return Err(Failure::Binding);
+    }
+    let TypeKind::Ref { inner, mutable: false } = program.types[f.locals[0usize].ty].kind
+        else { return Err(Failure::unsupported("nonshared input")); };
+    if !model.members.contains(&inner) && matches!(program.types[inner].kind, TypeKind::Int { .. }) {
+        return Err(Failure::Claim);
+    }
+    if !model.members.contains(&inner) { return Err(Failure::Binding); }
+    meter.charge("local", f.locals.len(), 384, 256)?;
+    meter.charge("function key", f.name.len(), 8, 8)?;
+    for local in &f.locals {
+        let ty = local.ty;
+        meter.charge("local key", local.name.len(), 8, 8)?;
+        if facts.destructors[ty] { return Err(Failure::unsupported("custom cleanup")); }
+        if ty == ordering || ty == ir::I32 || ty == ir::U64 || ty == ir::BOOL
+            || model.members.contains(&ty) { continue; }
+        if !matches!(program.types[ty].kind, TypeKind::Ref { inner, mutable: false }
+            if model.members.contains(&inner)) {
+            return Err(Failure::unsupported("non-value local"));
+        }
+    }
+    Ok(inner)
+}
+
+// Before any operand indexing, reject observations, escape, hidden calls,
+// mutable access and control outside the acyclic grammar. This inspects dead
+// rows too. Every place is subsequently checked by the ordinary kernel.
+fn permitted(program: &Program, op: &Op, f: &Function, ordering: usize, meter: &mut Meter)
+    -> Result<(), Failure> {
+    let supported = match op {
+        Op::Int { .. } => true,
+        Op::Read { place, moving, .. } => place.projections.is_empty()
+            || (!*moving && place.projections.as_slice() == &[Projection::Deref]),
+        Op::Borrow { place, mutable: false, .. } => matches!(place.projections.as_slice(),
+            [Projection::Deref] | [Projection::Deref, Projection::Field(_)]
+            | [Projection::Deref, Projection::VariantField(_, _)]),
+        Op::Assign { place, .. } | Op::Drop { place } | Op::DropIf { place } => place.projections.is_empty(),
+        Op::Unary { op: ir::UnaryOp::Not, dst, .. } =>
+            f.locals.get(*dst).is_some_and(|local| local.ty == ir::BOOL),
+        Op::Binary { op: BinaryOp::BitAnd, left, .. } =>
+            f.locals.get(*left).is_some_and(|local| local.ty == ir::BOOL),
+        Op::Binary { op, left, .. } => matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt
+            | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) && f.locals.get(*left)
+                .is_some_and(|local| matches!(program.types[local.ty].kind, TypeKind::Int { .. } | TypeKind::Bool)),
+        Op::Variant { dst, fields, .. } =>
+            fields.is_empty() && f.locals.get(*dst).is_some_and(|local| local.ty == ordering),
+        Op::TagTest { place, .. } => place.projections.is_empty(),
+        Op::Call { args, .. } => {
+            if args.len() != 2usize { return Err(Failure::Binding); }
+            true
+        }
+        Op::If { .. } | Op::Else | Op::End | Op::Return { .. } => true,
+        Op::Trap { message } => {
+            meter.charge("trap text", message.len(), 8, 8)?;
+            true
+        }
+        _ => false,
+    };
+    if !supported { return Err(Failure::unsupported("instruction")); }
+    Ok(())
+}
+
+fn derive_frame<'a>(program: &'a Program, root: Node, ordering: usize, excluded: &[usize],
+    facts: &TypeFacts, meter: &mut Meter) -> Result<DeterministicValueFrame<'a>, Failure> {
+    if !program.types.get(ordering).is_some_and(ir::package_ordering)
+        || program.functions.get(root.function).map(|f| f.result) != Some(ordering) {
+        return Err(Failure::Binding);
+    }
+    let model = transparent(program, root.subject, facts, meter)?;
+    meter.charge("closure", 1, 512, 256)?;
+    let mut pending = vec![(root.function, None)];
+    let mut active = BTreeSet::new();
+    let mut closed = BTreeSet::new();
+    let mut closure = Vec::new();
+    while let Some((target, exit)) = pending.pop() {
+        meter.charge("function node", 1, 1024, 512)?;
+        if let Some(subject) = exit {
+            active.remove(&target);
+            closed.insert(target);
+            closure.push(Node { function: target, subject });
+            continue;
+        }
+        if closed.contains(&target) { continue; }
+        if !active.insert(target) { return Err(Failure::unsupported("recursion")); }
+        meter.charge("local frame", excluded.len(), 1, 0)?;
+        if excluded.contains(&target) { return Err(Failure::Binding); }
+        let f = program.functions.get(target).ok_or(Failure::Binding)?;
+        let subject = signature(program, f, ordering, &model, facts, meter)?;
+        if target == root.function && subject != root.subject { return Err(Failure::Binding); }
+        pending.push((target, Some(subject)));
+        meter.charge("row", f.body.len(), 512, 512)?;
+        meter.rows += f.body.len();
+        let mut branches = 0usize;
+        for row in &f.body {
+            permitted(program, &row.op, f, ordering, meter)?;
+            if matches!(row.op, Op::If { .. } | Op::Else) { branches += 1usize; }
+            if let Op::Call { function, .. } = row.op {
+                meter.charge("call edge", 1, 256, 64)?;
+                pending.push((function, None));
+            }
+        }
+        // Ordinary typing, liveness, projection guards, cleanup and marker
+        // nesting are prerequisites to reading CFG targets and local slots.
+        // Prepay the local bitsets copied on each alternative in addition
+        // to the fixed per-row cost. Release these before the next body.
+        let saved = meter.live;
+        let words = 1usize + f.locals.len() / 64usize;
+        let snapshots = branches.checked_mul(words).ok_or_else(|| meter.exhausted("branch state"))?;
+        meter.charge("branch state", snapshots, 128, 64)?;
+        check_function(program, f, facts).map_err(|_| Failure::Structure)?;
+        meter.live = saved;
+    }
+    Ok(DeterministicValueFrame { program, root, ordering, model, closure,
+        immutable_extensional_inputs: ImmutableExtensionalInputs {},
+        no_observable_effects: NoObservableEffects {} })
+}
+
+// A Boolean observation can be composed only if it factors through the
+// structural relation. Signed and Ordering results must be canonical.
+#[derive(Clone, Copy)]
+struct Summary { subject: usize, result: usize, table: [i64; 3] }
+
+pub(super) struct Checked<'a> {
+    frame: DeterministicValueFrame<'a>,
+    total: NormalTotalNoTrap,
+}
+impl<'a> Checked<'a> {
+    pub(super) fn binding(&self) -> (&Program, usize, usize, usize) {
+        (self.frame.program, self.frame.root.subject, self.frame.root.function, self.frame.ordering)
+    }
+    pub(super) fn functions(&self) -> usize { self.frame.closure.len() }
+    pub(super) fn function(&self, at: usize) -> usize { self.frame.closure[at].function }
+    pub(super) fn types(&self) -> &[usize] { &self.frame.model.order }
+}
+
+pub(super) fn validate<'a>(program: &'a Program, subject: usize, function: usize, ordering: usize,
+    excluded: &[usize], meter: &mut Meter) -> Result<Checked<'a>, Failure> {
+    // Raw control boundary. Structure and TypeFacts belong to the enclosing
+    // ordinary program judgment. All proof-specific work starts afresh.
+    check_structure(program).map_err(|_| Failure::Structure)?;
+    let facts = TypeFacts::new(program);
+    let frame = derive_frame(program, Node { function, subject }, ordering, excluded, &facts, meter)?;
+    let mut summaries = BTreeMap::new();
+    for node in &frame.closure {
+        meter.charge("summary", 1, 512, 512)?;
+        let saved = meter.live;
+        let f = &program.functions[node.function];
+        meter.charge("cfg", f.body.len(), 256, 192)?;
+        let edges = spec_flow::edges(f);
+        for edge in &edges {
+            let count = match edge {
+                spec_flow::Edge::Stop => 0usize,
+                spec_flow::Edge::Branch(_) => 2usize,
+                _ => 1usize,
+            };
+            meter.charge("edge", count, 64, 0)?;
+            meter.edges += count;
+        }
+        let kind = &program.types[node.subject].kind;
+        let table = if f.result == ir::I32 && matches!(kind, TypeKind::Struct { .. } | TypeKind::Enum { .. }) {
+            regions::check(f, kind, &summaries, meter)?;
+            [-1i64, 0i64, 1i64]
+        } else {
+            origins::check(f, node.subject, kind, ordering, &edges, &summaries, meter)?
+        };
+        summaries.insert(node.function, Summary { subject: node.subject, result: f.result, table });
+        meter.live = saved;
+    }
+    Ok(Checked { frame, total: NormalTotalNoTrap {} })
+}

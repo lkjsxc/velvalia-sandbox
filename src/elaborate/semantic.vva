@@ -1,0 +1,296 @@
+//! Exported frontend evidence; these records never grant checked-IR authority.
+use super::{a, Compiler, generic_check};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy)]
+pub enum LocalTarget {
+    Parameter(usize),
+    Pattern(usize),
+    Unavailable,
+}
+#[derive(Clone)]
+pub enum MethodTarget {
+    Builtin,
+    Source(usize),
+    Trait(usize),
+    BuiltinTrait(String),
+    InstanceDependent,
+}
+#[derive(Default)]
+pub struct Evidence {
+    pub definitions: BTreeSet<usize>,
+    pub expressions: BTreeMap<usize, String>,
+    pub bindings: BTreeMap<usize, String>,
+    pub locals: BTreeMap<usize, LocalTarget>,
+    pub methods: BTreeMap<usize, MethodTarget>,
+    pub family_members: BTreeMap<a::TypeId, Option<usize>>,
+    pub fields: BTreeMap<usize, usize>,
+    pub builtin_fields: BTreeSet<usize>,
+}
+impl Evidence {
+    pub(super) fn family_member(&mut self, source_type: a::TypeId, owner: Option<usize>) {
+        let selected = match self.family_members.get(&source_type) {
+            Some(previous) if *previous != owner => None,
+            Some(previous) => *previous,
+            None => owner,
+        };
+        self.family_members.insert(source_type, selected);
+    }
+
+    pub(super) fn method(&mut self, expression: usize, source: usize) {
+        let target = match self.methods.get(&expression) {
+            Some(MethodTarget::Source(previous)) if *previous != source => MethodTarget::InstanceDependent,
+            Some(MethodTarget::InstanceDependent) => MethodTarget::InstanceDependent,
+            _ => MethodTarget::Source(source),
+        };
+        self.methods.insert(expression, target);
+    }
+}
+pub(super) fn finish(compiler: &mut Compiler<'_>) -> Option<Evidence> {
+    let mut evidence = compiler.semantic_evidence.take()?;
+    for (function, types) in &compiler.definition_types {
+        evidence.definitions.insert(*function);
+        types.semantic(compiler.source, &mut evidence);
+    }
+    // Definition-site choices are stronger than the sampled concrete instances.
+    for (expression, selection) in &compiler.method_selections {
+        let target = match &selection.target {
+            generic_check::MethodTarget::Builtin => MethodTarget::Builtin,
+            generic_check::MethodTarget::Source(source) => MethodTarget::Source(*source),
+            generic_check::MethodTarget::AppliedTrait(declaration, _)
+            | generic_check::MethodTarget::Trait(crate::generics::TraitIdentity::Applied(declaration, _, _))
+            | generic_check::MethodTarget::Trait(crate::generics::TraitIdentity::Declared(declaration)) => MethodTarget::Trait(*declaration),
+            generic_check::MethodTarget::Trait(crate::generics::TraitIdentity::Builtin(name)) => MethodTarget::BuiltinTrait(name.clone()),
+            generic_check::MethodTarget::Trait(crate::generics::TraitIdentity::Unknown(_)) => MethodTarget::InstanceDependent,
+        };
+        evidence.methods.insert(*expression, target);
+    }
+    Some(evidence)
+}
+
+pub fn source_module_name(value: &str) -> String {
+    if value == "$std" { "std".to_string() }
+    else if value.starts_with("$std::") { format!("std::{}", &value[6usize..]) }
+    else { value.to_string() }
+}
+/// Convert only resolver declaration or module scope names, never display or intrinsic names.
+pub fn declaration_path(value: &str) -> String {
+    if value == "$std" { "std".to_string() }
+    else if value.starts_with("$std::") { format!("std::{}", &value[6usize..]) }
+    else if value == "std" || value.starts_with("std::") { format!("crate::{value}") }
+    else { value.to_string() }
+}
+// The resolved declaration owner is independent of source/function arena
+// positions. Both lowering routes use this definition at instantiation.
+pub(crate) fn implementation_origin(program: &a::Program, index: usize) -> String {
+    let value = &program.impls[index];
+    let target = identity_type_name(program, value.target);
+    match value.trait_ty {
+        Some(ty) => format!("<{target} as {}>", identity_type_name(program, ty)),
+        None => target,
+    }
+}
+pub(crate) fn trait_origin(program: &a::Program, index: usize) -> String {
+    let value = &program.traits[index];
+    declaration_path(&crate::names::qualified(&value.module, &value.name))
+}
+pub(crate) fn function_origin(program: &a::Program, index: usize) -> String {
+    let function = &program.functions[index];
+    match program.function_owner(a::FunctionId { index }) {
+        a::FunctionOwner::Free => declaration_path(&crate::names::qualified(&function.module, &function.name)),
+        a::FunctionOwner::Trait(owner) => format!("{}::{}", trait_origin(program, owner.index), function.name),
+        a::FunctionOwner::Implementation(owner) => format!("{}::{}", implementation_origin(program, owner.index), function.name),
+    }
+}
+pub(crate) fn family_origin(program: &a::Program, key: &str) -> String {
+    for which in 0usize..4usize {
+        let prefix = match which {
+            0usize => "$family::implementation:",
+            1usize => "$family::trait:",
+            2usize => "$family::self-lookup:",
+            _ => "$family::bound:",
+        };
+        if !key.starts_with(prefix) { continue; }
+        let rest = &key[prefix.len()..];
+        let (before, number, after) = if prefix == "$family::bound:" {
+            let Some(last) = rest.rfind(':') else { return key.to_string(); };
+            let Some(owner) = rest[..last].rfind(':') else { return key.to_string(); };
+            (&rest[..owner + 1usize], &rest[owner + 1usize..last], &rest[last..])
+        } else if prefix == "$family::self-lookup:" {
+            let Some(at) = rest.find(':') else { return key.to_string(); };
+            ("", &rest[..at], &rest[at..])
+        } else { ("", rest, "") };
+        let Ok(index) = number.parse::<usize>() else { return key.to_string(); };
+        let origin = if prefix == "$family::implementation:" {
+            if index >= program.impls.len() { return key.to_string(); }
+            implementation_origin(program, index)
+        } else {
+            if index >= program.traits.len() { return key.to_string(); }
+            trait_origin(program, index)
+        };
+        return format!("{prefix}{before}{}{after}", crate::names::with_origin(number, &origin));
+    }
+    key.to_string()
+}
+pub fn source_type_name(program: &a::Program, ty: usize) -> String {
+    type_name_form(program, ty, false)
+}
+pub fn identity_type_name(program: &a::Program, ty: usize) -> String {
+    type_name_form(program, ty, true)
+}
+fn type_name_form(program: &a::Program, ty: usize, canonical: bool) -> String {
+    if let Some(form) = program.impl_traits.get(&ty) {
+        let mut out = "impl ".to_string();
+        for (index, bound) in form.bounds.iter().enumerate() {
+            if index != 0usize { out.push_str(" + "); }
+            out.push_str(&type_name_form(program, *bound, canonical));
+        }
+        return out;
+    }
+    match &program.types[ty].kind {
+        a::Type::Infer => "_".to_string(),
+        a::Type::Never => "!".to_string(),
+        a::Type::Path(path) => {
+            let mut out = if let Some(qualification) = &path.qualification {
+                if let Some(trait_ty) = qualification.trait_ty {
+                    format!("<{} as {}>::{}", type_name_form(program, qualification.receiver, canonical),
+                        type_name_form(program, trait_ty, canonical), path.name)
+                } else {
+                    format!("{}::{}", type_name_form(program, qualification.receiver, canonical), path.name)
+                }
+            } else if canonical {
+                // Only a resolved declaration establishes which crate owns this path.
+                if path.declaration.is_some() { declaration_path(&path.name) } else { path.name.clone() }
+            } else { source_module_name(&path.name) };
+            if !path.args.is_empty() || !path.bindings.is_empty() {
+                out.push('<');
+                for (index, argument) in path.args.iter().enumerate() {
+                    if index != 0 { out.push_str(", "); }
+                    out.push_str(&type_name_form(program, *argument, canonical));
+                }
+                for (index, binding) in path.bindings.iter().enumerate() {
+                    if index != 0 || !path.args.is_empty() { out.push_str(", "); }
+                    out.push_str(&binding.name);
+                    out.push_str(" = ");
+                    out.push_str(&type_name_form(program, binding.value, canonical));
+                }
+                out.push('>');
+            }
+            if program.relaxed_bounds.contains(&ty) { format!("?{out}") } else { out }
+        }
+        a::Type::Ref { mutable, lifetime, inner } => {
+            let mut out = "&".to_string();
+            if !lifetime.is_empty() { out.push_str(lifetime); out.push(' '); }
+            if *mutable { out.push_str("mut "); }
+            out.push_str(&type_name_form(program, *inner, canonical)); out
+        }
+        a::Type::Slice(inner) => format!("[{}]", type_name_form(program, *inner, canonical)),
+        a::Type::Array { inner, len } => {
+            let length = if canonical { len } else {
+                program.array_length_constants.get(&ty).map_or(len, |(_, name)| name)
+            };
+            format!("[{}; {}]", type_name_form(program, *inner, canonical), length)
+        }
+        a::Type::Tuple(values) => {
+            let mut out = "(".to_string();
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 { out.push_str(", "); }
+                out.push_str(&type_name_form(program, *value, canonical));
+            }
+            if values.len() == 1usize { out.push(','); }
+            out.push(')'); out
+        }
+        a::Type::Dyn(bounds) => {
+            let mut out = "dyn ".to_string();
+            for (index, bound) in bounds.iter().enumerate() {
+                if index != 0usize { out.push_str(" + "); }
+                out.push_str(&type_name_form(program, *bound, canonical));
+            }
+            out
+        }
+        a::Type::Function { params, result, authority } => {
+            let mut parameters = Vec::new();
+            for parameter in params { parameters.push(type_name_form(program, *parameter, canonical)); }
+            callable_type_name(&parameters, &type_name_form(program, *result, canonical), authority)
+        }
+    }
+}
+
+pub(super) fn callable_type_name(params: &[String], result: &str, authority: &[String]) -> String {
+    let mut out = "fn".to_string();
+    if !authority.is_empty() {
+        out.push('[');
+        for (index, operation) in authority.iter().enumerate() {
+            if index != 0usize { out.push(','); }
+            out.push_str(operation);
+        }
+        out.push(']');
+    }
+    out.push('(');
+    for (index, parameter) in params.iter().enumerate() {
+        if index != 0usize { out.push_str(", "); }
+        out.push_str(parameter);
+    }
+    out.push_str(") -> "); out.push_str(result); out
+}
+
+pub fn intrinsic_method_name(name: &str) -> bool {
+    use super::methods::{self, Receiver};
+    if generic_check::BuiltinMethod::named(name).is_some() { return true; }
+    let mut receiver = Receiver::Integer;
+    loop {
+        if methods::direct(receiver, name).is_some() { return true; }
+        // Exhaustive traversal keeps a new receiver class from silently escaping
+        // the semantic-operation spelling guard.
+        receiver = match receiver {
+            Receiver::Integer => Receiver::Float,
+            Receiver::Float => Receiver::Character,
+            Receiver::Character => Receiver::Text,
+            Receiver::Text => Receiver::Vector,
+            Receiver::Vector => Receiver::Array,
+            Receiver::Array => Receiver::Slice,
+            Receiver::Slice => Receiver::World,
+            Receiver::World => Receiver::Arguments,
+            Receiver::Arguments => Receiver::Environment,
+            Receiver::Environment => Receiver::ExitStatus,
+            Receiver::ExitStatus => Receiver::Stdout,
+            Receiver::Stdout => Receiver::Stdin,
+            Receiver::Stdin => Receiver::Stderr,
+            Receiver::Stderr => Receiver::Directory,
+            Receiver::Directory => Receiver::ReadDirectory,
+            Receiver::ReadDirectory => Receiver::ReadFile,
+            Receiver::ReadFile => Receiver::ForeignCommand,
+            Receiver::ForeignCommand => Receiver::ForeignSession,
+            Receiver::ForeignSession => Receiver::Image,
+            Receiver::Image => Receiver::Channel,
+            Receiver::Channel => Receiver::Worker,
+            Receiver::Worker => Receiver::ReadRegion,
+            Receiver::ReadRegion => Receiver::NullDevice,
+            Receiver::NullDevice => Receiver::File,
+            Receiver::File => Receiver::Process,
+            Receiver::Process => Receiver::Clock,
+            Receiver::Clock => Receiver::Child,
+            Receiver::Child => Receiver::Listener,
+            Receiver::Listener => Receiver::Connector,
+            Receiver::Connector => Receiver::TcpPort,
+            Receiver::TcpPort => Receiver::TemporaryFiles,
+            Receiver::TemporaryFiles => Receiver::Readiness,
+            Receiver::Readiness => Receiver::Entropy,
+            Receiver::Entropy => Receiver::Stop,
+            Receiver::Stop => Receiver::Other,
+            Receiver::Other => break,
+        };
+    }
+    false
+}
+
+pub(crate) fn closed_source_owner(program: &a::Program, index: usize) -> bool {
+    let function = &program.functions[index];
+    if function.generics.iter().any(|parameter| !parameter.lifetime) { return false; }
+    match program.function_owner(a::FunctionId { index }) {
+        a::FunctionOwner::Free => true,
+        a::FunctionOwner::Implementation(owner) =>
+            program.impls[owner.index].generics.iter().all(|parameter| parameter.lifetime),
+        a::FunctionOwner::Trait(_) => false,
+    }
+}

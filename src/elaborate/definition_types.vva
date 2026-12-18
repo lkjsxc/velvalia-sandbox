@@ -1,0 +1,3375 @@
+//! Definition-local inference. The graph records structural type constraints
+//! before IR construction; integer fallback happens only after those constraints
+//! have propagated. Method selection and ownership remain checked separately.
+use super::{Bindings, Compiler, Result, a, err, ir, is_copy};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod capabilities;
+mod closures;
+mod method_headers;
+mod primitive_methods;
+mod numeric_operators;
+mod pattern_equations;
+mod projection_equations;
+mod qualified_types;
+mod type_families;
+mod source_types;
+mod semantic;
+
+type Variable = usize;
+fn context(mut problem: a::Diagnostic, message: &str) -> a::Diagnostic {
+    problem.message = format!("{message}: {}", problem.message);
+    problem
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Shape {
+    Atom(String),
+    Rigid(String),
+    Constant(usize),
+    ConstantRigid(String),
+    ConstantProduct(Vec<Variable>),
+    Projected(a::DeclarationId, String),
+    Projection(a::DeclarationId, String, Variable, Vec<Variable>),
+    Source(a::TypeId),
+    Dyn(usize),
+    Function(Vec<Variable>, Variable, Vec<String>),
+    Opaque(a::TypeId, Vec<String>, Vec<Variable>),
+    Vec(Variable),
+    Box(Variable),
+    Ref(bool, Variable),
+    Slice(Variable),
+    Array(Variable, Variable),
+    Tuple(Vec<Variable>),
+    Nominal(a::DeclarationId, Vec<Variable>),
+    Closure(a::ExprId, Vec<Variable>),
+    // Declaration-order application arguments, then value parameters and result.
+    FunctionItem(usize, Vec<Variable>),
+    Never,
+}
+impl Shape {
+    fn children(&self) -> Vec<Variable> {
+        match self {
+            Self::Vec(v) | Self::Box(v) | Self::Ref(_, v) | Self::Slice(v) => {
+                vec![*v]
+            }
+            Self::Array(element, length) => vec![*element, *length],
+            Self::Function(params, result, _) => {
+                let mut children = params.clone(); children.push(*result); children
+            }
+            Self::Projection(_, _, receiver, arguments) => {
+                let mut children = vec![*receiver]; children.extend_from_slice(arguments); children
+            }
+            Self::ConstantProduct(v) | Self::Tuple(v) | Self::Nominal(_, v)
+            | Self::Closure(_, v) | Self::FunctionItem(_, v) | Self::Opaque(_, _, v) => v.clone(),
+            _ => Vec::new(),
+        }
+    }
+    fn primitive(&self) -> super::methods::Receiver {
+        use super::methods::Receiver;
+        match self {
+            Self::Atom(name) if integer_name(name) => Receiver::Integer,
+            Self::Atom(name) if name == "char" => Receiver::Character,
+            Self::Atom(name) if matches!(name.as_str(), "f32" | "f64") => Receiver::Float,
+            Self::Atom(name) if name == "str" => Receiver::Text,
+            Self::Atom(name) if name == "World" => Receiver::World,
+            Self::Atom(name) if name == "Arguments" => Receiver::Arguments,
+            Self::Atom(name) if name == "Environment" => Receiver::Environment,
+            Self::Atom(name) if name == "ExitStatus" => Receiver::ExitStatus,
+            Self::Atom(name) if name == "Stdout" => Receiver::Stdout,
+            Self::Atom(name) if name == "Stdin" => Receiver::Stdin,
+            Self::Atom(name) if name == "Stderr" => Receiver::Stderr,
+            Self::Atom(name) if name == "Directory" => Receiver::Directory,
+            Self::Atom(name) if name == "ReadDirectory" => Receiver::ReadDirectory,
+            Self::Atom(name) if name == "ReadFile" => Receiver::ReadFile,
+            Self::Atom(name) if name == "Image" => Receiver::Image,
+            Self::Atom(name) if name == "Channel" => Receiver::Channel,
+            Self::Atom(name) if name == "Worker" => Receiver::Worker,
+            Self::Atom(name) if name == "ReadRegion" => Receiver::ReadRegion,
+            Self::Atom(name) if name == "ForeignCommand" => Receiver::ForeignCommand,
+            Self::Atom(name) if name == "ForeignSession" => Receiver::ForeignSession,
+            Self::Atom(name) if name == "NullDevice" => Receiver::NullDevice,
+            Self::Atom(name) if name == "File" => Receiver::File,
+            Self::Atom(name) if name == "Process" => Receiver::Process,
+            Self::Atom(name) if name == "Clock" => Receiver::Clock,
+            Self::Atom(name) if name == "Child" => Receiver::Child,
+            Self::Atom(name) if name == "Listener" => Receiver::Listener,
+            Self::Atom(name) if name == "Connector" => Receiver::Connector,
+            Self::Atom(name) if name == "TcpPort" => Receiver::TcpPort,
+            Self::Atom(name) if name == "TemporaryFiles" => Receiver::TemporaryFiles,
+            Self::Atom(name) if name == "Readiness" => Receiver::Readiness,
+            Self::Atom(name) if name == "Entropy" => Receiver::Entropy,
+            Self::Atom(name) if name == "Stop" => Receiver::Stop,
+            Self::Vec(_) => Receiver::Vector,
+            Self::Array(_, _) => Receiver::Array,
+            Self::Slice(_) => Receiver::Slice,
+            _ => Receiver::Other,
+        }
+    }
+    fn integer(&self) -> bool {
+        matches!(self, Self::Atom(name) if integer_name(name))
+    }
+}
+fn integer_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "u128" | "i128" | "isize" | "usize"
+    )
+}
+fn integer_suffix(text: &str) -> Option<&'static str> {
+    if text.ends_with("usize") {
+        Some("usize")
+    } else if text.ends_with("isize") {
+        Some("isize")
+    } else if text.ends_with("i128") {
+        Some("i128")
+    } else if text.ends_with("u128") {
+        Some("u128")
+    } else if text.ends_with("i64") {
+        Some("i64")
+    } else if text.ends_with("u64") {
+        Some("u64")
+    } else if text.ends_with("i32") {
+        Some("i32")
+    } else if text.ends_with("u32") {
+        Some("u32")
+    } else if text.ends_with("i16") {
+        Some("i16")
+    } else if text.ends_with("u16") {
+        Some("u16")
+    } else if text.ends_with("i8") {
+        Some("i8")
+    } else if text.ends_with("u8") {
+        Some("u8")
+    } else {
+        None
+    }
+}
+#[derive(Clone)]
+struct Node {
+    parent: Variable,
+    rank: usize,
+    shape: Option<Shape>,
+    integer: bool,
+    float: bool,
+    // An unresolved source operation can still constrain this component later.
+    // Do not manufacture a numeric default at that unresolved boundary.
+    blocked: bool,
+    // Expression operations establish their own result types before coercions.
+    producers: usize,
+}
+
+pub(super) struct DefinitionTypes {
+    nodes: Vec<Node>,
+    result: Variable,
+    expressions: BTreeMap<a::ExprId, Variable>,
+    bindings: BTreeMap<a::PatternId, Variable>,
+    family_members: BTreeMap<a::TypeId, Option<usize>>,
+    // Values are inference variables here, and resolved types in Types below.
+    method_applications: BTreeMap<a::ExprId, MethodApplication>,
+    call_applications: BTreeMap<a::ExprId, CallApplication>,
+    defaulted_indices: BTreeSet<a::ExprId>,
+    closures: BTreeMap<a::ExprId, closures::Closure>,
+    local_paths: Vec<(a::ExprId, super::semantic::LocalTarget)>,
+    semantic_bindings: Vec<(a::PatternId, Variable)>,
+    dimension_equations: Vec<(Variable, Variable, a::Span)>,
+}
+#[derive(Clone)]
+pub(super) struct MethodApplication {
+    pub(super) implementation: usize,
+    pub(super) method: usize,
+    pub(super) arguments: BTreeMap<String, usize>,
+}
+#[derive(Clone)]
+pub(super) struct CallApplication {
+    pub(super) function: usize,
+    pub(super) arguments: BTreeMap<String, usize>,
+}
+#[derive(Clone, Default)]
+pub(super) struct Types {
+    pub(super) expressions: BTreeMap<a::ExprId, usize>,
+    pub(super) bindings: BTreeMap<a::PatternId, usize>,
+    pub(super) method_applications: BTreeMap<a::ExprId, MethodApplication>,
+    pub(super) call_applications: BTreeMap<a::ExprId, CallApplication>,
+    pub(super) defaulted_indices: BTreeSet<a::ExprId>,
+}
+impl DefinitionTypes {
+    pub(super) fn result_type(&self, compiler: &mut Compiler<'_>,
+        substitutions: &BTreeMap<String, usize>, span: a::Span) -> Result<usize> {
+        self.materialize(self.result, compiler, substitutions, &mut BTreeMap::new(), span)?
+            .ok_or_else(|| err(span, "E_TYPE", "cannot infer the hidden result type of impl Trait"))
+    }
+    fn root(&self, mut v: Variable) -> Variable {
+        while self.nodes[v].parent != v {
+            v = self.nodes[v].parent;
+        }
+        v
+    }
+    fn shape(&self, v: Variable) -> Option<Shape> {
+        self.nodes[self.root(v)].shape.clone()
+    }
+
+    pub(super) fn instantiate(
+        &self,
+        compiler: &mut Compiler<'_>,
+        substitutions: &BTreeMap<String, usize>,
+    ) -> Result<Types> {
+        let mut known = BTreeMap::new();
+        for (left, right, span) in &self.dimension_equations {
+            let left = self.materialize(*left, compiler, substitutions, &mut known, *span)?;
+            let right = self.materialize(*right, compiler, substitutions, &mut known, *span)?;
+            match (left, right) {
+                (Some(left), Some(right)) if left == right => {}
+                (Some(_), Some(_)) => return Err(err(*span, "E_TYPE", "dimension products differ")),
+                _ => return Err(err(*span, "E_TYPE", "dimension product factors need explicit const arguments")),
+            }
+        }
+        let mut result = Types::default();
+        result.defaulted_indices = self.defaulted_indices.clone();
+        for (expression, v) in &self.expressions {
+            let span = compiler.source.exprs[*expression].span;
+            if let Some(ty) = self.materialize(*v, compiler, substitutions, &mut known, span)? {
+                result.expressions.insert(*expression, ty);
+            }
+        }
+        for (pattern, v) in &self.bindings {
+            let span = compiler.source.patterns[*pattern].span;
+            if let Some(ty) = self.materialize(*v, compiler, substitutions, &mut known, span)? {
+                result.bindings.insert(*pattern, ty);
+            }
+        }
+        for (expression, application) in &self.call_applications {
+            let span = compiler.source.exprs[*expression].span;
+            let mut arguments = BTreeMap::new();
+            for (name, variable) in &application.arguments {
+                if let Some(ty) = self.materialize(*variable, compiler, substitutions, &mut known, span)? {
+                    arguments.insert(name.clone(), ty);
+                }
+            }
+            result.call_applications.insert(*expression, CallApplication {
+                function: application.function, arguments,
+            });
+        }
+        for (expression, application) in &self.method_applications {
+            let span = compiler.source.exprs[*expression].span;
+            let mut arguments = BTreeMap::new();
+            let mut complete = true;
+            for (name, variable) in &application.arguments {
+                if let Some(ty) = self.materialize(*variable, compiler, substitutions, &mut known, span)? {
+                    arguments.insert(name.clone(), ty);
+                } else if compiler.source.impls[application.implementation].generics.iter()
+                    .any(|parameter| !parameter.lifetime && parameter.name == *name) {
+                    // An incomplete implementation cannot establish eligibility.
+                    // A method-local argument may still be inferred when its
+                    // value expression is lowered; keep the complete impl proof.
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                result.method_applications.insert(*expression, MethodApplication {
+                    implementation: application.implementation, method: application.method, arguments,
+                });
+            }
+        }
+        Ok(result)
+    }
+
+    fn materialize(
+        &self,
+        v: Variable,
+        compiler: &mut Compiler<'_>,
+        substitutions: &BTreeMap<String, usize>,
+        known: &mut BTreeMap<Variable, Option<usize>>,
+        span: a::Span,
+    ) -> Result<Option<usize>> {
+        let root = self.root(v);
+        let mut pending = vec![(root, false)];
+        while let Some((id, ready)) = pending.pop() {
+            let id = self.root(id);
+            if known.contains_key(&id) {
+                continue;
+            }
+            let Some(shape) = self.nodes[id].shape.clone() else {
+                known.insert(id, None);
+                continue;
+            };
+            let children = shape.children();
+            if !ready && !children.is_empty() {
+                pending.push((id, true));
+                let mut next = children.len();
+                while next > 0 {
+                    next -= 1;
+                    pending.push((self.root(children[next]), false));
+                }
+                continue;
+            }
+            let mut values: Vec<usize> = Vec::new();
+            let mut complete = true;
+            for child in children {
+                match *known.get(&self.root(child)).unwrap() {
+                    Some(value) => values.push(value),
+                    None => complete = false,
+                }
+            }
+            if !complete {
+                known.insert(id, None);
+                continue;
+            }
+            if matches!(shape, Shape::Vec(_) | Shape::Array(..))
+                || (matches!(shape, Shape::Box(_)) && !matches!(compiler.types[values[0]].kind, ir::TypeKind::Dyn { .. }))
+            {
+                compiler.check_owned_element(values[0], span)?;
+            }
+            let ty = match shape {
+                Shape::Atom(name) => {
+                    let named = match compiler.type_names.get(&name) {
+                        Some(ty) => Some(*ty),
+                        None => None,
+                    };
+                    if let Some(ty) = named {
+                        Some(ty)
+                    } else if name == "()" {
+                        Some(ir::UNIT)
+                    } else {
+                        Some(compiler.named_type(
+                            &a::Path {
+                                qualification: None, bindings: Vec::new(),
+                                declaration: None,
+                                name,
+                                args: Vec::new(),
+                            },
+                            substitutions,
+                            span,
+                        )?)
+                    }
+                }
+                Shape::Projection(declaration, member, _, _) => {
+                    let a::Item::Trait(owner) = compiler.source.declarations[declaration].item else {
+                        return Err(err(span, "E_TRAIT", "qualified projection requires a declared trait"));
+                    };
+                    let count = compiler.source.traits[owner].generics.len();
+                    let identity = crate::generics::TraitIdentity::application(owner, values[1usize..1usize + count].to_vec());
+                    Some(compiler.associated_family_for_identity(values[0], &identity, &member, &values[1usize + count..], span)?)
+                }
+                Shape::Rigid(name) | Shape::ConstantRigid(name) => substitutions.get(&name).copied(),
+                Shape::Constant(value) => Some(compiler.constant(value)),
+                Shape::ConstantProduct(_) => Some(compiler.constant_product(&values, span)?),
+                Shape::Projected(_, name) => {
+                    if let Some(value) = substitutions.get(&name) { Some(*value) }
+                    else {
+                        let first = name.find("::").unwrap_or(name.len());
+                        let known = substitutions.contains_key(&name[..first].to_string());
+                        if known {
+                            Some(compiler.named_type(&a::Path { qualification: None, bindings: Vec::new(), declaration: None, name, args: Vec::new() },
+                                substitutions, span)?)
+                        } else { None }
+                    }
+                }
+                Shape::Source(source) => compiler.resolve_if_known(source, substitutions)?,
+                Shape::Dyn(owner) => Some(compiler.dyn_interface(owner, span)?),
+                Shape::Function(params, _, authority) => {
+                    let result = values[params.len()];
+                    values.truncate(params.len());
+                    Some(compiler.borrowed_callable_type(values, result, authority, span)?)
+                }
+                Shape::Opaque(source, names, _) => {
+                    let mut captured = BTreeMap::new();
+                    for index in 0..names.len() { captured.insert(names[index].clone(), values[index]); }
+                    Some(compiler.opaque_type(source, &captured)?)
+                }
+                Shape::Vec(_) => {
+                    Some(compiler.intern(String::new(), ir::TypeKind::Vec { inner: values[0] }))
+                }
+                Shape::Box(_) => {
+                    Some(compiler.intern(String::new(), ir::TypeKind::Box { inner: values[0] }))
+                }
+                Shape::Ref(mutable, _) => {
+                    if mutable && matches!(compiler.types[values[0]].kind, ir::TypeKind::Str) {
+                        return Err(err(
+                            span,
+                            "E_UNSUPPORTED",
+                            "mutable str views are not implemented",
+                        ));
+                    }
+                    if mutable && matches!(compiler.types[values[0]].kind, ir::TypeKind::Function { .. }) {
+                        return Err(err(span, "E_UNSUPPORTED", "borrowed callable references must be shared"));
+                    }
+                    Some(compiler.reference(values[0], mutable))
+                }
+                Shape::Slice(_) => Some(compiler.intern(
+                    String::new(),
+                    ir::TypeKind::Slice {
+                        inner: values[0],
+                        mutable: false,
+                    },
+                )),
+                Shape::Array(_, _) => Some(compiler.array_type(values[0], values[1], span)?),
+                Shape::Tuple(_) => {
+                    if values.is_empty() {
+                        Some(ir::UNIT)
+                    } else {
+                        let mut fields = Vec::new();
+                        for index in 0..values.len() {
+                            fields.push(ir::Field {
+                                name: format!("{index}"),
+                                ty: values[index],
+                            });
+                        }
+                        let mut copy = true;
+                        for field in &fields {
+                            if !is_copy(&compiler.types, field.ty) {
+                                copy = false;
+                                break;
+                            }
+                        }
+                        Some(compiler.intern(String::new(), ir::TypeKind::Struct { sealed: false, must_consume: false, fields, copy }))
+                    }
+                }
+                Shape::Nominal(declaration, _) => {
+                    Some(compiler.nominal_type(declaration, values, span)?)
+                }
+                Shape::FunctionItem(source, _) => {
+                    let application = values.len() - compiler.source.functions[source].params.len() - 1;
+                    Some(compiler.function_item_type(source, &values[..application], &values[application..], span)?)
+                }
+                Shape::Closure(expression, _) => {
+                    let closure = self.closures.get(&expression).unwrap();
+                    let capture_count = closure.captures.len();
+                    let mut captures = Vec::new();
+                    let mut index = 0;
+                    while index < closure.captures.len() && index < values.len() {
+                        let capture = &closure.captures[index];
+                        captures.push(super::closures::VariableCapture {
+                            name: capture.name.clone(),
+                            ty: values[index],
+                            uses: capture.uses.clone(),
+                        });
+                        index += 1;
+                    }
+                    Some(compiler.closure_type(
+                        expression,
+                        closure.source_function,
+                        substitutions,
+                        captures,
+                        values[capture_count..values.len() - 1].to_vec(),
+                        *values.last().unwrap(),
+                    ))
+                }
+                Shape::Never => None,
+            };
+            known.insert(id, ty);
+        }
+        Ok(*known.get(&root).unwrap())
+    }
+}
+fn parameters(source: &a::Program, declaration: a::DeclarationId) -> Vec<String> {
+    let parameters = match source.declarations[declaration].item {
+        a::Item::Struct(i) => &source.structs[i].generics,
+        a::Item::Enum(i) => &source.enums[i].generics,
+        a::Item::Alias(i) => &source.aliases[i].generics,
+        _ => return Vec::new(),
+    };
+    let mut names = Vec::new();
+    for parameter in parameters {
+        if !parameter.lifetime {
+            names.push(parameter.name.clone());
+        }
+    }
+    names
+}
+#[derive(Clone)]
+enum Obligation {
+    PatternTest {
+        pattern: a::PatternId,
+        subject: Variable,
+    },
+    Pattern {
+        pattern: a::PatternId,
+        subject: Variable,
+        mode: Option<bool>,
+        names: Vec<(String, Variable)>,
+    },
+    Projection {
+        receiver: Variable,
+        declaration: a::DeclarationId,
+        arguments: Vec<Variable>,
+        member: String,
+        result: Variable,
+        span: a::Span,
+    },
+    Callable {
+        receiver: Variable,
+        arguments: Vec<Variable>,
+        result: Variable,
+        span: a::Span,
+        produced: bool,
+        bound_call: Option<a::ExprId>,
+    },
+    Coercion {
+        source: Variable,
+        target: Variable,
+        span: a::Span,
+    },
+    Try {
+        target: Variable,
+        source: Variable,
+        result: Variable,
+        span: a::Span,
+    },
+    Unary {
+        source: Variable,
+        result: Variable,
+        span: a::Span,
+    },
+    Operator {
+        operation: super::numeric_operators::Operator,
+        left: Variable,
+        right: Variable,
+        left_value: Variable,
+        right_value: Variable,
+        result: Variable,
+        span: a::Span,
+    },
+    Deref {
+        source: Variable,
+        result: Variable,
+        span: a::Span,
+    },
+    Index {
+        expression: a::ExprId,
+        source: Variable,
+        index: Variable,
+        result: Variable,
+        range: bool,
+        span: a::Span,
+    },
+    Field {
+        source: Variable,
+        name: String,
+        result: Variable,
+        span: a::Span,
+    },
+    Method {
+        expression: a::ExprId,
+        receiver: Variable,
+        name: String,
+        types: Vec<a::TypeId>,
+        scope: a::ModuleId,
+        arguments: Vec<Variable>,
+        result: Variable,
+        span: a::Span,
+    },
+    Associated {
+        receiver: Variable,
+        name: String,
+        types: Vec<a::TypeId>,
+        scope: a::ModuleId,
+        arguments: Vec<Variable>,
+        result: Variable,
+        span: a::Span,
+    },
+}
+struct Infer<'a, 'b> {
+    source_function: usize,
+    capture_references: bool,
+    capture_frames: Vec<closures::Frame>,
+    callable_parameters: BTreeMap<String, (Vec<Variable>, Variable)>,
+    projections: Vec<BTreeMap<(a::DeclarationId, Vec<Variable>, String), Variable>>,
+    projection_headers: Vec<BTreeSet<(a::DeclarationId, Vec<Variable>, String)>>,
+    projection_bindings: BTreeMap<Variable, a::Span>,
+    trait_headers: Vec<(Variable, a::TypeId, Vec<Variable>, BTreeMap<String, Variable>)>,
+    projection_receivers: Vec<Variable>,
+    projection_ancestry: BTreeMap<usize, Vec<(usize, String, Vec<Variable>)>>,
+    source: &'a a::Program,
+    names: &'b crate::resolve::Resolver<'a>,
+    implementations: &'b crate::generics::ImplementationIndex,
+    definition: DefinitionTypes,
+    bindings: semantic::SourceBindings,
+    environment: BTreeMap<String, Variable>,
+    result: Variable,
+    waiting: Vec<Vec<usize>>,
+    obligations: Vec<Option<Obligation>>,
+    queue: Vec<usize>,
+    fallback: Vec<usize>,
+    ambiguous_operators: BTreeMap<usize, a::Span>,
+    queued: Vec<bool>,
+    field_types: BTreeMap<a::DeclarationId, BTreeMap<String, a::TypeId>>,
+    variant_fields: BTreeMap<a::DeclarationId, BTreeMap<String, Vec<a::Field>>>,
+    loops: Vec<(Variable, bool, bool)>,
+}
+impl Infer<'_, '_> {
+    fn fresh(&mut self, shape: Option<Shape>, integer: bool, blocked: bool) -> Variable {
+        let id = self.definition.nodes.len();
+        self.definition.nodes.push(Node {
+            parent: id,
+            rank: 0,
+            shape,
+            integer,
+            float: false,
+            blocked,
+            producers: if blocked { 1 } else { 0 },
+        });
+        self.waiting.push(Vec::new());
+        self.projections.push(BTreeMap::new());
+        self.projection_headers.push(BTreeSet::new());
+        id
+    }
+    fn unknown(&mut self) -> Variable {
+        self.fresh(None, false, false)
+    }
+    fn blocked(&mut self) -> Variable {
+        self.fresh(None, false, true)
+    }
+    fn operation_type(&mut self) -> Variable {
+        let id = self.unknown();
+        self.definition.nodes[id].producers = 1;
+        id
+    }
+    fn shaped(&mut self, shape: Shape) -> Variable {
+        self.fresh(Some(shape), false, false)
+    }
+    fn atom(&mut self, name: &str) -> Variable {
+        self.shaped(Shape::Atom(name.to_string()))
+    }
+    fn root(&mut self, v: Variable) -> Variable {
+        let root = self.definition.root(v);
+        let mut next = v;
+        while self.definition.nodes[next].parent != root {
+            let parent = self.definition.nodes[next].parent;
+            self.definition.nodes[next].parent = root;
+            next = parent;
+        }
+        root
+    }
+    fn shape(&self, v: Variable) -> Option<Shape> {
+        self.definition.shape(v)
+    }
+    fn dimension_product(&mut self, factors: &[Variable], span: a::Span) -> Result<Variable> {
+        let mut pending = factors.to_vec();
+        let mut coefficient = 1usize;
+        let mut zero = false;
+        let mut variables = BTreeMap::<Variable, usize>::new();
+        while let Some(value) = pending.pop() {
+            match self.shape(value) {
+                Some(Shape::Constant(0usize)) => zero = true,
+                Some(Shape::Constant(value)) => {
+                    coefficient = crate::generics::dimensions::multiply(coefficient, value).ok_or_else(||
+                        err(span, "E_CONST_OVERFLOW", "dimension product exceeds usize"))?;
+                }
+                Some(Shape::ConstantProduct(children)) => pending.extend_from_slice(&children),
+                None | Some(Shape::ConstantRigid(_)) => {
+                    let value = self.root(value);
+                    let count = variables.get(&value).copied().unwrap_or(0usize);
+                    variables.insert(value, count + 1usize);
+                }
+                _ => return Err(err(span, "E_TYPE", "dimension factors require const usize arguments")),
+            }
+        }
+        if variables.is_empty() { return Ok(self.shaped(Shape::Constant(if zero { 0usize } else { coefficient }))); }
+        let mut values = Vec::new();
+        if zero { values.push(self.shaped(Shape::Constant(0usize))); }
+        if coefficient != 1usize { values.push(self.shaped(Shape::Constant(coefficient))); }
+        for (value, count) in variables { for _ in 0usize..count { values.push(value); } }
+        if values.len() == 1usize { Ok(values[0]) } else { Ok(self.shaped(Shape::ConstantProduct(values))) }
+    }
+
+    fn display_variables(&self, variables: &[Variable]) -> String {
+        let mut result = String::new();
+        let mut first = true;
+        for variable in variables {
+            if !first {
+                result.push_str(", ");
+            }
+            first = false;
+            result.push_str(&self.display_variable(*variable));
+        }
+        result
+    }
+    fn display_variable(&self, variable: Variable) -> String {
+        match self.shape(variable) {
+            None => "_".to_string(),
+            Some(Shape::Atom(name) | Shape::Rigid(name) | Shape::ConstantRigid(name)) => name,
+            Some(Shape::Constant(value)) => format!("{value}"),
+            Some(Shape::ConstantProduct(values)) => format!("product({})", self.display_variables(&values)),
+            Some(Shape::Dyn(owner)) => {
+                let declaration = &self.source.traits[owner];
+                format!("dyn {}", crate::names::qualified(&declaration.module, &declaration.name))
+            }
+            Some(Shape::Function(params, result, authority)) => {
+                let mut names = Vec::new();
+                for parameter in params { names.push(self.display_variable(parameter)); }
+                super::semantic::callable_type_name(&names, &self.display_variable(result), &authority)
+            }
+            Some(Shape::Vec(inner)) => format!("Vec<{}>", self.display_variable(inner)),
+            Some(Shape::Box(inner)) => format!("Box<{}>", self.display_variable(inner)),
+            Some(Shape::Ref(mutable, inner)) => format!(
+                "&{}{}",
+                if mutable { "mut " } else { "" },
+                self.display_variable(inner)
+            ),
+            Some(Shape::Slice(inner)) => format!("[{}]", self.display_variable(inner)),
+            Some(Shape::Array(inner, count)) => format!("[{}; {}]", self.display_variable(inner), self.display_variable(count)),
+            Some(Shape::Tuple(fields)) => format!("({})", self.display_variables(&fields)),
+            Some(Shape::Nominal(declaration, args)) => {
+                let full_name = self.source.declarations[declaration].name.as_str();
+                let mut start = 0;
+                while full_name[start..].starts_with("$std::") {
+                    start += 6;
+                }
+                let name = &full_name[start..];
+                if args.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{name}<{}>", self.display_variables(&args))
+                }
+            }
+            Some(Shape::Projected(_, member)) | Some(Shape::Projection(_, member, _, _)) => format!("associated type {member}"),
+            Some(Shape::Opaque(id, _, _)) => super::semantic::source_type_name(self.source, id),
+            Some(Shape::Source(id)) => match &self.source.types[id].kind {
+                a::Type::Path(path) => path.name.clone(),
+                _ => "declared type".to_string(),
+            },
+            Some(Shape::Closure(..)) => "closure".to_string(),
+            Some(Shape::FunctionItem(index, _)) => format!("function item {}", self.source.functions[index].name),
+            Some(Shape::Never) => "!".to_string(),
+        }
+    }
+    fn never(&self, v: Variable) -> bool {
+        self.shape(v) == Some(Shape::Never)
+    }
+    fn occurs(&self, variable: Variable, within: Variable) -> bool {
+        let mut pending = vec![within];
+        let mut seen = std::collections::BTreeSet::<Variable>::new();
+        while let Some(id) = pending.pop() {
+            let id = self.definition.root(id);
+            if id == variable {
+                return true;
+            }
+            if seen.insert(id) {
+                if let Some(shape) = &self.definition.nodes[id].shape {
+                    for child in shape.children() {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
+        false
+    }
+    fn enqueue(&mut self, id: usize) {
+        if !self.queued[id] && self.obligations[id].is_some() {
+            self.queue.push(id);
+            self.queued[id] = true;
+        }
+    }
+    fn join_roots(
+        &mut self,
+        mut a: Variable,
+        mut b: Variable,
+        shape: Option<Shape>,
+    ) -> Vec<(Variable, Variable)> {
+        if self.definition.nodes[a].rank < self.definition.nodes[b].rank {
+            let previous = a;
+            a = b;
+            b = previous;
+        }
+        if self.definition.nodes[a].rank == self.definition.nodes[b].rank {
+            self.definition.nodes[a].rank += 1;
+        }
+        self.definition.nodes[b].parent = a;
+        self.definition.nodes[a].shape = shape;
+        self.definition.nodes[a].integer |= self.definition.nodes[b].integer;
+        self.definition.nodes[a].float |= self.definition.nodes[b].float;
+        self.definition.nodes[a].blocked |= self.definition.nodes[b].blocked;
+        self.definition.nodes[a].producers += self.definition.nodes[b].producers;
+        let waiting_a = std::mem::replace(&mut self.waiting[a], Vec::new());
+        let waiting_b = std::mem::replace(&mut self.waiting[b], Vec::new());
+        for id in waiting_a {
+            self.enqueue(id);
+        }
+        for id in waiting_b {
+            self.enqueue(id);
+        }
+        let mut equations = Vec::new();
+        for (key, value) in std::mem::replace(&mut self.projections[b], BTreeMap::new()) {
+            let key = self.projection_key(a, key.0, &key.1, &key.2);
+            if let Some(previous) = self.projections[a].insert(key, value) {
+                equations.push((previous, value));
+            }
+        }
+        for key in std::mem::replace(&mut self.projection_headers[b], BTreeSet::new()) {
+            self.projection_headers[a].insert(key);
+        }
+        equations
+    }
+    fn unify(&mut self, left: Variable, right: Variable, span: a::Span) -> Result<()> {
+        let mut pending = vec![(left, right)];
+        while let Some((left, right)) = pending.pop() {
+            let mut a = self.root(left);
+            let mut b = self.root(right);
+            if let Some(Shape::ConstantProduct(values)) = self.shape(a) { a = self.dimension_product(&values, span)?; }
+            if let Some(Shape::ConstantProduct(values)) = self.shape(b) { b = self.dimension_product(&values, span)?; }
+            if a == b {
+                continue;
+            }
+            let sa = self.shape(a);
+            let sb = self.shape(b);
+            if sa.is_some() && sb.is_some()
+                && (matches!(sa, Some(Shape::ConstantProduct(_))) || matches!(sb, Some(Shape::ConstantProduct(_)))) {
+                // A product cannot determine its individual factors. Preserve the
+                // equation and discharge it using exact substituted identities.
+                self.definition.dimension_equations.push((a, b, span));
+                continue;
+            }
+            if sa == Some(Shape::Never) || sb == Some(Shape::Never) {
+                continue;
+            }
+            let numeric = self.definition.nodes[a].integer || self.definition.nodes[b].integer;
+            if numeric
+                && sa
+                    .as_ref()
+                    .or(sb.as_ref())
+                    .is_some_and(|shape| !shape.integer())
+            {
+                // Opaque generic projections stay with the original type checker.
+                if matches!(
+                    sa,
+                    Some(Shape::Rigid(_) | Shape::Projected(_, _) | Shape::Projection(_, _, _, _) | Shape::Source(_))
+                ) || matches!(
+                    sb,
+                    Some(Shape::Rigid(_) | Shape::Projected(_, _) | Shape::Projection(_, _, _, _) | Shape::Source(_))
+                ) {
+                    continue;
+                }
+                return Err(err(
+                    span,
+                    "E_TYPE",
+                    "integer inference requires an integer type",
+                ));
+            }
+            let float = self.definition.nodes[a].float || self.definition.nodes[b].float;
+            if float && (numeric || sa.as_ref().or(sb.as_ref()).is_some_and(|shape|
+                !matches!(shape, Shape::Atom(name) if matches!(name.as_str(), "f32" | "f64")))) {
+                if matches!(sa, Some(Shape::Rigid(_) | Shape::Projected(_, _) | Shape::Projection(_, _, _, _) | Shape::Source(_)))
+                    || matches!(sb, Some(Shape::Rigid(_) | Shape::Projected(_, _) | Shape::Projection(_, _, _, _) | Shape::Source(_))) {
+                    continue;
+                }
+                return Err(err(span, "E_TYPE", "float inference requires a floating-point type"));
+            }
+            let merge = match (&sa, &sb) {
+                (Some(Shape::Projection(ad, an, ar, aa)), Some(Shape::Projection(bd, bn, br, ba)))
+                    if ad == bd && an == bn && self.same_projection_receiver(*ar, *br)
+                        && self.same_trait_arguments(aa, ba) => true,
+                (None, _) | (_, None) => {
+                    if self.occurs(a, b) || self.occurs(b, a) {
+                        return Err(err(
+                            span,
+                            "E_TYPE",
+                            "inference would require an infinite type",
+                        ));
+                    }
+                    true
+                }
+                (Some(Shape::Vec(x)), Some(Shape::Vec(y)))
+                | (Some(Shape::Box(x)), Some(Shape::Box(y)))
+                | (Some(Shape::Slice(x)), Some(Shape::Slice(y))) => {
+                    pending.push((*x, *y));
+                    true
+                }
+                (Some(Shape::Array(x, nx)), Some(Shape::Array(y, ny))) => {
+                    pending.push((*x, *y));
+                    pending.push((*nx, *ny));
+                    true
+                }
+                (Some(Shape::Dyn(x)), Some(Shape::Dyn(y))) if x == y => true,
+                (Some(Shape::Function(xs, xr, xa)), Some(Shape::Function(ys, yr, ya)))
+                    if xs.len() == ys.len() && xa == ya => {
+                    for index in 0..xs.len() { pending.push((xs[index], ys[index])); }
+                    pending.push((*xr, *yr)); true
+                }
+                (Some(Shape::Constant(x)), Some(Shape::Constant(y))) if x == y => true,
+                (Some(Shape::ConstantRigid(x)), Some(Shape::ConstantRigid(y))) if x == y => true,
+                (Some(Shape::Constant(_) | Shape::ConstantRigid(_)), _)
+                | (_, Some(Shape::Constant(_) | Shape::ConstantRigid(_))) => {
+                    return Err(err(span, "E_TYPE", "distinct symbolic or literal array lengths cannot be equated"));
+                }
+                (Some(Shape::Ref(mx, x)), Some(Shape::Ref(my, y))) if mx == my => {
+                    pending.push((*x, *y));
+                    true
+                }
+                (Some(Shape::Tuple(xs)), Some(Shape::Tuple(ys))) if xs.len() == ys.len() => {
+                    for index in 0..xs.len() {
+                        pending.push((xs[index], ys[index]));
+                    }
+                    true
+                }
+                (Some(Shape::FunctionItem(nx, xs)), Some(Shape::FunctionItem(ny, ys)))
+                | (Some(Shape::Nominal(nx, xs)), Some(Shape::Nominal(ny, ys)))
+                    if nx == ny && xs.len() == ys.len() =>
+                {
+                    for index in 0..xs.len() {
+                        pending.push((xs[index], ys[index]));
+                    }
+                    true
+                }
+                (Some(Shape::Opaque(nx, names_x, xs)), Some(Shape::Opaque(ny, names_y, ys)))
+                    if nx == ny && names_x == names_y && xs.len() == ys.len() => {
+                    for index in 0..xs.len() { pending.push((xs[index], ys[index])); }
+                    true
+                }
+                (Some(Shape::FunctionItem(left, _)), Some(Shape::FunctionItem(right, _))) if left != right => {
+                    return Err(err(span, "E_TYPE", "distinct named function declaration identities"));
+                }
+                (Some(Shape::Nominal(left, _)), Some(Shape::Nominal(right, _)))
+                    if left != right =>
+                {
+                    return Err(err(
+                        span,
+                        "E_TYPE",
+                        &format!(
+                            "inference requires different declaration identities: {} and {}",
+                            self.source.declarations[*left].name,
+                            self.source.declarations[*right].name
+                        ),
+                    ));
+                }
+                (Some(Shape::Rigid(_) | Shape::Projected(_, _) | Shape::Projection(_, _, _, _) | Shape::Source(_)), _)
+                | (_, Some(Shape::Rigid(_) | Shape::Projected(_, _) | Shape::Projection(_, _, _, _) | Shape::Source(_))) => {
+                    sa == sb
+                }
+                _ if sa == sb => true,
+                _ => {
+                    return Err(err(
+                        span,
+                        "E_TYPE",
+                        &format!(
+                            "type mismatch: expected {}, found {}; help: make the expression and its declared context use the same type",
+                            self.display_variable(right),
+                            self.display_variable(left)
+                        ),
+                    ));
+                }
+            };
+            if merge {
+                for equation in self.join_roots(a, b, sa.or(sb)) {
+                    pending.push(equation);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn pending_operation(&self, mut variable: Variable) -> bool {
+        loop {
+            let root = self.definition.root(variable);
+            match self.shape(root) {
+                None => return self.definition.nodes[root].producers != 0,
+                Some(Shape::Ref(_, inner) | Shape::Box(inner)) => variable = inner,
+                _ => return false,
+            }
+        }
+    }
+    fn incoming_operation(&self, variable: Variable) -> bool {
+        let mut pending = vec![variable];
+        let mut seen = BTreeSet::new();
+        while let Some(variable) = pending.pop() {
+            let root = self.definition.root(variable);
+            if !seen.insert(root) { continue; }
+            match self.shape(root) {
+                None => {
+                    if self.definition.nodes[root].producers != 0 { return true; }
+                    // A match or block result can still await an arm's producer
+                    // through a coercion edge. A later &[T] argument must not
+                    // turn that unknown owned Vec<T> result into an unsized [T].
+                    for id in &self.waiting[root] {
+                        let Some(Obligation::Coercion { source, target, .. }) = &self.obligations[*id] else { continue; };
+                        let mut target = *target;
+                        loop {
+                            if self.definition.root(target) == root {
+                                pending.push(*source);
+                                break;
+                            }
+                            match self.shape(target) {
+                                Some(Shape::Ref(_, inner) | Shape::Box(inner)) => target = inner,
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                Some(Shape::Ref(_, inner) | Shape::Box(inner)) => pending.push(inner),
+                _ => {}
+            }
+        }
+        false
+    }
+    fn coercion_operation_pending(&self, from: Variable, to: Variable) -> bool {
+        if self.pending_operation(from) || self.pending_operation(to) { return true; }
+        // An unsized borrowed view must wait for the source's owned referent.
+        // Sized contexts still constrain ordinary constructor/closure unknowns;
+        // following every incoming equation would turn that inference cyclic.
+        if let (Some(Shape::Ref(_, source)), Some(Shape::Ref(_, target))) =
+            (self.shape(from), self.shape(to)) {
+            let view = match self.shape(target) {
+                Some(Shape::Slice(_)) => true,
+                Some(Shape::Atom(name)) => name == "str",
+                _ => false,
+            };
+            if view { return self.incoming_operation(source); }
+        }
+        false
+    }
+    fn coercion_pending(&self, from: Variable, to: Variable) -> bool {
+        // A known scalar target fixes the type even when its producer is still
+        // awaiting a method/projection contract. No reference coercion can
+        // change that choice; propagate it before numeric fallback.
+        if matches!(self.shape(to), Some(Shape::Atom(_))) {
+            return false;
+        }
+        if self.coercion_operation_pending(from, to) {
+            return true;
+        }
+        match (self.shape(from), self.shape(to)) {
+            (Some(Shape::Ref(_, _) | Shape::Box(_)), None) => true,
+            (Some(Shape::Ref(_, source)), Some(Shape::Ref(_, target))) => {
+                // An unannotated callable input may acquire its actual referent
+                // from the enclosing method. Do not infer str from &input before
+                // map_err (for example) supplies String and its ordinary coercion.
+                self.shape(source).is_none() || self.shape(target).is_none()
+            }
+            _ => false,
+        }
+    }
+    fn coerce(&mut self, from: Variable, to: Variable, span: a::Span) -> Result<()> {
+        if self.coercion_pending(from, to) {
+            self.obligation(Obligation::Coercion {
+                source: from,
+                target: to,
+                span,
+            });
+            return Ok(());
+        }
+        self.coerce_known(from, to, span)
+    }
+    fn coerce_known(&mut self, from: Variable, to: Variable, span: a::Span) -> Result<()> {
+        if let (Some(Shape::Box(payload)), Some(Shape::Box(interface))) = (self.shape(from), self.shape(to)) {
+            if matches!(self.shape(interface), Some(Shape::Dyn(_))) {
+                return self.coerce_referents(payload, interface, span);
+            }
+        }
+        if let (Some(Shape::Ref(fm, from)), Some(Shape::Ref(tm, to))) =
+            (self.shape(from), self.shape(to))
+        {
+            if tm && !fm {
+                return Ok(());
+            } // IR/type checking diagnoses an invalid mutable coercion.
+            return self.coerce_referents(from, to, span);
+        }
+        self.unify(from, to, span)
+    }
+    fn finish_operation(&mut self, variable: Variable) {
+        let root = self.root(variable);
+        self.definition.nodes[root].producers -= 1;
+        if self.definition.nodes[root].producers == 0 {
+            let waiting = std::mem::replace(&mut self.waiting[root], Vec::new());
+            for id in waiting {
+                self.enqueue(id);
+            }
+        }
+    }
+    fn coerce_referents(&mut self, mut from: Variable, to: Variable, span: a::Span) -> Result<()> {
+        if let Some(Shape::Function(params, result, _)) = self.shape(to) {
+            if matches!(self.shape(from), Some(Shape::Function(..))) { return self.unify(from, to, span); }
+            if let Some(Shape::Closure(expression, _)) = self.shape(from) {
+                let closure = self.definition.closures.get(&expression).unwrap().clone();
+                if closure.arguments.len() != params.len() {
+                    return Err(err(span, "E_TYPE", "borrowed callable parameter count differs"));
+                }
+                for index in 0..params.len() { self.unify(closure.arguments[index], params[index], span)?; }
+                self.unify(closure.result, result, span)?;
+                // Constrain only the signature. The concrete environment and
+                // its erased interface retain distinct definition identities.
+                return Ok(());
+            }
+            return Ok(()); // Construction checks the concrete shared closure.
+        }
+        if matches!(self.shape(to), Some(Shape::Dyn(_))) {
+            if matches!(self.shape(from), Some(Shape::Dyn(_))) { return self.unify(from, to, span); }
+            // Construction checks the concrete implementation. Unsizing never
+            // equates the concrete payload with its existential interface.
+            return Ok(());
+        }
+        let text = match self.shape(to) {
+            Some(Shape::Atom(name)) => name == "str",
+            _ => false,
+        };
+        if text {
+            if let Some(Shape::Nominal(declaration, _)) = self.shape(from) {
+                if self
+                    .names
+                    .library_type("string", "String", span)?
+                    .declaration
+                    == Some(declaration)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(Shape::Slice(element)) = self.shape(to) {
+            if let Some(Shape::Vec(source) | Shape::Array(source, _)) = self.shape(from) {
+                return self.unify(source, element, span);
+            }
+        }
+        while let Some(Shape::Box(inner)) = self.shape(from) {
+            if matches!(
+                self.shape(to),
+                None | Some(
+                    Shape::Box(_) | Shape::Rigid(_) | Shape::Projected(_, _) | Shape::Projection(_, _, _, _) | Shape::Source(_) | Shape::Opaque(..)
+                )
+            ) {
+                break;
+            }
+            from = inner;
+        }
+        self.unify(from, to, span)
+    }
+    fn obligation(&mut self, obligation: Obligation) {
+        let id = self.obligations.len();
+        let target = match &obligation {
+            Obligation::Coercion { target, .. } => Some(*target),
+            _ => None,
+        };
+        self.obligations.push(Some(obligation));
+        self.queued.push(false);
+        // Register the dependency when created, before another expression asks
+        // whether this result has a producer whose type is still unresolved.
+        if let Some(mut target) = target {
+            loop {
+                self.watch(target, id);
+                match self.shape(target) {
+                    Some(Shape::Ref(_, inner) | Shape::Box(inner)) => target = inner,
+                    _ => break,
+                }
+            }
+        }
+        self.enqueue(id);
+    }
+    fn locate_call_bounds(&mut self, first: usize, call: a::ExprId) {
+        // A computed callee can contain a call with its own bound arguments.
+        for index in first..self.obligations.len() {
+            match &mut self.obligations[index] {
+                Some(Obligation::Callable { produced: false, bound_call, .. })
+                    if bound_call.is_none() => *bound_call = Some(call),
+                _ => {}
+            }
+        }
+    }
+    fn watch(&mut self, variable: Variable, id: usize) {
+        let root = self.root(variable);
+        if !self.waiting[root].contains(&id) {
+            self.waiting[root].push(id);
+        }
+    }
+    fn strip_references(&mut self, mut variable: Variable, id: usize) -> Option<(Variable, Shape)> {
+        loop {
+            match self.shape(variable) {
+                Some(Shape::Ref(_, inner)) => variable = inner,
+                // A borrow guard has no members of its own: field, method and
+                // index selection continue at its payload.
+                Some(Shape::Nominal(declaration, arguments))
+                    if arguments.len() == 1usize
+                        && super::cells::guard_name(&self.source.declarations[declaration].name) =>
+                {
+                    variable = arguments[0usize]
+                }
+                Some(shape) => return Some((variable, shape)),
+                None => {
+                    self.watch(variable, id);
+                    return None;
+                }
+            }
+        }
+    }
+    fn nominal_environment(
+        &self,
+        declaration: a::DeclarationId,
+        args: &[Variable],
+    ) -> BTreeMap<String, Variable> {
+        let parameters = parameters(self.source, declaration);
+        let mut environment = BTreeMap::new();
+        let mut index = 0;
+        while index < parameters.len() && index < args.len() {
+            environment.insert(parameters[index].clone(), args[index]);
+            index += 1;
+        }
+        environment
+    }
+    fn struct_field_type(
+        &mut self,
+        declaration: a::DeclarationId,
+        name: &str,
+    ) -> Option<a::TypeId> {
+        if !self.field_types.contains_key(&declaration) {
+            let a::Item::Struct(index) = self.source.declarations[declaration].item else {
+                return None;
+            };
+            let mut fields = BTreeMap::new();
+            for field in &self.source.structs[index].fields {
+                fields.insert(field.name.clone(), field.ty);
+            }
+            self.field_types.insert(declaration, fields);
+        }
+        match self
+            .field_types
+            .get(&declaration)
+            .unwrap()
+            .get(&name.to_string())
+        {
+            Some(ty) => Some(*ty),
+            None => None,
+        }
+    }
+    fn enum_variant_fields(
+        &mut self,
+        declaration: a::DeclarationId,
+        name: &str,
+    ) -> Option<Vec<a::Field>> {
+        if !self.variant_fields.contains_key(&declaration) {
+            let a::Item::Enum(index) = self.source.declarations[declaration].item else {
+                return None;
+            };
+            let mut variants = BTreeMap::new();
+            for variant in &self.source.enums[index].variants {
+                variants.insert(variant.name.clone(), variant.fields.clone());
+            }
+            self.variant_fields.insert(declaration, variants);
+        }
+        self.variant_fields
+            .get(&declaration)
+            .unwrap()
+            .get(&name.to_string())
+            .cloned()
+    }
+    fn constructor(
+        &mut self,
+        path: &a::Path,
+        fields: &[(String, Variable)],
+        span: a::Span,
+    ) -> Result<Option<Variable>> {
+        let Some(declaration) = path.declaration else {
+            return Ok(None);
+        };
+        let params = parameters(self.source, declaration);
+        let mut arguments = Vec::new();
+        let environment = self.environment.clone();
+        for ty in &path.args {
+            if !matches!(&self.source.types[*ty].kind, a::Type::Path(p) if p.name.starts_with('\''))
+            {
+                arguments.push(self.source_type(*ty, &environment)?);
+            }
+        }
+        if arguments.is_empty() {
+            for _ in &params {
+                arguments.push(self.unknown());
+            }
+        } else if arguments.len() < params.len() {
+            let generics = crate::generics::defaults::parameters(self.source, declaration);
+            let mut declared = BTreeMap::new();
+            let mut position = 0usize;
+            for index in 0..generics.len() {
+                let parameter = &generics[index];
+                if parameter.lifetime { continue; }
+                if position >= arguments.len() {
+                    let Some(default) = parameter.default else { return Ok(None); };
+                    self.parameter_equations(&generics[..index], &mut declared, false)?;
+                    arguments.push(self.source_type(default, &declared)?);
+                }
+                declared.insert(parameter.name.clone(), arguments[position]);
+                position += 1usize;
+            }
+        }
+        if arguments.len() != params.len() {
+            return Ok(None);
+        }
+        let mut environment = BTreeMap::new();
+        for index in 0..params.len() {
+            environment.insert(params[index].clone(), arguments[index]);
+        }
+        let nominal = if let a::Item::Alias(index) = self.source.declarations[declaration].item {
+            let ty = self.source.aliases[index].ty;
+            self.source_type(ty, &environment)?
+        } else {
+            self.shaped(Shape::Nominal(declaration, arguments))
+        };
+        let Some(Shape::Nominal(declaration, arguments)) = self.shape(nominal) else {
+            return Ok(None);
+        };
+        let environment = self.nominal_environment(declaration, &arguments);
+        let declared = match self.source.declarations[declaration].item {
+            a::Item::Struct(index) => {
+                if path.name != self.source.declarations[path.declaration.unwrap()].name {
+                    return Ok(None);
+                }
+                self.source.structs[index].fields.clone()
+            }
+            a::Item::Enum(_) => {
+                let Some(separator) = path.name.rfind("::") else {
+                    return Ok(None);
+                };
+                let variant = &path.name.as_str()[separator + 2..];
+                let Some(fields) = self.enum_variant_fields(declaration, variant) else {
+                    return Ok(None);
+                };
+                fields
+            }
+            _ => return Ok(None),
+        };
+        let mut declared_fields = BTreeMap::new();
+        for field in declared {
+            declared_fields.insert(field.name.clone(), field);
+        }
+        let generic = !parameters(self.source, declaration).is_empty();
+        for (name, value) in fields {
+            if let Some(field) = declared_fields.get(name) {
+                let expected = self.source_type(field.ty, &environment)?;
+                let reason = if !generic {
+                    "constructor field type differs"
+                } else {
+                    "generic arguments disagree for constructor field"
+                };
+                self.coerce(*value, expected, span)
+                    .map_err(|problem| context(problem, reason))?;
+            }
+        }
+        Ok(Some(nominal))
+    }
+    fn call_signature(
+        &mut self,
+        expression: Option<a::ExprId>,
+        index: usize,
+        type_args: &[a::TypeId],
+        values: &[Variable],
+        span: a::Span,
+    ) -> Result<Variable> {
+        let (result, environment) = self.header_signature_environment(
+            index, type_args, values, BTreeMap::new(), 0, span)?;
+        if let Some(expression) = expression {
+            let mut arguments = BTreeMap::new();
+            for parameter in &self.source.functions[index].generics {
+                if !parameter.lifetime {
+                    if let Some(value) = environment.get(&parameter.name) {
+                        arguments.insert(parameter.name.clone(), *value);
+                    }
+                }
+            }
+            // An opaque result shares these variables with its advertised
+            // bounds. Later calls and result context may solve them; retain
+            // the exact callee application until ordinary call lowering.
+            if !arguments.is_empty() {
+                self.definition.call_applications.insert(expression, CallApplication {
+                    function: index, arguments,
+                });
+            }
+        }
+        Ok(result)
+    }
+    fn header_signature(
+        &mut self,
+        index: usize,
+        type_args: &[a::TypeId],
+        values: &[Variable],
+        environment: BTreeMap<String, Variable>,
+        first: usize,
+        span: a::Span,
+    ) -> Result<Variable> {
+        Ok(self.header_signature_environment(index, type_args, values, environment, first, span)?.0)
+    }
+    fn header_signature_environment(
+        &mut self,
+        index: usize,
+        type_args: &[a::TypeId],
+        values: &[Variable],
+        environment: BTreeMap<String, Variable>,
+        first: usize,
+        span: a::Span,
+    ) -> Result<(Variable, BTreeMap<String, Variable>)> {
+        let function = self.source.functions[index].clone();
+        let environment = self.function_environment(&function, type_args, environment)?;
+        let parameters = &function.params[first..];
+        let mut index = 0;
+        while index < parameters.len() && index < values.len() {
+            let expected = self.source_type(parameters[index].ty, &environment)?;
+            self.coerce(values[index], expected, span)?;
+            index += 1;
+        }
+        let result = self.source_type(function.result, &environment)?;
+        Ok((result, environment))
+    }
+    fn function_environment(
+        &mut self,
+        function: &a::Function,
+        type_args: &[a::TypeId],
+        mut environment: BTreeMap<String, Variable>,
+    ) -> Result<BTreeMap<String, Variable>> {
+        let outer = self.environment.clone();
+        let mut type_index = 0;
+        for parameter in &function.generics {
+            if !parameter.lifetime {
+                let value = if parameter.implicit {
+                    self.unknown()
+                } else if let Some(ty) = type_args.get(type_index) {
+                    self.source_type(*ty, &outer)?
+                } else {
+                    self.unknown()
+                };
+                environment.insert(parameter.name.clone(), value);
+                if !parameter.implicit { type_index += 1; }
+            }
+        }
+        self.parameter_equations(&function.generics, &mut environment, false)?;
+        self.predicate_equations(&function.predicates, &mut environment, false)?;
+        Ok(environment)
+    }
+    fn constrain_pattern(&mut self, pattern: a::PatternId, mut subject: Variable) -> Result<()> {
+        if matches!(
+            self.source.patterns[pattern].kind,
+            a::Pattern::Literal(_) | a::Pattern::Range { .. }
+        ) && self.pattern_test_pending(subject)
+        {
+            self.obligation(Obligation::PatternTest { pattern, subject });
+            return Ok(());
+        }
+        let node = self.source.patterns[pattern].clone();
+        if let a::Pattern::At { inner, .. } = &node.kind {
+            return self.constrain_pattern(*inner, subject);
+        }
+        if let a::Pattern::Ref { inner, .. } = &node.kind {
+            if let Some(Shape::Ref(_, referent)) = self.shape(subject) {
+                return self.constrain_pattern(*inner, referent);
+            }
+            return self.constrain_pattern(*inner, subject);
+        }
+        if let a::Pattern::Or(patterns) = &node.kind {
+            for pattern in patterns {
+                self.constrain_pattern(*pattern, subject)?;
+            }
+            return Ok(());
+        }
+        if let a::Pattern::Literal(expression) = &node.kind {
+            if matches!(self.source.exprs[*expression].kind, a::Expr::String(_)) {
+                let value = self.expr(*expression)?;
+                return self.unify(subject, value, node.span);
+            }
+        }
+        while let Some(Shape::Ref(_, inner)) = self.shape(subject) {
+            subject = inner;
+        }
+        match node.kind {
+            a::Pattern::Literal(expression) => {
+                let mut value = self.expr(expression)?;
+                // Literal patterns compare referents, including the implicit
+                // shared reference carried by a string literal.
+                while let Some(Shape::Ref(_, inner)) = self.shape(value) {
+                    value = inner;
+                }
+                self.unify(subject, value, node.span)?;
+            }
+            a::Pattern::Range { start, end, .. } => {
+                if let Some(expression) = start {
+                    let value = self.expr(expression)?;
+                    self.unify(subject, value, node.span)?;
+                }
+                if let Some(expression) = end {
+                    let value = self.expr(expression)?;
+                    self.unify(subject, value, node.span)?;
+                }
+            }
+            a::Pattern::Or(patterns) => {
+                for pattern in patterns {
+                    self.constrain_pattern(pattern, subject)?;
+                }
+            }
+            a::Pattern::Ref { inner, .. } => self.constrain_pattern(inner, subject)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn bind_pattern(
+        &mut self,
+        pattern: a::PatternId,
+        value: Variable,
+        _structural: bool,
+    ) -> Result<()> {
+        self.bind_pattern_mode(pattern, value, None)
+    }
+    fn bind_pattern_mode(
+        &mut self,
+        pattern: a::PatternId,
+        mut value: Variable,
+        mut mode: Option<bool>,
+    ) -> Result<()> {
+        if self.pattern_pending(pattern, value) {
+            self.defer_pattern(pattern, value, mode);
+            return Ok(());
+        }
+        let node = self.source.patterns[pattern].clone();
+        // Structural patterns follow references and carry the resulting binding
+        // mode down to their fields; a bare binding preserves its subject type.
+        if matches!(
+            node.kind,
+            a::Pattern::Tuple(_)
+                | a::Pattern::Slice(_)
+                | a::Pattern::Variant { .. }
+                | a::Pattern::Struct { .. }
+                | a::Pattern::Path(_)
+        ) {
+            while let Some(Shape::Ref(mutable, inner)) = self.shape(value) {
+                value = inner;
+                mode = Some(mode.unwrap_or(true) && mutable);
+            }
+        }
+        match node.kind {
+            a::Pattern::Bind {
+                name,
+                by_ref,
+                ref_mut,
+                ..
+            } => {
+                let reference = if by_ref { Some(ref_mut) } else { mode };
+                let value = if let Some(mutable) = reference {
+                    self.shaped(Shape::Ref(mutable, value))
+                } else {
+                    value
+                };
+                if self.capture_references {
+                    self.definition.semantic_bindings.push((pattern, value));
+                }
+                self.bindings.push_origin((name, value), super::semantic::LocalTarget::Pattern(pattern));
+            }
+            a::Pattern::At { binding, inner } => {
+                self.bind_pattern_mode(binding, value, mode)?;
+                self.bind_pattern_mode(inner, value, mode)?;
+            }
+            a::Pattern::Slice(fields) => {
+                let element = match self.shape(value) {
+                    Some(Shape::Array(element, _) | Shape::Slice(element)) => element,
+                    _ => return Err(err(node.span, "E_TYPE", "slice pattern requires an array or slice")),
+                };
+                for field in fields {
+                    if matches!(self.source.patterns[field].kind, a::Pattern::Rest) { continue; }
+                    if let a::Pattern::At { inner, .. } = self.source.patterns[field].kind {
+                        if matches!(self.source.patterns[inner].kind, a::Pattern::Rest) {
+                            return Err(err(node.span, "E_UNSUPPORTED", "binding a slice rest is not supported"));
+                        }
+                    }
+                    self.bind_pattern_mode(field, element, mode)?;
+                }
+            }
+            a::Pattern::Tuple(fields) => {
+                let mut rest = false;
+                for field in &fields {
+                    if matches!(self.source.patterns[*field].kind, a::Pattern::Rest) {
+                        rest = true;
+                        break;
+                    }
+                }
+                let values = if rest {
+                    match self.shape(value) {
+                        Some(Shape::Tuple(values)) => values,
+                        Some(Shape::Atom(name)) => {
+                            if name != "()" {
+                                return Err(err(
+                                    node.span,
+                                    "E_TYPE",
+                                    "tuple rest pattern requires a tuple",
+                                ));
+                            }
+                            Vec::new()
+                        }
+                        None => {
+                            // A method without a known result contract stays
+                            // blocked; concrete pattern construction checks arity.
+                            for field in fields {
+                                if !matches!(self.source.patterns[field].kind, a::Pattern::Rest) {
+                                    let unknown = self.blocked();
+                                    self.bind_pattern_mode(field, unknown, mode)?;
+                                }
+                            }
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(err(
+                                node.span,
+                                "E_TYPE",
+                                "tuple rest pattern requires a tuple",
+                            ));
+                        }
+                    }
+                } else {
+                    let mut values = Vec::new();
+                    for _ in &fields {
+                        values.push(self.unknown());
+                    }
+                    values
+                };
+                let tuple = if values.is_empty() {
+                    self.atom("()")
+                } else {
+                    self.shaped(Shape::Tuple(values.clone()))
+                };
+                self.unify(value, tuple, node.span)?;
+                for (index, field) in super::patterns::positional_fields(
+                    self.source,
+                    &fields,
+                    values.len(),
+                    node.span,
+                )? {
+                    self.bind_pattern_mode(field, values[index], mode)?;
+                }
+            }
+            a::Pattern::Ref { mutable, inner } => {
+                let pointee = self.unknown();
+                let reference = self.shaped(Shape::Ref(mutable, pointee));
+                self.unify(value, reference, node.span)?;
+                self.bind_pattern_mode(inner, pointee, None)?;
+            }
+            a::Pattern::Variant { path, fields } => {
+                let path = if path.declaration.is_some() {
+                    path
+                } else {
+                    self.names.value_path(node.scope, &path, node.span)?
+                };
+                let no_fields: Vec<(String, Variable)> = Vec::new();
+                let count = if let Some(nominal) = self.constructor(&path, &no_fields, node.span)? {
+                    if let Some(Shape::Nominal(declaration, _)) = self.shape(nominal) {
+                        match self.source.declarations[declaration].item {
+                            a::Item::Struct(index) => self.source.structs[index].fields.len(),
+                            a::Item::Enum(_) => {
+                                if let Some(separator) = path.name.rfind("::") {
+                                    let name = &path.name.as_str()[separator + 2..];
+                                    match self.enum_variant_fields(declaration, name) {
+                                        Some(fields) => fields.len(),
+                                        None => 0,
+                                    }
+                                } else {
+                                    0
+                                }
+                            }
+                            _ => fields.len(),
+                        }
+                    } else {
+                        fields.len()
+                    }
+                } else {
+                    fields.len()
+                };
+                let positions =
+                    super::patterns::positional_fields(self.source, &fields, count, node.span)?;
+                let mut fields = Vec::new();
+                for (index, pattern) in positions {
+                    fields.push((format!("{index}"), pattern));
+                }
+                self.bind_nominal_pattern(&path, &fields, value, mode, node.scope, node.span)?;
+            }
+            a::Pattern::Struct { path, fields, .. } => {
+                self.bind_nominal_pattern(&path, &fields, value, mode, node.scope, node.span)?;
+            }
+            a::Pattern::Path(path) => {
+                if let Some(declaration) = path.declaration {
+                    if let a::Item::Constant(index) = self.source.declarations[declaration].item {
+                        let ty = self.source.constants[index].ty;
+                        let expected = self.source_type(ty, &BTreeMap::new())?;
+                        self.unify(value, expected, node.span)?;
+                        return Ok(());
+                    }
+                }
+                let no_fields: Vec<(String, a::PatternId)> = Vec::new();
+                self.bind_nominal_pattern(&path, &no_fields, value, mode, node.scope, node.span)?;
+            }
+            a::Pattern::Or(alternatives) => {
+                let scope = self.bindings.len();
+                let mut first = None::<BTreeMap<String, Variable>>;
+                for alternative in alternatives {
+                    self.bindings.truncate(scope);
+                    self.bind_pattern_mode(alternative, value, mode)?;
+                    let mut bindings = BTreeMap::new();
+                    for index in scope..self.bindings.names.entries.len() {
+                        let binding = &self.bindings.names.entries[index];
+                        bindings.insert(binding.0.clone(), binding.1);
+                    }
+                    if first.is_some() {
+                        let first = first.as_ref().unwrap();
+                        let mut same_names = first.len() == bindings.len();
+                        for name in bindings.keys() {
+                            if !first.contains_key(name) {
+                                same_names = false;
+                                break;
+                            }
+                        }
+                        if !same_names {
+                            return Err(err(
+                                node.span,
+                                "E_TYPE",
+                                "or-pattern alternatives must bind the same names",
+                            ));
+                        }
+                        for (name, ty) in &bindings {
+                            self.unify(*ty, *first.get(name).unwrap(), node.span)?;
+                        }
+                    } else {
+                        first = Some(bindings);
+                    }
+                }
+                self.bindings.truncate(scope);
+                let first = match first {
+                    Some(first) => first,
+                    None => BTreeMap::new(),
+                };
+                for binding in first {
+                    self.bindings.push(binding);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn bind_nominal_pattern(
+        &mut self,
+        path: &a::Path,
+        fields: &[(String, a::PatternId)],
+        value: Variable,
+        mode: Option<bool>,
+        scope: a::ModuleId,
+        span: a::Span,
+    ) -> Result<()> {
+        let path = if path.declaration.is_some() {
+            path.clone()
+        } else {
+            self.names.value_path(scope, path, span)?
+        };
+        let no_fields: Vec<(String, Variable)> = Vec::new();
+        let Some(nominal) = self.constructor(&path, &no_fields, span)? else {
+            for (_, pattern) in fields {
+                let value = self.blocked();
+                self.bind_pattern_mode(*pattern, value, mode)?;
+            }
+            return Ok(());
+        };
+        self.unify(value, nominal, span)?;
+        let Some(Shape::Nominal(declaration, arguments)) = self.shape(nominal) else {
+            return Ok(());
+        };
+        let environment = self.nominal_environment(declaration, &arguments);
+        let mut variant = None;
+        if matches!(self.source.declarations[declaration].item, a::Item::Enum(_)) {
+            if let Some(separator) = path.name.rfind("::") {
+                let name = &path.name.as_str()[separator + 2..];
+                if let Some(fields) = self.enum_variant_fields(declaration, name) {
+                    let mut types = BTreeMap::new();
+                    for field in fields {
+                        types.insert(field.name, field.ty);
+                    }
+                    variant = Some(types);
+                }
+            }
+        }
+        for (name, pattern) in fields {
+            let declared = if let Some(variant) = &variant {
+                variant.get(name).copied()
+            } else {
+                self.struct_field_type(declaration, name)
+            };
+            let field = match declared {
+                Some(ty) => self.source_type(ty, &environment)?,
+                None => self.blocked(),
+            };
+            self.bind_pattern_mode(*pattern, field, mode)?;
+        }
+        Ok(())
+    }
+    fn block(&mut self, id: a::BlockId) -> Result<Variable> {
+        let block = self.source.blocks[id].clone();
+        let bindings = self.bindings.len();
+        let imports = self.names.block_value_imports(id);
+        self.bindings.names.enter_imports(&imports);
+        let mut diverges = false;
+        for statement in block.statements {
+            match statement {
+                a::Stmt::Let {
+                    pattern,
+                    ty,
+                    value,
+                    span,
+                } => {
+                    let environment = self.environment.clone();
+                    let initializer = value.map(|value| self.expr(value)).transpose()?;
+                    let subject = match ty {
+                        Some(ty) => {
+                            let subject = self.source_type(ty, &environment)?;
+                            if let Some(value) = initializer {
+                                self.coerce(value, subject, span)?;
+                            }
+                            subject
+                        }
+                        None => initializer.unwrap_or_else(|| self.unknown()),
+                    };
+                    if let Some(value) = initializer {
+                        diverges |= self.never(value);
+                    }
+                    self.definition.bindings.insert(pattern, subject);
+                    self.bind_pattern(pattern, subject, true)?;
+                }
+                a::Stmt::Expr { value, .. } => {
+                    let value = self.expr(value)?;
+                    diverges |= self.never(value);
+                }
+                a::Stmt::Item(_) | a::Stmt::MacroInvocation(_) => {}
+            }
+        }
+        let result = if let Some(tail) = block.tail {
+            self.expr(tail)?
+        } else {
+            self.atom("()")
+        };
+        self.bindings.truncate(bindings);
+        self.bindings.names.leave_imports(&imports);
+        if diverges {
+            Ok(self.shaped(Shape::Never))
+        } else {
+            Ok(result)
+        }
+    }
+    fn expr(&mut self, id: a::ExprId) -> Result<Variable> {
+        if let Some(value) = self.definition.expressions.get(&id) {
+            return Ok(*value);
+        }
+        let node = self.source.exprs[id].clone();
+        let span = node.span;
+        let value = match node.kind {
+            a::Expr::Int(text) => match integer_suffix(&text) {
+                Some(suffix) => self.atom(suffix),
+                None => self.fresh(None, true, false),
+            },
+            a::Expr::Bool(_) => self.atom("bool"),
+            a::Expr::Char(_) => self.atom("char"),
+            a::Expr::Float(text) => {
+                if text.ends_with("f32") { self.atom("f32") }
+                else if text.ends_with("f64") { self.atom("f64") }
+                else {
+                    let value = self.unknown();
+                    self.definition.nodes[value].float = true;
+                    value
+                }
+            }
+            a::Expr::String(_) | a::Expr::FilePath => {
+                let inner = self.atom("str");
+                self.shaped(Shape::Ref(false, inner))
+            }
+            a::Expr::Bytes(bytes) => {
+                let inner = self.atom("u8");
+                let count = self.shaped(Shape::Constant(bytes.len()));
+                let array = self.shaped(Shape::Array(inner, count));
+                self.shaped(Shape::Ref(false, array))
+            }
+            a::Expr::Path(path) => {
+                if path.qualification.is_none() { self.capture_path(id, &path.name); }
+                let local = if path.qualification.is_none() { self.bindings.entry(&path.name) } else { None };
+                let constant_value = if path.name.starts_with("__macro$") {
+                    let name = crate::ast::macros::source_name(&path.name).to_string(); self.environment.get(&name).copied()
+                } else { self.environment.get(&path.name).copied() };
+                let constant_parameter = constant_value.is_some_and(|value|
+                    matches!(self.shape(value), Some(Shape::Constant(_) | Shape::ConstantRigid(_))))
+                    && !self.names.block_value_imported(node.scope, &path.name, span);
+                if let Some((entry, value)) = local {
+                    if self.capture_references {
+                        self.definition.local_paths.push((id, self.bindings.origin_at(entry)));
+                    }
+                    value
+                } else if constant_parameter {
+                    self.atom("usize")
+                } else {
+                    match self.names.value_path(node.scope, &path, span) {
+                        Ok(path) => {
+                            if let Some(declaration) = path.declaration {
+                                if let a::Item::Constant(index) =
+                                    self.source.declarations[declaration].item
+                                {
+                                    let constant = &self.source.constants[index];
+                                    let ty = constant.ty;
+                                    let environment = if constant.owner.is_some() { BTreeMap::new() }
+                                        else { self.environment.clone() };
+                                    self.source_type(ty, &environment)?
+                                } else if let a::Item::Function(index) = self.source.declarations[declaration].item {
+                                    self.function_item(index, &path, span)?
+                                } else {
+                                    let no_fields: Vec<(String, Variable)> = Vec::new();
+                                    self.constructor(&path, &no_fields, span)?
+                                        .unwrap_or_else(|| self.blocked())
+                                }
+                            } else {
+                                self.blocked()
+                            }
+                        }
+                        Err(_) => self.blocked(),
+                    }
+                }
+            }
+            a::Expr::Tuple(items) => {
+                let mut values = Vec::new();
+                for item in items {
+                    values.push(self.expr(item)?);
+                }
+                if values.is_empty() {
+                    self.atom("()")
+                } else {
+                    self.shaped(Shape::Tuple(values))
+                }
+            }
+            a::Expr::Array(items) => {
+                let element = self.unknown();
+                let len = items.len();
+                for item in items {
+                    let value = self.expr(item)?;
+                    self.coerce(value, element, span)?;
+                }
+                let count = self.shaped(Shape::Constant(len));
+                self.shaped(Shape::Array(element, count))
+            }
+            a::Expr::Repeat { value, count } => {
+                let value = self.expr(value)?;
+                let count_value = self.expr(count)?;
+                let usize = self.atom("usize");
+                self.unify(count_value, usize, span)?;
+                let length = match &self.source.exprs[count].kind {
+                    a::Expr::Int(text) => {
+                        let text = text.as_str();
+                        let mut end = text.len();
+                        while text[..end].ends_with("usize") {
+                            end -= 5;
+                        }
+                        let text = text[..end].replace('_', "");
+                        text.as_str().parse::<usize>().ok()
+                    }
+                    _ => None,
+                };
+                let count = if let Some(len) = length { Some(self.shaped(Shape::Constant(len))) }
+                    else if let a::Expr::Path(path) = &self.source.exprs[count].kind {
+                        let node = &self.source.exprs[count];
+                        if self.names.block_value_imported(node.scope, &path.name, node.span) { None }
+                        else { self.environment.get(&path.name).copied() }
+                    } else { None };
+                if let Some(count) = count { self.shaped(Shape::Array(value, count)) }
+                    else { self.blocked() }
+            }
+            a::Expr::Unary { op, value } => {
+                let value = self.expr(value)?;
+                if op == "*" {
+                    let result = self.operation_type();
+                    self.obligation(Obligation::Deref {
+                        source: value,
+                        result,
+                        span,
+                    });
+                    result
+                } else if let Some(operation) = super::numeric_operators::Operator::parse_unary(&op) {
+                    let input = self.operation_type();
+                    self.obligation(Obligation::Unary { source: value, result: input, span });
+                    let result = self.operation_type();
+                    self.obligation(Obligation::Operator { operation, left: value, right: value,
+                        left_value: input, right_value: input, result, span });
+                    result
+                } else {
+                    let result = self.operation_type();
+                    self.obligation(Obligation::Unary {
+                        source: value,
+                        result,
+                        span,
+                    });
+                    result
+                }
+            }
+            a::Expr::Binary { op, left, right } => {
+                let left = self.expr(left)?;
+                let right = self.expr(right)?;
+                if op == "&&" || op == "||" {
+                    let boolean = self.atom("bool");
+                    self.unify(left, boolean, span)?;
+                    self.unify(right, boolean, span)?;
+                    boolean
+                } else if op == "==" || op == "!=" {
+                    // Equality's trait/autoderef selection is not an inference rule.
+                    if !matches!(self.shape(left), Some(Shape::Ref(..)))
+                        && !matches!(self.shape(right), Some(Shape::Ref(..)))
+                    {
+                        self.unify(left, right, span)
+                            .map_err(|problem| context(problem, "equality operand types differ"))?;
+                    }
+                    self.atom("bool")
+                } else if matches!(op.as_str(), "<" | "<=" | ">" | ">=") {
+                    self.unify(left, right, span)?;
+                    self.atom("bool")
+                } else if let Some(operation) = super::numeric_operators::Operator::parse(&op) {
+                    let left_value = self.operation_type();
+                    self.obligation(Obligation::Unary { source: left, result: left_value, span });
+                    let right_value = self.operation_type();
+                    self.obligation(Obligation::Unary { source: right, result: right_value, span });
+                    let result = self.operation_type();
+                    self.obligation(Obligation::Operator { operation, left, right,
+                        left_value, right_value, result, span });
+                    result
+                } else {
+                    // Primitive operators forward one shared reference layer.
+                    // Keep that choice delayed until both operand shapes are
+                    // known, just as for unary scalar operations.
+                    let left_value = self.operation_type();
+                    self.obligation(Obligation::Unary {
+                        source: left,
+                        result: left_value,
+                        span,
+                    });
+                    let right_value = self.operation_type();
+                    self.obligation(Obligation::Unary {
+                        source: right,
+                        result: right_value,
+                        span,
+                    });
+                    if op != "<<" && op != ">>" {
+                        self.unify(left_value, right_value, span)?;
+                    }
+                    // A shift amount keeps its own integer type.
+                    left_value
+                }
+            }
+            a::Expr::Assign { op, place, value } => {
+                let place = self.expr(place)?;
+                let value = self.expr(value)?;
+                if let Some(operation) = super::numeric_operators::Operator::parse(&op) {
+                    let result = self.operation_type();
+                    let right_value = if operation.shift() {
+                        let input = self.operation_type();
+                        self.obligation(Obligation::Unary { source: value, result: input, span });
+                        input
+                    } else { value };
+                    self.obligation(Obligation::Operator { operation, left: place, right: value,
+                        left_value: place, right_value, result, span });
+                    result
+                } else {
+                    self.coerce(value, place, span)?;
+                    self.atom("()")
+                }
+            }
+            a::Expr::Borrow { mutable, value } => {
+                let value = self.expr(value)?;
+                self.shaped(Shape::Ref(mutable, value))
+            }
+            a::Expr::Cast { value, ty } => {
+                self.expr(value)?;
+                let environment = self.environment.clone();
+                self.source_type(ty, &environment)?
+            }
+            a::Expr::Call { callee, args } => {
+                let callee_scope = self.source.exprs[callee].scope;
+                let mut values = Vec::new();
+                for arg in &args {
+                    values.push(self.expr(*arg)?);
+                }
+                let first = self.obligations.len();
+                let path = match &self.source.exprs[callee].kind {
+                    a::Expr::Path(path) if path.qualification.is_some() || self.bindings.get(&path.name).is_none() => self
+                        .names
+                        .value_path(self.source.exprs[callee].scope, path, span)
+                        .ok(),
+                    _ => None,
+                };
+                let output = if let Some(path) = path {
+                    if path.qualification.is_some() {
+                        self.qualified_header(&path, &values, callee_scope, span)?
+                    } else if path.declaration.is_none() && path.name == "Vec::from_array" {
+                        if values.len() != 1 || path.args.len() > 1 {
+                            return Err(err(span, "E_TYPE", "Vec::from_array requires one fixed array"));
+                        }
+                        let environment = self.environment.clone();
+                        let inner = match path.args.first() {
+                            Some(ty) => self.source_type(*ty, &environment)?,
+                            None => self.unknown(),
+                        };
+                        let count = self.unknown();
+                        let array = self.shaped(Shape::Array(inner, count));
+                        self.coerce(values[0], array, span)?;
+                        self.shaped(Shape::Vec(inner))
+                    } else if path.declaration.is_none()
+                        && matches!(path.name.as_str(), "Vec::new" | "Box::new")
+                    {
+                        let environment = self.environment.clone();
+                        let inner = match path.args.first() {
+                            Some(ty) => self.source_type(*ty, &environment)?,
+                            None => self.unknown(),
+                        };
+                        if path.name == "Box::new" {
+                            if let Some(value) = values.first() {
+                                self.coerce(*value, inner, span)?;
+                            }
+                            self.shaped(Shape::Box(inner))
+                        } else {
+                            self.shaped(Shape::Vec(inner))
+                        }
+                    } else if path.declaration.is_none() && matches!(path.name.as_str(), "f32::from_bits" | "f64::from_bits" | "f32::to_bits") {
+                        let single = path.name.starts_with("f32");
+                        let to_bits = path.name == "f32::to_bits";
+                        if values.len() != 1 || !path.args.is_empty() {
+                            return Err(err(
+                                span,
+                                "E_TYPE",
+                                if to_bits { "f32::to_bits requires one f32 argument" } else if single { "f32::from_bits requires one u32 argument" } else { "f64::from_bits requires one u64 argument" },
+                            ));
+                        }
+                        let integer = self.atom(if single { "u32" } else { "u64" });
+                        let float = self.atom(if single { "f32" } else { "f64" });
+                        let (input, result) = if to_bits { (float, integer) } else { (integer, float) };
+                        self.coerce(values[0], input, span)?;
+                        result
+                    } else if path.declaration.is_none()
+                        && matches!(path.name.as_str(), "char::from_u32" | "std::char::from_u32")
+                    {
+                        if values.len() != 1 || !path.args.is_empty() {
+                            return Err(err(
+                                span,
+                                "E_TYPE",
+                                "char::from_u32 requires one u32 argument",
+                            ));
+                        }
+                        let integer = self.atom("u32");
+                        self.coerce(values[0], integer, span)?;
+                        let character = self.atom("char");
+                        let path = self.names.library_type("prelude", "Option", span)?;
+                        let Some(option) = path.declaration else {
+                            return Err(err(span, "E_TYPE", "Option declaration is unavailable"));
+                        };
+                        self.shaped(Shape::Nominal(option, vec![character]))
+                    } else if path.declaration.is_none()
+                        && matches!(path.name.as_str(), "drop" | "std::mem::drop")
+                    {
+                        self.atom("()")
+                    } else if let Some(a::Item::Function(index)) =
+                        path.declaration.map(|id| self.source.declarations[id].item)
+                    {
+                        self.call_signature(Some(id), index, &path.args, &values, span)?
+                    } else if let Some(result) =
+                        self.associated_header(&path, &values, callee_scope, span)?
+                    {
+                        result
+                    } else {
+                        let mut fields = Vec::new();
+                        for index in 0..values.len() {
+                            fields.push((format!("{index}"), values[index]));
+                        }
+                        self.constructor(&path, &fields, span)?
+                            .unwrap_or_else(|| self.blocked())
+                    }
+                } else {
+                    let receiver = self.expr(callee)?;
+                    let result = self.operation_type();
+                    self.obligation(Obligation::Callable {
+                        receiver,
+                        arguments: values,
+                        result,
+                        span,
+                        produced: true,
+                        bound_call: None,
+                    });
+                    result
+                };
+                self.locate_call_bounds(first, id);
+                output
+            }
+            a::Expr::Closure {
+                params,
+                patterns,
+                result,
+                body,
+                ..
+            } => self.closure_expression(id, &params, &patterns, result, body)?,
+            a::Expr::Method {
+                receiver,
+                name,
+                types,
+                args,
+            } => {
+                let receiver = self.expr(receiver)?;
+                let mut arguments = Vec::new();
+                for arg in args {
+                    arguments.push(self.expr(arg)?);
+                }
+                let result = self.operation_type();
+                self.obligation(Obligation::Method {
+                    expression: id,
+                    receiver,
+                    name,
+                    types,
+                    scope: node.scope,
+                    arguments,
+                    result,
+                    span,
+                });
+                result
+            }
+            a::Expr::Field { value, name } => {
+                let source = self.expr(value)?;
+                let result = self.operation_type();
+                self.obligation(Obligation::Field {
+                    source,
+                    name,
+                    result,
+                    span,
+                });
+                result
+            }
+            a::Expr::Index { value, index } => {
+                let source = self.expr(value)?;
+                let usize = self.atom("usize");
+                let mut index_type = usize;
+                let range = if let a::Expr::Range { start, end, .. } =
+                    self.source.exprs[index].kind.clone()
+                {
+                    if let Some(bound) = start {
+                        let bound = self.expr(bound)?;
+                        self.unify(bound, usize, span)?;
+                    }
+                    if let Some(bound) = end {
+                        let bound = self.expr(bound)?;
+                        self.unify(bound, usize, span)?;
+                    }
+                    true
+                } else {
+                    index_type = self.expr(index)?;
+                    false
+                };
+                let result = self.operation_type();
+                self.obligation(Obligation::Index {
+                    expression: id,
+                    source,
+                    index: index_type,
+                    result,
+                    range,
+                    span,
+                });
+                result
+            }
+            a::Expr::Struct { path, fields, base } => {
+                let mut values = Vec::new();
+                for (name, value) in fields {
+                    values.push((name, self.expr(value)?));
+                }
+                let value = self
+                    .constructor(&path, &values, span)?
+                    .unwrap_or_else(|| self.blocked());
+                if let Some(base) = base {
+                    let base = self.expr(base)?;
+                    self.unify(base, value, span)?;
+                }
+                value
+            }
+            a::Expr::Block(block) => self.block(block)?,
+            a::Expr::If {
+                condition,
+                then_block,
+                otherwise,
+            } => {
+                let condition = self.expr(condition)?;
+                let boolean = self.atom("bool");
+                self.unify(condition, boolean, span)?;
+                let first = self.block(then_block)?;
+                let second = if let Some(otherwise) = otherwise {
+                    self.expr(otherwise)?
+                } else {
+                    self.atom("()")
+                };
+                self.coerce(first, second, span)?;
+                if self.never(first) { second } else { first }
+            }
+            a::Expr::While { condition, body } => {
+                let condition = self.expr(condition)?;
+                let boolean = self.atom("bool");
+                self.unify(condition, boolean, span)?;
+                let unit = self.atom("()");
+                self.loops.push((unit, false, false));
+                self.block(body)?;
+                self.loops.pop();
+                unit
+            }
+            a::Expr::Loop { body } => {
+                let result = self.unknown();
+                self.loops.push((result, true, false));
+                self.block(body)?;
+                let (_, _, has_break) = self.loops.pop().unwrap();
+                if has_break {
+                    result
+                } else {
+                    self.shaped(Shape::Never)
+                }
+            }
+            a::Expr::For {
+                pattern,
+                iterator,
+                body,
+            } => {
+                let bindings = self.bindings.len();
+                let item = if let a::Expr::Range { start, end, .. } =
+                    self.source.exprs[iterator].kind.clone()
+                {
+                    let item = self.fresh(None, true, false);
+                    if let Some(start) = start {
+                        let start = self.expr(start)?;
+                        self.unify(item, start, span)?;
+                    }
+                    if let Some(end) = end {
+                        let end = self.expr(end)?;
+                        self.unify(item, end, span)?;
+                    }
+                    item
+                } else {
+                    self.expr(iterator)?;
+                    self.blocked()
+                };
+                self.bind_pattern(pattern, item, true)?;
+                let unit = self.atom("()");
+                self.loops.push((unit, false, false));
+                self.block(body)?;
+                self.loops.pop();
+                self.bindings.truncate(bindings);
+                unit
+            }
+            a::Expr::Match { value, arms } => {
+                let subject = self.expr(value)?;
+                let result = self.unknown();
+                let mut all_never = true;
+                for arm in arms {
+                    self.constrain_pattern(arm.pattern, subject)?;
+                    let bindings = self.bindings.len();
+                    self.bind_pattern(arm.pattern, subject, true)?;
+                    if let Some(guard) = arm.guard {
+                        let guard = self.expr(guard)?;
+                        let boolean = self.atom("bool");
+                        self.unify(guard, boolean, arm.span)?;
+                    }
+                    let value = self.expr(arm.value)?;
+                    all_never &= self.never(value);
+                    self.coerce(value, result, arm.span)?;
+                    self.bindings.truncate(bindings);
+                }
+                if all_never {
+                    self.shaped(Shape::Never)
+                } else {
+                    result
+                }
+            }
+            a::Expr::Return(value) => {
+                if let Some(value) = value {
+                    let value = self.expr(value)?;
+                    let result = self.result;
+                    self.coerce(value, result, span)
+                        .map_err(|problem| context(problem, "function result type differs"))?;
+                }
+                self.shaped(Shape::Never)
+            }
+            a::Expr::Break(value) => {
+                let Some(&(result, allow_value, _)) = self.loops.last() else {
+                    return Err(err(span, "E_CONTROL", "break outside a loop"));
+                };
+                if value.is_some() && !allow_value {
+                    return Err(err(
+                        span,
+                        "E_TYPE",
+                        "break value requires a loop expression",
+                    ));
+                }
+                let value = if let Some(value) = value {
+                    self.expr(value)?
+                } else {
+                    self.atom("()")
+                };
+                self.coerce(value, result, span)?;
+                self.loops.last_mut().unwrap().2 = true;
+                self.shaped(Shape::Never)
+            }
+            a::Expr::Continue => self.shaped(Shape::Never),
+            a::Expr::Macro {
+                name,
+                args,
+                separator,
+            } => {
+                if name == "vec" {
+                    let element = self.unknown();
+                    if separator == ";" {
+                        if args.len() != 2 {
+                            return Err(err(
+                                span,
+                                "E_TYPE",
+                                "Vec repetition requires an element and count",
+                            ));
+                        }
+                        let value = self.expr(args[0])?;
+                        self.coerce(value, element, span)?;
+                        let count = self.expr(args[1])?;
+                        let size = self.atom("usize");
+                        self.coerce(count, size, span)?;
+                    } else {
+                        for arg in args {
+                            let value = self.expr(arg)?;
+                            self.coerce(value, element, span)?;
+                        }
+                    }
+                    self.shaped(Shape::Vec(element))
+                } else {
+                    for arg in args {
+                        self.expr(arg)?;
+                    }
+                    if name == "panic" || name == "unreachable" {
+                        self.shaped(Shape::Never)
+                    } else {
+                        self.blocked()
+                    }
+                }
+            }
+            a::Expr::Try(value) => {
+                let source = self.expr(value)?;
+                let result = self.operation_type();
+                let target = self.result;
+                self.obligation(Obligation::Try {
+                    target,
+                    source,
+                    result,
+                    span,
+                });
+                result
+            }
+            a::Expr::Diverge(value) => {
+                let value = self.expr(value)?;
+                if self.shape(value).is_some() && !self.never(value) {
+                    return Err(err(span, "E_TYPE", "let-else branch must diverge"));
+                }
+                self.shaped(Shape::Never)
+            }
+            a::Expr::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    self.expr(start)?;
+                }
+                if let Some(end) = end {
+                    self.expr(end)?;
+                }
+                self.blocked()
+            }
+            _ => self.blocked(),
+        };
+        self.definition.expressions.insert(id, value);
+        Ok(value)
+    }
+    fn solve_obligation(&mut self, id: usize, obligation: Obligation) -> Result<bool> {
+        match obligation {
+            Obligation::PatternTest { pattern, subject } => {
+                if self.pattern_test_pending(subject) {
+                    self.watch_shape(subject, id);
+                    return Ok(false);
+                }
+                self.constrain_pattern(pattern, subject)?;
+            }
+            Obligation::Pattern {
+                pattern,
+                subject,
+                mode,
+                names,
+            } => {
+                return self.solve_pattern(id, pattern, subject, mode, names);
+            }
+            Obligation::Projection {
+                receiver,
+                declaration,
+                arguments,
+                member,
+                result,
+                span,
+            } => {
+                return self.solve_projection(id, receiver, declaration, &arguments, &member, result, span);
+            }
+            Obligation::Callable {
+                receiver,
+                arguments,
+                result,
+                span,
+                produced,
+                bound_call,
+            } => return self.solve_callable(id, receiver, arguments, result, span, produced, bound_call),
+            Obligation::Coercion {
+                source,
+                target,
+                span,
+            } => {
+                if self.coercion_pending(source, target) {
+                    for index in 0..2usize {
+                        let mut variable = if index == 0 { source } else { target };
+                        loop {
+                            self.watch(variable, id);
+                            match self.shape(variable) {
+                                Some(Shape::Ref(_, inner) | Shape::Box(inner)) => variable = inner,
+                                _ => break,
+                            }
+                        }
+                    }
+                    if !self.coercion_operation_pending(source, target) {
+                        self.fallback.push(id);
+                    }
+                    return Ok(false);
+                }
+                self.coerce_known(source, target, span)?;
+            }
+            Obligation::Try {
+                target,
+                source,
+                result,
+                span,
+            } => {
+                let Some(shape) = self.shape(source) else {
+                    self.watch(source, id);
+                    return Ok(false);
+                };
+                let Shape::Nominal(declaration, arguments) = shape else {
+                    if matches!(
+                        shape,
+                        Shape::Rigid(_) | Shape::Projected(_, _) | Shape::Projection(_, _, _, _) | Shape::Source(_)
+                    ) {
+                        return Ok(false);
+                    }
+                    return Err(err(
+                        span,
+                        "E_TYPE",
+                        "question-mark requires Result or Option",
+                    ));
+                };
+                let arity = match self.source.declarations[declaration].name.as_str() {
+                    "$std::prelude::Result" => 2,
+                    "$std::prelude::Option" => 1,
+                    _ => {
+                        return Err(err(
+                            span,
+                            "E_TYPE",
+                            "question-mark requires the source-library Result or Option",
+                        ));
+                    }
+                };
+                if arguments.len() != arity {
+                    return Err(err(span, "E_TYPE", "question-mark type arguments differ"));
+                }
+                let Some(output_shape) = self.shape(target) else {
+                    self.watch(target, id);
+                    return Ok(false);
+                };
+                let Shape::Nominal(output, output_arguments) = output_shape else {
+                    return Err(err(
+                        span,
+                        "E_TYPE",
+                        "question-mark requires the same return enum",
+                    ));
+                };
+                if output != declaration || output_arguments.len() != arity {
+                    return Err(err(
+                        span,
+                        "E_TYPE",
+                        "question-mark requires the same return enum",
+                    ));
+                }
+                self.unify(result, arguments[0], span)?;
+                if arity == 2 {
+                    // Rust's Result question mark converts its error through
+                    // From. The source String conversion is the concrete case
+                    // used by the backend; other differing errors still need
+                    // explicit map_err until general From evidence is supported.
+                    let text_output = matches!(
+                        self.shape(output_arguments[1]),
+                        Some(Shape::Nominal(declaration, _))
+                            if self.source.declarations[declaration].name == "$std::string::String"
+                    );
+                    let text_input = match self.shape(arguments[1]) {
+                        Some(Shape::Ref(false, inner)) => {
+                            if text_output && self.shape(inner).is_none() {
+                                self.watch(inner, id);
+                                return Ok(false);
+                            }
+                            match self.shape(inner) {
+                                Some(Shape::Atom(name)) => name == "str",
+                                _ => false,
+                            }
+                        }
+                        None if text_output => {
+                            // Argument coercions can still resolve the error to
+                            // &str. Do not force it to String before they run.
+                            self.watch(arguments[1], id);
+                            return Ok(false);
+                        }
+                        _ => false,
+                    };
+                    if !(text_input && text_output) {
+                        self.unify(arguments[1], output_arguments[1], span)?;
+                    }
+                }
+            }
+            Obligation::Unary {
+                source,
+                result,
+                span,
+            } => match self.shape(source) {
+                Some(Shape::Ref(false, inner)) => match self.shape(inner) {
+                    Some(Shape::Atom(name)) => {
+                        if matches!(name.as_str(), "bool" | "f32" | "f64") || integer_name(&name) {
+                            self.unify(result, inner, span)?;
+                        } else {
+                            self.unify(result, source, span)?;
+                        }
+                    }
+                    None => {
+                        self.watch(inner, id);
+                        return Ok(false);
+                    }
+                    _ => self.unify(result, source, span)?,
+                },
+                None => {
+                    let root = self.definition.root(source);
+                    if self.definition.nodes[root].integer || self.definition.nodes[root].float {
+                        self.unify(result, source, span)?;
+                    } else {
+                        self.watch(source, id);
+                        return Ok(false);
+                    }
+                }
+                _ => self.unify(result, source, span)?,
+            },
+            Obligation::Operator { operation, left, right, left_value, right_value, result, span } => {
+                return self.solve_operator(id, operation, left, right, left_value, right_value, result, span);
+            }
+            Obligation::Deref {
+                source,
+                result,
+                span,
+            } => match self.shape(source) {
+                Some(Shape::Ref(_, inner) | Shape::Box(inner)) => {
+                    self.unify(result, inner, span)?
+                }
+                Some(Shape::Nominal(declaration, arguments))
+                    if arguments.len() == 1usize
+                        && super::cells::guard_name(&self.source.declarations[declaration].name) =>
+                {
+                    self.unify(result, arguments[0usize], span)?
+                }
+                None => {
+                    self.watch(source, id);
+                    return Ok(false);
+                }
+                _ => return Ok(false),
+            },
+            Obligation::Index {
+                expression: _,
+                source,
+                index,
+                result,
+                range,
+                span,
+            } => {
+                let Some((receiver, shape)) = self.strip_references(source, id) else {
+                    return Ok(false);
+                };
+                match shape {
+                    Shape::Vec(inner) | Shape::Array(inner, _) | Shape::Slice(inner) => {
+                        let usize = self.atom("usize");
+                        self.unify(index, usize, span)?;
+                        let selected = if range {
+                            self.shaped(Shape::Slice(inner))
+                        } else {
+                            inner
+                        };
+                        self.unify(result, selected, span)?
+                    }
+                    Shape::Atom(name) => {
+                        if !range {
+                            return self.solve_operator(id, super::numeric_operators::Operator::Index,
+                                receiver, index, receiver, index, result, span);
+                        }
+                        if name != "str" { return Ok(false); }
+                        let text = self.atom("str");
+                        self.unify(result, text, span)?;
+                    }
+                    Shape::Nominal(declaration, _)
+                        if range
+                            && self.source.declarations[declaration].name
+                                == "$std::string::String" =>
+                    {
+                        let text = self.atom("str");
+                        self.unify(result, text, span)?;
+                    }
+                    _ if !range => return self.solve_operator(id, super::numeric_operators::Operator::Index,
+                        receiver, index, receiver, index, result, span),
+                    _ => return Ok(false),
+                }
+            }
+            Obligation::Field {
+                mut source,
+                name,
+                result,
+                span,
+            } => {
+                let shape = loop {
+                    match self.shape(source) {
+                        Some(Shape::Ref(_, inner) | Shape::Box(inner)) => source = inner,
+                        Some(shape) => break shape,
+                        None => {
+                            self.watch(source, id);
+                            return Ok(false);
+                        }
+                    }
+                };
+                match shape {
+                    Shape::Tuple(fields) => {
+                        let index = match name.as_str().parse::<usize>().ok() {
+                            Some(index) => index,
+                            None => return Ok(false),
+                        };
+                        let field = match fields.get(index) {
+                            Some(field) => *field,
+                            None => return Ok(false),
+                        };
+                        self.unify(result, field, span)?;
+                    }
+                    Shape::Nominal(declaration, args) => {
+                        let Some(field_type) = self.struct_field_type(declaration, &name) else {
+                            return Ok(false);
+                        };
+                        let environment = self.nominal_environment(declaration, &args);
+                        let ty = self.source_type(field_type, &environment)?;
+                        self.unify(result, ty, span)?;
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            Obligation::Associated { receiver, name, types, scope, arguments, result, span } => {
+                return self.associated_receiver_header(receiver, &name, &types, &arguments, result, (id, scope, span));
+            }
+            Obligation::Method {
+                expression,
+                receiver,
+                name,
+                types,
+                scope,
+                arguments,
+                result,
+                span,
+            } => {
+                if let Some(complete) = self.primitive_method_header(receiver, &name, &types,
+                    &arguments, result, (id, expression, scope, span))? { return Ok(complete); }
+                let Some((base, shape)) = self.strip_references(receiver, id) else {
+                    return Ok(false);
+                };
+                if self.dyn_method_header(base, &name, &types, &arguments, result, span)? { return Ok(true); }
+                if self.bound_method_header(base, &name, &types, &arguments, result, (scope, span))? {
+                    return Ok(true);
+                }
+                if self.inherent_header(base, &name, &types, &arguments, result, (scope, span))? {
+                    return Ok(true);
+                }
+                let primitive = shape.primitive();
+                let direct = super::methods::direct(primitive, &name);
+                if direct == Some(super::methods::Direct::FloatBits) {
+                    let single = matches!(&shape, Shape::Atom(name) if name == "f32");
+                    if !arguments.is_empty() || !types.is_empty() {
+                        return Err(err(span, "E_TYPE", if single { "f32::to_bits takes no arguments" } else { "f64::to_bits takes no arguments" }));
+                    }
+                    let integer = self.atom(if single { "u32" } else { "u64" });
+                    self.unify(result, integer, span)?;
+                    return Ok(true);
+                }
+                if direct == Some(super::methods::Direct::Character) {
+                    let function = self.names.library_function(
+                        "char",
+                        &format!("__velvalia_{name}"),
+                        span,
+                    )?;
+                    let mut values = vec![base];
+                    values.extend_from_slice(&arguments);
+                    let output = self.call_signature(None, function, &types, &values, span)?;
+                    self.unify(result, output, span)?;
+                    return Ok(true);
+                }
+                if direct.is_none()
+                    && self.contextual_header(
+                        base,
+                        &name,
+                        &types,
+                        &arguments,
+                        result,
+                        (id, expression, scope, span),
+                    )?
+                {
+                    return Ok(true);
+                }
+                if !types.is_empty() {
+                    return Ok(false);
+                }
+                // The same primitive inventory drives construction and inference.
+                if let Some(method) = super::capabilities::method(primitive, &name) {
+                    let (parameters, output) = method.signature();
+                    if parameters.len() != arguments.len() {
+                        return Err(err(
+                            span,
+                            "E_TYPE",
+                            &format!(
+                                "capability method {name} expects {} arguments, found {}",
+                                parameters.len(),
+                                arguments.len()
+                            ),
+                        ));
+                    }
+                    let mut index = 0;
+                    while index < parameters.len() {
+                        let parameter = self.capability_type(parameters[index], span)?;
+                        self.coerce(arguments[index], parameter, span)?;
+                        index += 1;
+                    }
+                    let output = self.capability_type(output, span)?;
+                    self.unify(result, output, span)?;
+                    return Ok(true);
+                }
+                match (name.as_str(), shape) {
+                    ("wrapping_add" | "wrapping_sub" | "wrapping_mul", Shape::Atom(atom))
+                        if integer_name(&atom) && arguments.len() == 1 =>
+                    {
+                        let integer = self.atom(&atom);
+                        self.coerce(arguments[0], integer, span)?;
+                        self.unify(result, integer, span)?;
+                    }
+                    ("len", Shape::Vec(_) | Shape::Slice(_) | Shape::Array(_, _))
+                        if arguments.is_empty() =>
+                    {
+                        let usize = self.atom("usize");
+                        self.unify(result, usize, span)?;
+                    }
+                    ("disjoint_mut", Shape::Vec(inner) | Shape::Slice(inner) | Shape::Array(inner, _))
+                        if arguments.len() == 2 =>
+                    {
+                        let usize = self.atom("usize");
+                        self.coerce(arguments[0], usize, span)?;
+                        self.coerce(arguments[1], usize, span)?;
+                        let reference = self.shaped(Shape::Ref(true, inner));
+                        let pair = self.shaped(Shape::Tuple(vec![reference, reference]));
+                        self.unify(result, pair, span)?;
+                    }
+                    ("push", Shape::Vec(inner)) if arguments.len() == 1 => {
+                        self.coerce(arguments[0], inner, span)?;
+                        let unit = self.atom("()");
+                        self.unify(result, unit, span)?;
+                    }
+                    ("as_slice" | "as_mut_slice", Shape::Vec(inner) | Shape::Array(inner, _))
+                        if arguments.is_empty() =>
+                    {
+                        let slice = self.shaped(Shape::Slice(inner));
+                        let reference = self.shaped(Shape::Ref(name == "as_mut_slice", slice));
+                        self.unify(result, reference, span)?;
+                    }
+                    ("len", Shape::Atom(atom)) => {
+                        if atom != "str" || !arguments.is_empty() {
+                            return Ok(false);
+                        }
+                        let usize = self.atom("usize");
+                        self.unify(result, usize, span)?;
+                    }
+                    ("is_empty", Shape::Atom(atom)) => {
+                        if atom != "str" || !arguments.is_empty() {
+                            return Ok(false);
+                        }
+                        let boolean = self.atom("bool");
+                        self.unify(result, boolean, span)?;
+                    }
+                    ("as_bytes", Shape::Atom(atom)) => {
+                        if atom != "str" || !arguments.is_empty() {
+                            return Ok(false);
+                        }
+                        let byte = self.atom("u8");
+                        let slice = self.shaped(Shape::Slice(byte));
+                        let reference = self.shaped(Shape::Ref(false, slice));
+                        self.unify(result, reference, span)?;
+                    }
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+    fn solve(&mut self) -> Result<()> {
+        let mut next = 0;
+        while next < self.queue.len() {
+            let id = self.queue[next];
+            next += 1;
+            self.queued[id] = false;
+            if let Some(obligation) = self.obligations[id].clone() {
+                let result = match &obligation {
+                    Obligation::PatternTest { .. }
+                    | Obligation::Pattern { .. }
+                    | Obligation::Coercion { .. }
+                    | Obligation::Callable {
+                        produced: false, ..
+                    } => None,
+                    Obligation::Callable {
+                        produced: true,
+                        result,
+                        ..
+                    } => Some(*result),
+                    Obligation::Projection { result, .. }
+                    | Obligation::Try { result, .. }
+                    | Obligation::Unary { result, .. }
+                    | Obligation::Operator { result, .. }
+                    | Obligation::Deref { result, .. }
+                    | Obligation::Index { result, .. }
+                    | Obligation::Field { result, .. }
+                    | Obligation::Associated { result, .. }
+                    | Obligation::Method { result, .. } => Some(*result),
+                };
+                let method = match &obligation {
+                    Obligation::Method { expression, .. } => Some(*expression),
+                    _ => None,
+                };
+                let first = self.obligations.len();
+                let done = self.solve_obligation(id, obligation)?;
+                if let Some(call) = method {
+                    self.locate_call_bounds(first, call);
+                }
+                if done {
+                    self.obligations[id] = None;
+                    if let Some(result) = result {
+                        self.finish_operation(result);
+                    }
+                }
+            }
+        }
+        self.queue.clear();
+        Ok(())
+    }
+    // Borrow's reflexive integer implementation supplies context only while a
+    // literal is still untyped. Explicit types, other borrow candidates and
+    // the normal implementation proof remain authoritative.
+    fn infer_integer_borrow(&mut self, receiver: Variable, query: Variable,
+        owner: usize, span: a::Span) -> Result<()> {
+        let Some(Shape::Atom(name)) = self.shape(receiver) else { return Ok(()); };
+        let root = self.root(query);
+        if !integer_name(&name) || self.shape(query).is_some()
+            || !self.definition.nodes[root].integer { return Ok(()); }
+        let mut selected = None;
+        for candidate in self.implementations.trait_candidates_by_head(owner, Some(name.as_str())) {
+            match self.implementation_environment(candidate, receiver)? {
+                projection_equations::Match::No => {}
+                projection_equations::Match::Deferred => return Ok(()),
+                projection_equations::Match::Yes(environment) => {
+                    if selected.is_some() { return Ok(()); }
+                    selected = Some((candidate, environment));
+                }
+            }
+        }
+        let Some((candidate, environment)) = selected else { return Ok(()); };
+        let bound = self.source.impls[candidate].trait_ty.unwrap();
+        let a::Type::Path(path) = self.source.types[bound].kind.clone() else { return Ok(()); };
+        let Some((_, arguments, _)) = self.trait_application(receiver, &path, &environment)? else { return Ok(()); };
+        if arguments.len() != 1usize || !self.same_projection_receiver(receiver, arguments[0]) { return Ok(()); }
+        self.unify(receiver, query, span)?;
+        self.solve()
+    }
+
+    fn infer_integer_borrow_queries(&mut self) -> Result<()> {
+        let span = a::Span::default();
+        let Ok(path) = self.names.library_type("borrow", "Borrow", span) else { return Ok(()); };
+        let Some(declaration) = path.declaration else { return Ok(()); };
+        let a::Item::Trait(owner) = self.source.declarations[declaration].item else { return Ok(()); };
+        // Method calls contribute their ordinary declared Borrow<Q> headers.
+        for (receiver, bound, arguments, _) in self.trait_headers.clone() {
+            let a::Type::Path(path) = self.source.types[bound].kind.clone() else { continue; };
+            if path.declaration == Some(declaration) && arguments.len() == 1usize {
+                let at = self.source.types[bound].span;
+                self.infer_integer_borrow(receiver, arguments[0], owner, at)?;
+            }
+        }
+        // The map's private IndexKey projection cannot expose its Target until
+        // the referent is known. Use the same Borrow fallback at this syntax
+        // site, keyed by the canonical source declaration, not a name match.
+        let Ok(map) = self.names.library_type("hash_map", "HashMap", span) else { return Ok(()); };
+        let expressions = self.definition.expressions.clone();
+        for (expression, _) in &expressions {
+            let a::Expr::Index { value, index } = self.source.exprs[*expression].kind else { continue; };
+            let (Some(receiver), Some(query)) = (expressions.get(&value), expressions.get(&index)) else { continue; };
+            let mut receiver = *receiver;
+            while let Some(Shape::Ref(_, inner)) = self.shape(receiver) { receiver = inner; }
+            let Some(Shape::Nominal(nominal, arguments)) = self.shape(receiver) else { continue; };
+            if Some(nominal) != map.declaration || arguments.is_empty() { continue; }
+            let Some(Shape::Ref(_, inner)) = self.shape(*query) else { continue; };
+            let at = self.source.exprs[index].span;
+            self.infer_integer_borrow(arguments[0], inner, owner, at)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<DefinitionTypes> {
+        self.solve()?;
+        // If no surrounding constraint selects a reference coercion, infer the
+        // intact referent. Each choice can wake ordinary constraints and another
+        // coercion; process those before choosing the next unresolved fallback.
+        let mut next_fallback = 0;
+        while next_fallback < self.fallback.len() {
+            let id = self.fallback[next_fallback];
+            next_fallback += 1;
+            if let Some(Obligation::Coercion {
+                source,
+                target,
+                span,
+            }) = self.obligations[id].clone()
+            {
+                if !self.coercion_operation_pending(source, target) {
+                    self.obligations[id] = None;
+                    self.coerce_known(source, target, span)?;
+                    self.solve()?;
+                }
+            }
+        }
+        self.infer_integer_borrow_queries()?;
+        // Preserve the existing usize context for unresolved builtin indices.
+        // A known nominal receiver keeps ordinary integer/trait inference.
+        // Record every compatibility default: if its unresolved receiver later
+        // proves nominal, lowering requires an annotation instead of silently
+        // selecting a different Index implementation from ordinary inference.
+        for id in 0..self.obligations.len() {
+            if let Some(Obligation::Index { expression, source, index, span, .. }) = self.obligations[id].clone() {
+                let mut receiver = source;
+                while let Some(Shape::Ref(_, inner)) = self.shape(receiver) { receiver = inner; }
+                if !matches!(self.shape(receiver), Some(Shape::Nominal(_, _)))
+                    && self.shape(index).is_none() {
+                    let usize = self.atom("usize");
+                    self.unify(index, usize, span)?;
+                    self.definition.defaulted_indices.insert(expression);
+                    self.solve()?;
+                }
+            }
+        }
+        // An operation still missing its type contract can constrain every leaf
+        // of an adjacent coercion later. Leave those defaults to the old gate.
+        let mut blocked: Vec<Variable> = Vec::new();
+        for obligation in &self.obligations {
+            if let Some(Obligation::Coercion { source, target, .. }) = obligation {
+                blocked.push(*source);
+                blocked.push(*target);
+            }
+        }
+        let mut seen = std::collections::BTreeSet::<Variable>::new();
+        while let Some(variable) = blocked.pop() {
+            let root = self.root(variable);
+            if seen.insert(root) {
+                self.definition.nodes[root].blocked = true;
+                if let Some(shape) = self.shape(root) {
+                    for child in shape.children() {
+                        blocked.push(child);
+                    }
+                }
+            }
+        }
+        if let Some(span) = self.ambiguous_operators.values().next() {
+            return Err(err(*span, "E_TRAIT", "ambiguous operator RHS type; annotate the right operand"));
+        }
+        // All known source constraints get a chance to propagate before numeric
+        // defaults. A blocked operation supplies no guessed method signature.
+        let span = a::Span::default();
+        let mut defaults = Vec::new();
+        for id in 0..self.definition.nodes.len() {
+            let node = &self.definition.nodes[id];
+            if node.parent == id && (node.integer || node.float) && (!node.blocked || node.float) && node.shape.is_none() {
+                defaults.push(id);
+            }
+        }
+        for id in defaults {
+            let default = if self.definition.nodes[id].float { "f64" } else { "i32" };
+            let ty = self.atom(default);
+            self.unify(id, ty, span)?;
+        }
+        self.solve()?;
+        Ok(self.definition)
+    }
+}
+
+pub(super) fn infer(
+    source: &a::Program,
+    names: &crate::resolve::Resolver<'_>,
+    implementations: &crate::generics::ImplementationIndex,
+    index: usize,
+    capture_references: bool,
+) -> Result<DefinitionTypes> {
+    let function = source.functions[index].clone();
+    let mut inference = Infer {
+        source_function: index,
+        capture_references,
+        capture_frames: Vec::new(),
+        callable_parameters: BTreeMap::new(),
+        projections: Vec::new(),
+        projection_headers: Vec::new(),
+        projection_bindings: BTreeMap::new(),
+        trait_headers: Vec::new(),
+        projection_receivers: Vec::new(),
+        projection_ancestry: BTreeMap::new(),
+        source,
+        names,
+        implementations,
+        definition: DefinitionTypes {
+            nodes: Vec::new(),
+            result: 0,
+            expressions: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            family_members: BTreeMap::new(),
+            method_applications: BTreeMap::new(),
+            call_applications: BTreeMap::new(),
+            defaulted_indices: BTreeSet::new(),
+            closures: BTreeMap::new(), local_paths: Vec::new(), semantic_bindings: Vec::new(), dimension_equations: Vec::new(),
+        },
+        bindings: semantic::SourceBindings::default(),
+        environment: BTreeMap::new(),
+        result: 0,
+        waiting: Vec::new(),
+        obligations: Vec::new(),
+        queue: Vec::new(),
+        fallback: Vec::new(),
+        ambiguous_operators: BTreeMap::new(),
+        queued: Vec::new(),
+        field_types: BTreeMap::new(),
+        variant_fields: BTreeMap::new(),
+        loops: Vec::new(),
+    };
+    match source.function_owner(a::FunctionId { index }) {
+        a::FunctionOwner::Implementation(owner) => {
+            let implementation = &source.impls[owner.index];
+            for parameter in &implementation.generics {
+                if !parameter.lifetime {
+                    let variable = inference.shaped(if parameter.constant { Shape::ConstantRigid(parameter.name.clone()) }
+                        else { Shape::Rigid(parameter.name.clone()) });
+                    inference
+                        .environment
+                        .insert(parameter.name.clone(), variable);
+                }
+            }
+            let environment = inference.environment.clone();
+            let receiver = inference.source_type(implementation.target, &environment)?;
+            inference.environment.insert("Self".to_string(), receiver);
+            inference.environment.insert(format!("$family::implementation:{}", owner.index), receiver);
+        }
+        a::FunctionOwner::Trait(owner) => {
+            let definition = &source.traits[owner.index];
+            let receiver = inference.shaped(Shape::Rigid("Self".to_string()));
+            inference.environment.insert(format!("$family::trait:{}", owner.index), receiver);
+            inference.environment.insert("Self".to_string(), receiver);
+            for parameter in &definition.generics {
+                if !parameter.lifetime {
+                    let variable = inference.shaped(if parameter.constant { Shape::ConstantRigid(parameter.name.clone()) }
+                        else { Shape::Rigid(parameter.name.clone()) });
+                    inference
+                        .environment
+                        .insert(parameter.name.clone(), variable);
+                }
+            }
+        }
+        a::FunctionOwner::Free => {}
+    }
+    for parameter in &function.generics {
+        if !parameter.lifetime {
+            let variable = inference.shaped(if parameter.constant { Shape::ConstantRigid(parameter.name.clone()) }
+                        else { Shape::Rigid(parameter.name.clone()) });
+            inference
+                .environment
+                .insert(parameter.name.clone(), variable);
+        }
+    }
+    let mut environment = inference.environment.clone();
+    match source.function_owner(a::FunctionId { index }) {
+        a::FunctionOwner::Implementation(owner) => {
+            let implementation = source.impls[owner.index].clone();
+            inference.parameter_equations(&implementation.generics, &mut environment, true)?;
+            inference.predicate_equations(&implementation.predicates, &mut environment, true)?;
+            if let Some(bound) = implementation.trait_ty {
+                let receiver = *environment.get(&"Self".to_string()).unwrap();
+                inference.trait_equations(receiver, "Self", bound, &mut environment, true)?;
+            }
+        }
+        a::FunctionOwner::Trait(owner) => {
+            inference.parameter_equations(
+                &source.traits[owner.index].generics,
+                &mut environment,
+                true,
+            )?;
+            inference.predicate_equations(&source.traits[owner.index].predicates, &mut environment, true)?;
+        }
+        a::FunctionOwner::Free => {}
+    }
+    inference.parameter_equations(&function.generics, &mut environment, true)?;
+    inference.predicate_equations(&function.predicates, &mut environment, true)?;
+    inference.environment = environment.clone();
+    inference.result = if let Some(form) = source.impl_traits.get(&function.result) {
+        if form.result == Some(index) {
+            let result = inference.unknown();
+            for bound in &form.bounds { inference.callable_bound(result, *bound, &environment)?; }
+            result
+        } else { inference.source_type(function.result, &environment)? }
+    } else { inference.source_type(function.result, &environment)? };
+    inference.definition.result = inference.result;
+    for (position, parameter) in function.params.iter().enumerate() {
+        let ty = inference.source_type(parameter.ty, &environment)?;
+        let pattern = source.function_patterns.get(&index)
+            .and_then(|patterns| patterns.iter().find(|entry| entry.0 == position))
+            .map(|entry| entry.1);
+        if let Some(pattern) = pattern {
+            inference.definition.bindings.insert(pattern, ty);
+            inference.bind_pattern(pattern, ty, true)?;
+        } else {
+            inference.bindings.push_origin((parameter.name.clone(), ty), super::semantic::LocalTarget::Parameter(position));
+        }
+    }
+    if let Some(body) = function.body {
+        let body = inference.block(body)?;
+        let result = inference.result;
+        inference
+            .coerce(body, result, function.span)
+            .map_err(|problem| context(problem, "function result type differs"))?;
+    }
+    inference.finish()
+}
+
+pub(super) fn assert_reference_capture_recording(
+    definition: &DefinitionTypes,
+    capture_references: bool,
+) {
+    if capture_references {
+        assert!(!definition.local_paths.is_empty());
+        assert!(!definition.semantic_bindings.is_empty());
+    } else {
+        assert!(definition.local_paths.is_empty());
+        assert!(definition.semantic_bindings.is_empty());
+    }
+}
+
+pub(super) fn assert_reference_capture_deferred(source: &a::Program, index: usize) {
+    let names = crate::resolve::Resolver::new(source).unwrap();
+    let implementations = crate::generics::ImplementationIndex::new(source).unwrap();
+    let pattern = source.patterns.iter()
+        .position(|node| matches!(node.kind, a::Pattern::Tuple(_))).unwrap();
+    let children = match &source.patterns[pattern].kind {
+        a::Pattern::Tuple(children) => children.clone(),
+        _ => panic!("reference capture fixture lost its tuple pattern"),
+    };
+    assert_eq!(children.len(), 2usize);
+    let expression = source.exprs.iter()
+        .position(|node| matches!(&node.kind, a::Expr::Path(path) if path.name == "left"))
+        .unwrap();
+    for capture_references in vec![false, true] {
+        let mut inference = Infer {
+            source_function: index,
+            capture_references,
+            capture_frames: Vec::new(),
+            callable_parameters: BTreeMap::new(),
+            projections: Vec::new(),
+            projection_headers: Vec::new(),
+            projection_bindings: BTreeMap::new(),
+            trait_headers: Vec::new(),
+            projection_receivers: Vec::new(),
+            projection_ancestry: BTreeMap::new(),
+            source,
+            names: &names,
+            implementations: &implementations,
+            definition: DefinitionTypes {
+                nodes: Vec::new(),
+                result: 0,
+                expressions: BTreeMap::new(),
+                bindings: BTreeMap::new(),
+                family_members: BTreeMap::new(),
+                method_applications: BTreeMap::new(),
+                call_applications: BTreeMap::new(),
+                defaulted_indices: BTreeSet::new(),
+                closures: BTreeMap::new(),
+                local_paths: Vec::new(),
+                semantic_bindings: Vec::new(), dimension_equations: Vec::new(),
+            },
+            bindings: semantic::SourceBindings::default(),
+            environment: BTreeMap::new(),
+            result: 0,
+            waiting: Vec::new(),
+            obligations: Vec::new(),
+            queue: Vec::new(),
+            fallback: Vec::new(),
+            ambiguous_operators: BTreeMap::new(),
+            queued: Vec::new(),
+            field_types: BTreeMap::new(),
+            variant_fields: BTreeMap::new(),
+            loops: Vec::new(),
+        };
+        let subject = inference.operation_type();
+        assert!(inference.pattern_pending(pattern, subject));
+        // This branch calls the production defer_pattern, including both lexical
+        // origins and the Pattern obligation, rather than fabricating its result.
+        inference.bind_pattern_mode(pattern, subject, None).unwrap();
+        assert_eq!(inference.bindings.len(), 2usize);
+        assert_eq!(inference.obligations.len(), 1usize);
+        let deferred_names = match inference.obligations[0].as_ref().unwrap() {
+            Obligation::Pattern { pattern: saved, subject: value, mode, names } => {
+                assert_eq!(*saved, pattern);
+                assert_eq!(*value, subject);
+                assert!(mode.is_none());
+                names.clone()
+            }
+            _ => panic!("pending tuple did not create a Pattern obligation"),
+        };
+        assert_eq!(deferred_names.len(), 2usize);
+        for child in &children {
+            let binding_name: String = match &source.patterns[*child].kind {
+                a::Pattern::Bind { name, .. } => name.clone(),
+                _ => panic!("reference capture fixture lost a tuple binding"),
+            };
+            let (entry, value) = inference.bindings.entry(&binding_name).unwrap();
+            assert!(matches!(inference.bindings.origin_at(entry),
+                super::semantic::LocalTarget::Pattern(found) if found == *child));
+            let mut found = false;
+            for saved in &deferred_names {
+                if saved.0 == binding_name && saved.1 == value { found = true; }
+            }
+            assert!(found);
+            assert_eq!(inference.definition.nodes[value].producers, 1usize);
+        }
+        assert_eq!(inference.definition.semantic_bindings.len(),
+            if capture_references { 2usize } else { 0usize });
+        assert!(inference.definition.local_paths.is_empty());
+        let value = inference.expr(expression).unwrap();
+        assert_eq!(value, inference.bindings.get("left").unwrap());
+        assert_eq!(inference.definition.expressions.len(), 1usize);
+        assert_eq!(inference.definition.local_paths.len(),
+            if capture_references { 1usize } else { 0usize });
+        inference.solve().unwrap();
+        assert!(inference.obligations[0].is_some());
+        assert!(inference.queue.is_empty());
+        assert!(inference.waiting[inference.definition.root(subject)].contains(&0usize));
+        let integer = inference.atom("i64");
+        let tuple = inference.shaped(Shape::Tuple(vec![integer, integer]));
+        inference.unify(subject, tuple, source.patterns[pattern].span).unwrap();
+        inference.finish_operation(subject);
+        inference.solve().unwrap();
+        assert!(inference.obligations[0].is_none());
+        assert!(inference.queue.is_empty());
+        assert_eq!(inference.bindings.len(), 2usize);
+        for child in &children {
+            let binding_name: String = match &source.patterns[*child].kind {
+                a::Pattern::Bind { name, .. } => name.clone(),
+                _ => panic!("reference capture fixture lost a tuple binding"),
+            };
+            let (entry, value) = inference.bindings.entry(&binding_name).unwrap();
+            assert!(matches!(inference.bindings.origin_at(entry),
+                super::semantic::LocalTarget::Pattern(found) if found == *child));
+            assert!(inference.shape(value) == Some(Shape::Atom("i64".to_string())));
+            assert_eq!(inference.definition.nodes[inference.definition.root(value)].producers, 0usize);
+        }
+        // The deferred placeholders and the resolved bindings are both recorded
+        // in full mode; neither recording may suppress origins or solving.
+        assert_eq!(inference.definition.semantic_bindings.len(),
+            if capture_references { 4usize } else { 0usize });
+        assert_reference_capture_recording(&inference.definition, capture_references);
+    }
+}

@@ -1,0 +1,211 @@
+//! Expansion keeps authored fragments and generated syntax in distinct provenance tables.
+mod recovery;
+mod walk;
+use super::*;
+use std::collections::BTreeMap;
+
+use super::imports::{resolve, stable_selections};
+
+fn fingerprint(tokens: &[MacroToken]) -> String {
+    let mut result = String::new();
+    for token in tokens {
+        result.push_str(&format!("{}:{}:{}:{}:{};", token.kind, token.text.len(), token.text, token.literal_spelling.len(), token.literal_spelling));
+        if token.capture.is_some() { result.push_str(&format!("{}:{}:{};", token.origin.file, token.origin.start, token.origin.end)); }
+    }
+    result
+}
+struct Expander {
+    rules: Vec<Vec<matcher::Rule>>,
+    invalid_rules: BTreeMap<usize, Diagnostic>,
+    expressions: BTreeMap<usize, usize>,
+    patterns: BTreeMap<usize, usize>,
+    visited: BTreeSet<(usize, usize)>,
+    failed: BTreeSet<usize>,
+    report: Option<ExpansionReport>,
+}
+impl Expander {
+    fn new(rules: Vec<Vec<matcher::Rule>>, invalid_rules: BTreeMap<usize, Diagnostic>,
+        report: Option<ExpansionReport>) -> Self {
+        Self { rules, invalid_rules, expressions: BTreeMap::new(), patterns: BTreeMap::new(), visited: BTreeSet::new(),
+            failed: BTreeSet::new(), report }
+    }
+    fn attempt(&mut self, program: &Program) -> Option<ParseCheckpoint> {
+        let report = self.report.as_mut()?;
+        report.attempts += 1usize;
+        Some(ParseCheckpoint::new(program))
+    }
+    fn prepared<T>(&mut self, program: &mut Program, call: usize, saved: Option<ParseCheckpoint>,
+        result: Result<T, Diagnostic>, footprint: Option<Vec<String>>) -> Result<Option<T>, Diagnostic> {
+        match result {
+            Ok(value) => {
+                discard_suffix(&mut program.macro_parse_writes, 0usize);
+                Ok(Some(value))
+            }
+            Err(problem) => {
+                let Some(saved) = saved else { return Err(problem); };
+                // Each invocation prepares its own syntax before walking any
+                // child. Roll back failed preparation without touching the
+                // completed prefix or renumbering surviving descendants.
+                saved.rollback(program);
+                recovery::refused_call(self.report.as_mut().unwrap(), program, call, problem, footprint)?;
+                self.failed.insert(call);
+                Ok(None)
+            }
+        }
+    }
+    fn invocation(&self, program: &Program, call: usize) -> Result<MacroInvocation, Diagnostic> {
+        let invocation = program.macro_invocations.get(call).cloned()
+            .ok_or_else(|| error(Span::default(), "E_MACRO_EXPANSION", "macro invocation is absent"))?;
+        if invocation.scope >= program.scopes.len() || invocation.destination >= program.scopes.len() {
+            return Err(error(invocation.span, "E_MACRO_EXPANSION", "macro destination scope is absent"));
+        }
+        Ok(invocation)
+    }
+    fn begin(&self, program: &mut Program, call: usize, invocation: &MacroInvocation) -> Result<(Vec<MacroToken>, usize), Diagnostic> {
+        let definition = resolve(program, invocation)?;
+        if let Some(problem) = self.invalid_rules.get(&definition) { return Err(problem.clone()); }
+        let key = fingerprint(&invocation.tokens);
+        let mut ancestor = invocation.parent;
+        while let Some(id) = ancestor {
+            let expansion = &program.macro_expansions[id];
+            let prior = &program.macro_invocations[expansion.invocation];
+            if expansion.definition == definition && fingerprint(&prior.tokens) == key {
+                return Err(error(invocation.span, "E_MACRO_RECURSION", "declarative expansion repeats an active invocation"));
+            }
+            ancestor = expansion.parent;
+        }
+        let expansion = program.macro_expansions.len();
+        let context = match expansion.checked_add(1usize) { Some(context) => context,
+            None => return Err(error(invocation.span, "E_MACRO_EXPANSION", "macro syntax context is not representable")) };
+        let start = crate::ast::macros::inventory(program);
+        program.macro_expansions.push(MacroExpansion { start: start.clone(), end: start, definition, invocation: call, context,
+            parent: invocation.parent, rule: 0usize, splice: None, types: Vec::new(), expressions: Vec::new(), patterns: Vec::new(),
+            functions: Vec::new(), implementations: Vec::new(), items: Vec::new() });
+        let declaration = program.macro_definitions[definition].clone();
+        let (tokens, rule) = matcher::apply(program, &declaration, &self.rules[definition], invocation, context)?;
+        program.macro_expansions[expansion].rule = rule;
+        Ok((tokens, expansion))
+    }
+    fn parse_expression(&self, program: &mut Program, call: usize) -> Result<usize, Diagnostic> {
+        let invocation = self.invocation(program, call)?;
+        if invocation.position != MacroPosition::Expression { return Err(error(invocation.span, "E_MACRO_EXPANSION", "macro invocation is not an expression")); }
+        let (tokens, expansion) = self.begin(program, call, &invocation)?;
+        let (id, _) = super::expression(program, &tokens, &invocation, Some(expansion), true)?;
+        let end = crate::ast::macros::inventory(program);
+        program.macro_expansions[expansion].end = end;
+        Ok(id)
+    }
+    fn expression(&mut self, program: &mut Program, call: usize) -> Result<Option<usize>, Diagnostic> {
+        if self.failed.contains(&call) { return Ok(None); }
+        if let Some(id) = self.expressions.get(&call) { return Ok(Some(*id)); }
+        let saved = self.attempt(program);
+        let parsed = self.parse_expression(program, call);
+        let Some(id) = self.prepared(program, call, saved, parsed, None)? else { return Ok(None); };
+        self.expression_node(program, id)?;
+        self.expressions.insert(call, id);
+        Ok(Some(id))
+    }
+    fn parse_pattern(&self, program: &mut Program, call: usize) -> Result<PatternId, Diagnostic> {
+        let invocation = self.invocation(program, call)?;
+        if invocation.position != MacroPosition::Pattern { return Err(error(invocation.span, "E_MACRO_EXPANSION", "macro invocation is not a pattern")); }
+        let (tokens, expansion) = self.begin(program, call, &invocation)?;
+        let id = super::pattern(program, &tokens, &invocation, expansion)?;
+        program.macro_expansions[expansion].end = crate::ast::macros::inventory(program);
+        Ok(id)
+    }
+    fn pattern(&mut self, program: &mut Program, call: usize) -> Result<Option<PatternId>, Diagnostic> {
+        if self.failed.contains(&call) { return Ok(None); }
+        if let Some(id) = self.patterns.get(&call) { return Ok(Some(*id)); }
+        let saved = self.attempt(program);
+        let parsed = self.parse_pattern(program, call);
+        let Some(id) = self.prepared(program, call, saved, parsed, None)? else { return Ok(None); };
+        self.pattern_node(program, id)?;
+        self.patterns.insert(call, id);
+        Ok(Some(id))
+    }
+    fn parse_item(&self, program: &mut Program, call: usize, footprint: &mut Option<Vec<String>>)
+        -> Result<(Vec<Item>, Vec<Vec<matcher::Rule>>), Diagnostic> {
+        let invocation = self.invocation(program, call)?;
+        if invocation.position != MacroPosition::Item { return Err(error(invocation.span, "E_MACRO_EXPANSION", "macro invocation is not an item")); }
+        let (tokens, expansion) = self.begin(program, call, &invocation)?;
+        let parsed = super::items(program, &tokens, &invocation, expansion);
+        if parsed.is_err() {
+            if let Some(report) = &self.report {
+                let definition = &program.macro_definitions[program.macro_expansions[expansion].definition];
+                *footprint = recovery::function_footprint(program, report, &invocation, definition, &tokens);
+            }
+        }
+        let expanded = parsed?;
+        let mut definitions = Vec::new();
+        let first_definition = program.macro_expansions[expansion].start.macro_definitions;
+        for definition in &program.macro_definitions[first_definition..] {
+            definitions.push(matcher::rules(definition)?);
+        }
+        let end = crate::ast::macros::inventory(program);
+        program.macro_expansions[expansion].end = end;
+        for item in &expanded {
+            if let Item::Module(id) = item {
+                if program.modules[*id].external { return Err(error(invocation.span,
+                    "E_UNSUPPORTED_MACRO", "macro expansion cannot discover an external source module")); }
+            }
+        }
+        Ok((expanded, definitions))
+    }
+    fn items(&mut self, program: &mut Program, input: Vec<Item>) -> Result<Vec<Item>, Diagnostic> {
+        let mut output = Vec::new();
+        for item in input {
+            if let Item::MacroInvocation(call) = item {
+                if self.failed.contains(&call) { output.push(item); continue; }
+                let saved = self.attempt(program);
+                let mut footprint = None;
+                let parsed = self.parse_item(program, call, &mut footprint);
+                if let Some((items, definitions)) = self.prepared(program, call, saved, parsed, footprint)? {
+                    for definition in definitions { self.rules.push(definition); }
+                    for item in self.items(program, items)? { output.push(item); }
+                } else { output.push(item); }
+            } else { self.item_node(program, item)?; output.push(item); }
+        }
+        Ok(output)
+    }
+}
+fn remember_input(program: &mut Program) {
+    if !program.macros_expanded && (!program.macro_definitions.is_empty() || !program.macro_invocations.is_empty()
+        || !program.macro_providers.is_empty())
+        && program.macro_input.is_none() {
+        let mut input = program.clone(); input.macro_input = None;
+        program.macro_input = Some(Box::new(input));
+    }
+}
+pub(super) fn run(program: &mut Program) -> Result<(), Diagnostic> {
+    remember_input(program);
+    replay(program)
+}
+pub(super) fn replay(program: &mut Program) -> Result<(), Diagnostic> {
+    if program.macros_expanded { return Ok(()); }
+    if program.macro_definitions.is_empty() && program.macro_invocations.is_empty() { program.macros_expanded = true; return Ok(()); }
+    let mut rules = Vec::new();
+    let mut exports: BTreeSet<(usize, String)> = BTreeSet::new();
+    for definition in &program.macro_definitions {
+        if definition.exported && !exports.insert((program.scopes[definition.scope].crate_root, definition.name.clone())) {
+            return Err(error(definition.name_span, "E_MACRO_RULE", "duplicate exported macro name"));
+        }
+        rules.push(matcher::rules(definition)?);
+    }
+    let mut expander = Expander::new(rules, BTreeMap::new(), None);
+    expander.program(program)?;
+    stable_selections(program)?;
+    program.macros_expanded = true;
+    Ok(())
+}
+
+/// Successful source loading uses the same expansion and provenance as replay.
+/// Only a refused input pays for isolated diagnostic recovery.
+pub(super) fn report(program: &mut Program, report: ExpansionReport) -> ExpansionReport {
+    if program.macros_expanded { return report; }
+    remember_input(program);
+    if program.macro_definitions.is_empty() && program.macro_invocations.is_empty() {
+        program.macros_expanded = true;
+        return report;
+    }
+    recovery::run(program, report)
+}

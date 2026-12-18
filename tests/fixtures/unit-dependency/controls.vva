@@ -1,0 +1,268 @@
+//! Mounted inside the staged checker. Synthetic fact edits go only to the
+//! encoder. Every receipt comes from checking an unmodified concrete unit.
+use super::{CheckedUnit, Import, Interface, encoding, projection};
+use crate::{check, ir, reuse};
+
+fn empty() -> ir::Program {
+    ir::Program { sources: Vec::new(), types: ir::primitives(), functions: Vec::new(),
+        dyn_witnesses: Vec::new(), destructors: Vec::new() }
+}
+fn record(name: &str, sealed: bool, linear: bool, children: &[usize]) -> ir::Type {
+    let mut fields = Vec::new();
+    for (at, ty) in children.iter().enumerate() {
+        fields.push(ir::Field { name: format!("f{at}"), ty: *ty });
+    }
+    ir::Type { name: name.to_string(), seal_members: None,
+        kind: ir::TypeKind::Struct { fields, sealed, must_consume: linear, copy: false } }
+}
+fn reference(ty: usize, mutable: bool) -> ir::Type {
+    ir::Type { name: "Ref".to_string(), seal_members: None, kind: ir::TypeKind::Ref { inner: ty, mutable } }
+}
+fn row(op: ir::Op) -> ir::Instruction { ir::Instruction { file: None, line: 1, column: 1, op } }
+fn identity(ty: usize) -> ir::Function {
+    ir::Function { name: "pass".to_string(), file: 0, params: 1, result: ty,
+        locals: vec![ir::Local { name: "x".to_string(), ty, mutable: false }],
+        body: vec![row(ir::Op::Return { src: 0 })], return_source: None, test: false,
+        authority: None, requires: Vec::new(), ensures: Vec::new() }
+}
+fn provider(name: &str, program: ir::Program) -> CheckedUnit {
+    let input = crate::sha256::hex_digest(&crate::ir_binary::write(&program));
+    let imports: Vec<Import> = Vec::new();
+    super::check_unit(name, &input, program, &imports).unwrap()
+}
+fn import(interface: &Interface) -> Import {
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    for at in 0usize..interface.program().types.len() { types.push((at, at)); }
+    for at in 0usize..interface.program().functions.len() { functions.push((at, at)); }
+    Import { interface: interface.clone(), types, functions }
+}
+fn accepted(program: &ir::Program, owner: &Interface, prior: Option<&Interface>, reuse: bool) -> Interface {
+    let input = crate::sha256::hex_digest(&crate::ir_binary::write(program));
+    let (cold, hit) = super::check_unit_with_receipt("client", &input, program.clone(), &[import(owner)],
+        &[0usize], &[0usize; 0], None).unwrap();
+    assert!(!hit && !cold.interface().admission_identity().is_empty());
+    let (warm, hit) = super::check_unit_with_receipt("client", &input, program.clone(), &[import(owner)],
+        &[0usize], &[0usize; 0], prior).unwrap();
+    assert!(hit == reuse && cold.interface().encode() == warm.interface().encode());
+    let (repeat, hit) = super::check_unit_with_receipt("client", &input, program.clone(), &[import(owner)],
+        &[0usize], &[0usize; 0], Some(cold.interface())).unwrap();
+    assert!(hit && cold.interface().encode() == repeat.interface().encode());
+    Interface::from_checked_unit(&cold)
+}
+fn refused(program: &ir::Program, imports: &[Import], prior: &Interface, reason: &str) {
+    let input = crate::sha256::hex_digest(&crate::ir_binary::write(program));
+    let cold = super::check_unit_with_receipt("client", &input, program.clone(), imports,
+        &[0usize], &[0usize; 0], None).err().unwrap();
+    let warm = super::check_unit_with_receipt("client", &input, program.clone(), imports,
+        &[0usize], &[0usize; 0], Some(prior)).err().unwrap();
+    assert!(cold == warm && cold[0].code == "E_UNIT" && cold[0].message.contains(reason));
+}
+
+// N07. Only the nested owner changes. Compaction removes Inner and moves
+// Outer down one slot. Its ordinary pass-through body remains admissible.
+fn nested(linear: bool, opaque: bool) -> ir::Program {
+    let mut p = empty();
+    let inner = p.types.len();
+    let mut payload = Vec::new();
+    if !opaque { payload.push(ir::I64); }
+    p.types.push(record("Inner", false, linear, &payload));
+    p.types.push(record("Outer", true, false, &[inner]));
+    p
+}
+fn client(owner: &Interface) -> ir::Program {
+    let mut program = owner.program().clone();
+    let outer = program.types.iter().position(|ty: &ir::Type| ty.name == "Outer").unwrap();
+    program.functions.push(identity(outer));
+    program
+}
+fn bound(program: &ir::Program, owner: &Interface) -> super::BoundDependencyInput {
+    let bindings = super::unit_bindings("client", program, &[import(owner)]).unwrap();
+    let facts = super::super::TypeFacts::new(program);
+    projection::bound_input("client", program, bindings, &facts, &[0usize], &[0usize; 0]).unwrap()
+}
+fn flip(input: &mut super::BoundDependencyInput, field: usize) {
+    let body = input.projection.as_mut().unwrap();
+    let at = body.program.functions[0].result;
+    assert!(body.slots[at].source == at + 1usize);
+    let f = &mut body.facts;
+    match field {
+        0 => { let value = !f.views.at(at); f.views.set(at, value); }
+        1 => { let value = !f.linear.at(at); f.linear.set(at, value); }
+        2 => { let value = !f.linear_access.at(at); f.linear_access.set(at, value); }
+        3 => { let value = !f.opaque_linear.at(at); f.opaque_linear.set(at, value); }
+        4 => f.destructors[at] = !f.destructors[at],
+        _ => f.release_shells[at] = !f.release_shells[at],
+    }
+}
+fn ownership() {
+    let plain = provider("owner", nested(false, false));
+    let p = client(plain.interface());
+    let prior = accepted(&p, plain.interface(), None, false);
+    let mut input = bound(&p, plain.interface());
+    let mut keys = vec![encoding::admission_key(&input)];
+    assert!(keys[0].as_str() == prior.admission_identity());
+    for field in 0usize..6usize {
+        flip(&mut input, field);
+        let key = encoding::admission_key(&input);
+        assert!(!keys.contains(&key));
+        keys.push(key);
+        assert!(encoding::native_body(&input).as_str() == prior.native_body_identity());
+        flip(&mut input, field);
+        assert!(encoding::admission_key(&input) == keys[0]);
+    }
+    let linear = provider("owner", nested(true, false));
+    let q = client(linear.interface());
+    let changed = accepted(&q, linear.interface(), Some(&prior), false);
+    flip(&mut input, 1);
+    flip(&mut input, 2);
+    assert!(encoding::admission_key(&input).as_str() == changed.admission_identity());
+    let opaque = provider("owner", nested(true, true));
+    let r = client(opaque.interface());
+    let last = accepted(&r, opaque.interface(), Some(&changed), false);
+    flip(&mut input, 3);
+    assert!(encoding::admission_key(&input).as_str() == last.admission_identity());
+
+    // N01. A reexport keeps the original seal. Equal spelling and shape from
+    // another provider must fail at the nominal check, including on replay.
+    let relay = super::check_unit("relay", "relay", plain.interface().program().clone(),
+        &[import(plain.interface())]).unwrap();
+    let reexport = accepted(&p, relay.interface(), Some(&prior), true);
+    // N22. The selected dependency closure still changes the native input.
+    assert!(prior.native_body_identity() != reexport.native_body_identity());
+    let other = provider("other", nested(false, false));
+    refused(&p, &[import(plain.interface()), import(other.interface())], &prior, "conflicting declaring unit");
+
+    // N05. None and Some([]) grant no access but are distinct contracts.
+    let mut declared = nested(false, false);
+    let outer = declared.types.len() - 1usize;
+    declared.types[outer].seal_members = Some(Vec::new());
+    let no_members = provider("owner", declared);
+    assert!(no_members.interface().program() == plain.interface().program());
+    accepted(&p, no_members.interface(), Some(&prior), false);
+}
+
+// N02. Both contracts have valid bodies. Neither stale direction may bind.
+fn returning(exact: bool) -> ir::Program {
+    let mut p = empty();
+    let mut f = identity(p.types.len());
+    p.types.push(reference(ir::I64, false));
+    f.return_source = Some(ir::ReturnSource::Leaves(vec![ir::ReturnLeaf {
+        projections: Vec::new(), separated: false, origin: ir::LeafOrigin::Inputs {
+            inputs: vec![ir::InputLeaf { index: 0, projections: Vec::new() }], exact,
+        },
+    }]));
+    p.functions.push(f);
+    p
+}
+fn origins() {
+    let a = returning(true);
+    let b = returning(false);
+    assert!(!reuse::same_check_graph(&a, &b));
+    assert!(reuse::Keys::new(&a).graph() != reuse::Keys::new(&b).graph());
+    let exact = provider("owner", a);
+    let bounded = provider("owner", b);
+    let old = accepted(exact.interface().program(), exact.interface(), None, false);
+    let new = accepted(bounded.interface().program(), bounded.interface(), Some(&old), false);
+    refused(exact.interface().program(), &[import(bounded.interface())], &old, "returned-view contract");
+    refused(bounded.interface().program(), &[import(exact.interface())], &new, "returned-view contract");
+}
+
+// N03. Parameter carries an actual input index in production.
+fn selected(index: usize) -> ir::Program {
+    let mut program = empty();
+    let ty = program.types.len();
+    program.types.push(reference(ir::I64, false));
+    let mut f = identity(ty);
+    f.locals.push(ir::Local { name: "y".to_string(), ty, mutable: false });
+    f.params = 2;
+    f.return_source = Some(ir::ReturnSource::Parameter { index, projections: Vec::new() });
+    f.body = vec![row(ir::Op::Drop { place: ir::Place::local(1usize - index) }),
+        row(ir::Op::Return { src: index })];
+    program.functions.push(f);
+    program
+}
+fn parameter() {
+    let a = selected(0);
+    let b = selected(1);
+    assert!(!reuse::same_check_graph(&a, &b));
+    assert!(reuse::Keys::new(&a).graph() != reuse::Keys::new(&b).graph());
+    let left = provider("owner", a);
+    let right = provider("owner", b);
+    let prior = accepted(left.interface().program(), left.interface(), None, false);
+    refused(left.interface().program(), &[import(right.interface())], &prior, "returned-view contract");
+    accepted(right.interface().program(), right.interface(), Some(&prior), false);
+}
+
+// N04. A view holder keeps its position. Padding after it can be erased.
+fn holder(before: usize, trailing: bool, prior: Option<&Interface>, reuse: bool) -> Interface {
+    let mut p = empty();
+    let mut fields = vec![ir::I64; before];
+    fields.push(p.types.len());
+    if trailing { fields.push(ir::I64); }
+    p.types.push(reference(ir::I64, false));
+    p.types.push(record("Outer", true, false, &fields));
+    let owner = provider("owner", p);
+    let mut program = client(owner.interface());
+    program.functions[0].return_source = Some(ir::ReturnSource::Parameter { index: 0, projections: Vec::new() });
+    accepted(&program, owner.interface(), prior, reuse)
+}
+fn holders() {
+    let first = holder(1, false, None, false);
+    let last = holder(1, true, Some(&first), true);
+    assert!(first.native_body_identity() != last.native_body_identity());
+    holder(2, false, Some(&last), false);
+}
+
+// N06. The same signature alone cannot replace a registered destructor.
+fn destructor() {
+    let mut p = empty();
+    let owner = p.types.len();
+    p.types.push(record("Owner", false, false, &[ir::I64]));
+    p.types.push(reference(owner, true));
+    let mut dropper = identity(owner + 1usize);
+    dropper.result = ir::UNIT;
+    dropper.locals.push(ir::Local { name: "u".to_string(), ty: ir::UNIT, mutable: false });
+    dropper.body = vec![row(ir::Op::Drop { place: ir::Place::local(0usize) }),
+        row(ir::Op::Unit { dst: 1 }), row(ir::Op::Return { src: 1 })];
+    p.functions.push(dropper.clone());
+    dropper.name = "replacement".to_string();
+    p.functions.push(dropper);
+    p.destructors.push((owner, 0usize));
+    let unit = provider("owner", p);
+    let interface = unit.interface();
+    let prior = accepted(interface.program(), interface, None, false);
+    let mut bad = interface.program().clone();
+    bad.destructors.clear();
+    refused(&bad, &[import(interface)], &prior, "destructor was omitted");
+    bad.destructors.push((owner, 1usize));
+    refused(&bad, &[import(interface)], &prior, "destructor was omitted");
+}
+
+// N20. The exact in-process proof admits only unchanged bodies. A raw success
+// entry for a malformed body must produce the cold diagnostic.
+fn ordinary() {
+    let mut p = empty();
+    p.functions.push(identity(ir::I64));
+    let original = check::check_all(p.clone()).unwrap();
+    let (_, count) = check::recheck_all(&original, p.clone()).unwrap();
+    assert!(count == 1usize);
+    let mut malformed = p.clone();
+    malformed.functions[0].body[0].op = ir::Op::Return { src: 4 };
+    assert!(reuse::same_check_graph(&p, &malformed));
+    let prepared = reuse::Prepared::new(malformed.clone());
+    assert!(reuse::Keys::new(&p).graph() == prepared.keys().graph());
+    let mut records = reuse::Records::new(&[1u8; 32], &[2u8; 32]);
+    records.put("check", prepared.keys().function(0), b"ok");
+    let expected = check::check_all(malformed).err().unwrap();
+    assert!(check::check_all_cached(prepared, &mut records).err().unwrap() == expected);
+    assert!(records.hits == 0usize && records.misses == 0usize);
+}
+pub(crate) fn run() {
+    ownership();
+    origins();
+    parameter();
+    holders();
+    destructor();
+    ordinary();
+}

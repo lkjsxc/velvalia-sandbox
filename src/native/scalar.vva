@@ -1,0 +1,475 @@
+//! Scalar instruction selection. Overflow and conversion semantics are explicit.
+use super::*;
+
+impl Body<'_> {
+    pub(super) fn scalar_unary(
+        &mut self,
+        dst: usize,
+        op: UnaryOp,
+        src: usize,
+    ) -> Result<(), Diagnostic> {
+        if self.wide_type(self.ty(src)) { return self.wide_unary(dst, op, src); }
+        let register = self.registers[dst].unwrap_or(A);
+        self.read(src, register);
+        match self.program.types[self.ty(src)].kind {
+            TypeKind::F32 | TypeKind::F64 => {
+                if op != UnaryOp::Neg {
+                    return Err(self.problem("unsupported floating unary operation"));
+                }
+                let single = self.program.types[self.ty(src)].kind == TypeKind::F32;
+                self.a.immediate(C, 1u64 << if single { 31 } else { 63 });
+                self.a.rr(0x31, register, C, true);
+            }
+            TypeKind::Bool => {
+                self.a.immediate(C, 1);
+                self.a.rr(0x31, register, C, true);
+            }
+            TypeKind::Int { bits, signed } => {
+                if op == UnaryOp::Not {
+                    self.a.not(register);
+                } else {
+                    let minimum = if signed { 1u64 << (bits - 1) } else { 0 };
+                    if signed {
+                        let minimum = if bits == 64 {
+                            minimum
+                        } else {
+                            0u64.wrapping_sub(minimum)
+                        };
+                        self.a.immediate(C, minimum);
+                        self.check_compare(register, C, 4, 1);
+                    } else {
+                        self.check_test(register, true, 5, 1);
+                    }
+                    self.a.negate(register);
+                }
+            }
+            _ => return Err(self.problem("unsupported scalar unary type")),
+        }
+        self.write(dst, register);
+        Ok(())
+    }
+
+    fn scalar_narrow(&mut self, register: u8, bits: u8, signed: bool) {
+        if bits == 64 {
+            return;
+        }
+        if signed {
+            self.a.immediate(D, 0u64.wrapping_sub(1u64 << (bits - 1)));
+            self.check_compare(register, D, 12, 1);
+            self.a.immediate(D, (1u64 << (bits - 1)) - 1);
+            self.check_compare(register, D, 15, 1);
+        } else {
+            self.a.immediate(D, (1u64 << bits) - 1);
+            self.check_compare(register, D, 7, 1);
+        }
+    }
+
+    fn canonicalize_float(&mut self, single: bool) {
+        self.a.float_compare(single, 0, 0);
+        let ordinary = self.a.label();
+        self.a.condition(11, ordinary);
+        self.a.immediate(A, if single { 0x7fc0_0000 } else { 0x7ff8_0000_0000_0000 });
+        self.a.bind(ordinary);
+    }
+    fn floating_binary(
+        &mut self,
+        dst: usize,
+        op: BinaryOp,
+        left: usize,
+        right: usize,
+    ) -> Result<(), Diagnostic> {
+        let single = self.program.types[self.ty(left)].kind == TypeKind::F32;
+        self.read(left, A);
+        self.read(right, C);
+        if single && op == BinaryOp::Rem {
+            self.a.f32_remainder(self.scratch[0]);
+            self.a.mov_to_xmm(0, A);
+            self.canonicalize_float(true);
+            self.write(dst, A);
+            return Ok(());
+        }
+        self.a.mov_to_xmm(0, A);
+        self.a.mov_to_xmm(1, C);
+        let arithmetic = match op {
+            BinaryOp::Add => Some(0x58),
+            BinaryOp::Sub => Some(0x5c),
+            BinaryOp::Mul => Some(0x59),
+            BinaryOp::Div => Some(0x5e),
+            _ => None,
+        };
+        match arithmetic {
+            Some(opcode) => {
+                self.a.float_op(single, opcode, 0, 1);
+                self.a.mov_from_xmm(A, 0);
+                self.canonicalize_float(single);
+            }
+            None => {
+                let condition = match op {
+                    BinaryOp::Eq => 4,
+                    BinaryOp::Ne => 5,
+                    BinaryOp::Lt => 2,
+                    BinaryOp::Gt => 7,
+                    BinaryOp::Le => 6,
+                    BinaryOp::Ge => 3,
+                    _ => return Err(self.problem("unsupported floating binary operation")),
+                };
+                self.a.float_compare(single, 0, 1);
+                self.a.setcc(A, condition);
+                self.a.setcc(C, if op == BinaryOp::Ne { 10 } else { 11 });
+                self.a
+                    .rr(if op == BinaryOp::Ne { 0x09 } else { 0x21 }, A, C, true);
+            }
+        }
+        self.write(dst, A);
+        Ok(())
+    }
+
+    pub(super) fn scalar_binary(
+        &mut self,
+        dst: usize,
+        op: BinaryOp,
+        left: usize,
+        right: usize,
+    ) -> Result<(), Diagnostic> {
+        if self.wide_type(self.ty(left)) { return self.wide_binary(dst, op, left, right); }
+        if matches!(self.program.types[self.ty(left)].kind, TypeKind::F32 | TypeKind::F64) {
+            return self.floating_binary(dst, op, left, right);
+        }
+        let (bits, signed) = match self.program.types[self.ty(left)].kind {
+            TypeKind::Int { bits, signed } => (bits, signed),
+            TypeKind::Bool => (1, false),
+            TypeKind::Char => (32, false),
+            _ => return Err(self.problem("unsupported scalar binary type")),
+        };
+        if matches!(self.program.types[self.ty(left)].kind, TypeKind::Int { bits: 32, signed: false })
+            && self.scalar_word32(dst, op, left, right) {
+            return Ok(());
+        }
+        let assigned = self.registers[dst].unwrap_or(A);
+        let fixed = matches!(op, BinaryOp::Div | BinaryOp::Rem)
+            || (!signed && bits == 64 && op == BinaryOp::Mul);
+        let register = if fixed || self.registers[right] == Some(assigned) {
+            A
+        } else {
+            assigned
+        };
+        self.read(left, register);
+        self.read(right, C);
+        match op {
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Le
+            | BinaryOp::Ge => {
+                let condition = match op {
+                    BinaryOp::Eq => 4,
+                    BinaryOp::Ne => 5,
+                    BinaryOp::Lt => {
+                        if signed {
+                            12
+                        } else {
+                            2
+                        }
+                    }
+                    BinaryOp::Gt => {
+                        if signed {
+                            15
+                        } else {
+                            7
+                        }
+                    }
+                    BinaryOp::Le => {
+                        if signed {
+                            14
+                        } else {
+                            6
+                        }
+                    }
+                    _ => {
+                        if signed {
+                            13
+                        } else {
+                            3
+                        }
+                    }
+                };
+                self.a.compare(register, C);
+                self.a.setcc(register, condition);
+            }
+            BinaryOp::Add | BinaryOp::WrappingAdd => {
+                self.a.rr(0x01, register, C, true);
+                if op == BinaryOp::Add {
+                    if bits == 64 {
+                        self.trap_if(if signed { 0 } else { 2 }, 1);
+                    }
+                    self.scalar_narrow(register, bits, signed);
+                }
+            }
+            BinaryOp::Sub | BinaryOp::WrappingSub => {
+                self.a.rr(0x29, register, C, true);
+                if op == BinaryOp::Sub {
+                    if bits == 64 {
+                        self.trap_if(if signed { 0 } else { 2 }, 1);
+                    }
+                    self.scalar_narrow(register, bits, signed);
+                }
+            }
+            BinaryOp::Mul | BinaryOp::WrappingMul => {
+                if !signed && bits == 64 && op == BinaryOp::Mul {
+                    self.a.mul(C);
+                    self.check_test(D, true, 5, 1);
+                } else {
+                    self.a.imul(register, C);
+                    if op == BinaryOp::Mul {
+                        if bits == 64 {
+                            self.trap_if(0, 1);
+                        }
+                        self.scalar_narrow(register, bits, signed);
+                    }
+                }
+            }
+            BinaryOp::Div | BinaryOp::Rem => {
+                self.check_test(C, true, 4, 2);
+                if signed {
+                    let kind = self.a.scope_kind(KIND_CHECK);
+                    let ordinary = self.a.label();
+                    self.a.immediate(D, 0u64.wrapping_sub(1u64 << (bits - 1)));
+                    self.a.compare(register, D);
+                    self.a.condition(5, ordinary);
+                    self.a.immediate(D, !0u64);
+                    self.check_compare(C, D, 4, 1);
+                    self.a.bind(ordinary);
+                    self.a.scope_kind(kind);
+                    self.a.sign_extend_dividend();
+                } else {
+                    self.a.rr(0x31, D, D, true);
+                }
+                self.a.divide(C, signed);
+                if op == BinaryOp::Rem {
+                    self.a.mov(A, D);
+                }
+            }
+            BinaryOp::BitAnd | BinaryOp::And => self.a.rr(0x21, register, C, true),
+            BinaryOp::BitOr | BinaryOp::Or => self.a.rr(0x09, register, C, true),
+            BinaryOp::BitXor => self.a.rr(0x31, register, C, true),
+            BinaryOp::Shl | BinaryOp::Shr => {
+                self.a.immediate(D, bits as u64);
+                self.check_compare(C, D, 3, 1);
+                self.a.shift_cl(
+                    register,
+                    if op == BinaryOp::Shl {
+                        4
+                    } else if signed {
+                        7
+                    } else {
+                        5
+                    },
+                );
+            }
+        }
+        self.write(dst, register);
+        Ok(())
+    }
+
+    fn floating_to_integer(&mut self, single: bool, bits: u8, signed: bool) {
+        let zero = self.a.label();
+        let low = self.a.label();
+        let high = self.a.label();
+        let done = self.a.label();
+        self.a.mov_to_xmm(0, A);
+        if single { self.a.float_convert(false, 0); }
+        self.a.float_compare(false, 0, 0);
+        self.a.condition(10, zero);
+        let exponent = if signed { bits - 1 } else { bits };
+        let bound = (1023u64 + exponent as u64) << 52;
+        self.a
+            .immediate(C, if signed { bound | (1u64 << 63) } else { 0 });
+        self.a.mov_to_xmm(1, C);
+        self.a.float_compare(false, 0, 1);
+        self.a.condition(6, low);
+        self.a.immediate(C, bound);
+        self.a.mov_to_xmm(1, C);
+        self.a.float_compare(false, 0, 1);
+        self.a.condition(3, high);
+        if !signed && bits == 64 {
+            let ordinary = self.a.label();
+            self.a.immediate(C, (1023u64 + 63) << 52);
+            self.a.mov_to_xmm(1, C);
+            self.a.float_compare(false, 0, 1);
+            self.a.condition(2, ordinary);
+            self.a.float_op(false, 0x5c, 0, 1);
+            self.a.f64_to_int(A, 0);
+            self.a.immediate(C, 1u64 << 63);
+            self.a.rr(0x31, A, C, true);
+            self.a.jump(done);
+            self.a.bind(ordinary);
+        }
+        self.a.f64_to_int(A, 0);
+        self.a.jump(done);
+        self.a.bind(low);
+        self.a.immediate(
+            A,
+            if signed {
+                0u64.wrapping_sub(1u64 << (bits - 1))
+            } else {
+                0
+            },
+        );
+        self.a.jump(done);
+        self.a.bind(high);
+        let maximum = if bits == 64 && !signed {
+            !0u64
+        } else {
+            (1u64 << exponent) - 1
+        };
+        self.a.immediate(A, maximum);
+        self.a.jump(done);
+        self.a.bind(zero);
+        self.a.immediate(A, 0);
+        self.a.bind(done);
+    }
+
+    pub(super) fn scalar_cast(&mut self, dst: usize, src: usize) -> Result<(), Diagnostic> {
+        if self.wide_type(self.ty(src)) || self.wide_type(self.ty(dst)) {
+            return self.wide_cast(dst, src);
+        }
+        self.read(src, A);
+        let from = self.program.types[self.ty(src)].kind.clone();
+        let to = self.program.types[self.ty(dst)].kind.clone();
+        let from_single = from == TypeKind::F32;
+        let to_single = to == TypeKind::F32;
+        match (from, to) {
+            (TypeKind::F32 | TypeKind::F64, TypeKind::Int { bits, signed }) => {
+                self.floating_to_integer(from_single, bits, signed)
+            }
+            (TypeKind::F32, TypeKind::F64) | (TypeKind::F64, TypeKind::F32) => {
+                self.a.mov_to_xmm(0, A);
+                self.a.float_convert(to_single, 0);
+                self.a.mov_from_xmm(A, 0);
+            }
+            (TypeKind::Int { signed, .. }, TypeKind::F32 | TypeKind::F64) => {
+                if signed {
+                    self.a.int_to_float(to_single, 0, A);
+                } else {
+                    let ordinary = self.a.label();
+                    let done = self.a.label();
+                    self.a.test(A, true);
+                    self.a.condition(9, ordinary);
+                    self.a.mov(C, A);
+                    self.a.immediate(D, 1);
+                    self.a.rr(0x21, C, D, true);
+                    self.a.shift(A, 5, 1);
+                    self.a.rr(0x09, A, C, true);
+                    self.a.int_to_float(to_single, 0, A);
+                    self.a.float_op(to_single, 0x58, 0, 0);
+                    self.a.jump(done);
+                    self.a.bind(ordinary);
+                    self.a.int_to_float(to_single, 0, A);
+                    self.a.bind(done);
+                }
+                self.a.mov_from_xmm(A, 0);
+            }
+            _ => {}
+        }
+        self.write(dst, A);
+        Ok(())
+    }
+}
+
+pub(super) fn rotation(program: &Program, function: &Function, at: usize) -> Option<(usize, usize, u8, u8)> {
+    if at > function.body.len() || function.body.len() - at < 7usize { return None; }
+    let code = &function.body[at..at + 7usize];
+    let (first_copy, source) = match &code[0].op {
+        Op::Read { dst, place, moving: false } if place.projections.is_empty() => (*dst, place.local),
+        _ => return None,
+    };
+    let (first_count, first_amount) = match code[1].op {
+        Op::Int { dst, value } => (dst, value), _ => return None,
+    };
+    let (first_value, first_op) = match code[2].op {
+        Op::Binary { dst, op, left, right } if left == first_copy && right == first_count => (dst, op),
+        _ => return None,
+    };
+    let second_copy = match &code[3].op {
+        Op::Read { dst, place, moving: false } if place.projections.is_empty() && place.local == source => *dst,
+        _ => return None,
+    };
+    let (second_count, second_amount) = match code[4].op {
+        Op::Int { dst, value } => (dst, value), _ => return None,
+    };
+    let (second_value, second_op) = match code[5].op {
+        Op::Binary { dst, op, left, right } if left == second_copy && right == second_count => (dst, op),
+        _ => return None,
+    };
+    let destination = match code[6].op {
+        Op::Binary { dst, op: BinaryOp::BitOr, left, right }
+            if (left == first_value && right == second_value) || (left == second_value && right == first_value) => dst,
+        _ => return None,
+    };
+    if !((first_op == BinaryOp::Shr && second_op == BinaryOp::Shl)
+        || (first_op == BinaryOp::Shl && second_op == BinaryOp::Shr)) { return None; }
+    let bits = match program.types[function.locals[source].ty].kind {
+        TypeKind::Int { bits, signed: false } if bits == 32u8 || bits == 64u8 => bits,
+        _ => return None,
+    };
+    if first_amount <= 0 || first_amount >= bits as i64 || second_amount <= 0
+        || second_amount >= bits as i64 || first_amount + second_amount != bits as i64 { return None; }
+    // The seven instructions contain no effects, projections or control edges.
+    // Checked initialization prevents any intermediate value from escaping after
+    // its consuming operation. Explicitly exclude every write to the shared input.
+    if first_copy == source || first_count == source || first_value == source
+        || second_copy == source || second_count == source || second_value == source
+        || destination == source { return None; }
+    let count = if first_op == BinaryOp::Shr { first_amount } else { second_amount };
+    Some((source, destination, count as u8, bits))
+}
+
+impl Body<'_> {
+    pub(super) fn emit_rotation(&mut self, instruction: &ir::Instruction,
+        source: usize, destination: usize, count: u8, bits: u8) {
+        self.site = Span {
+            file: instruction.file.unwrap_or(self.function.file) + self.source_base,
+            start: 0, end: 0, line: instruction.line, column: instruction.column,
+        };
+        self.a.location(self.site.file, self.site.line, self.site.column);
+        let register = self.registers[destination].unwrap_or(A);
+        self.read(source, register);
+        if bits == 32u8 { self.a.shift32(register, 1, count); }
+        else { self.a.shift(register, 1, count); }
+        self.write_normalized(destination, register);
+    }
+}
+
+impl Body<'_> {
+    fn scalar_word32(&mut self, dst: usize, op: BinaryOp, left: usize, right: usize) -> bool {
+        let opcode = match op {
+            BinaryOp::WrappingAdd => 0x01u8,
+            BinaryOp::WrappingSub => 0x29u8,
+            BinaryOp::WrappingMul => 0xafu8,
+            BinaryOp::BitAnd => 0x21u8,
+            BinaryOp::BitOr => 0x09u8,
+            BinaryOp::BitXor => 0x31u8,
+            BinaryOp::Shl => 0xd0u8,
+            BinaryOp::Shr => 0xd1u8,
+            _ => return false,
+        };
+        let assigned = self.registers[dst].unwrap_or(A);
+        let register = if self.registers[right] == Some(assigned) { A } else { assigned };
+        self.read(left, register);
+        self.read(right, C);
+        if opcode == 0xafu8 {
+            self.a.imul32(register, C);
+        } else if opcode == 0xd0u8 || opcode == 0xd1u8 {
+            // Preserve the checked language's width trap before x86 masks CL.
+            self.a.immediate(D, 32);
+            self.check_compare(C, D, 3, 1);
+            self.a.shift_cl32(register, if opcode == 0xd0u8 { 4 } else { 5 });
+        } else {
+            self.a.rr(opcode, register, C, false);
+        }
+        // Every selected r32 result is zero-extended by the machine instruction.
+        self.write_normalized(dst, register);
+        true
+    }
+}

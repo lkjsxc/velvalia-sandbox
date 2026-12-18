@@ -1,0 +1,330 @@
+//! Independent deterministic model for the sealed x86-64 machine ABI.
+use super::{Access, ErrorKind, Host, Interpreter, InterpreterError, Location, RunError, Scalar, Slot, Span, TypeKind, Value};
+use crate::ir::Program;
+
+pub(crate) struct MachineChild {
+    pub(crate) program: Program,
+    pub(crate) entry: usize,
+}
+
+const USER_CODE: u64 = 0x40000000;
+const USER_STACK: u64 = 0x40001000;
+
+const BAD_KEY: u64 = (1u64 << 63) | 2;
+const BUFFER_SMALL: u64 = (1u64 << 63) | 5;
+const MAP_KEY: u64 = 91;
+const TIMER_VECTOR: u8 = 32;
+
+pub(crate) struct MachineModel {
+    pub(crate) leaves: [Option<usize>; 14],
+    pub(crate) input: Option<u8>,
+    pub(crate) serial: Vec<u8>,
+    pub(crate) vector: Option<u8>,
+    pub(crate) retries: usize,
+    pub(crate) idle: bool,
+    pub(crate) child: Option<MachineChild>,
+    lease: [bool; 2],
+    pages: [Option<usize>; 2],
+    provider_open: bool,
+    child_open: bool,
+    phase: u8,
+    issued_key: bool,
+}
+
+impl MachineModel {
+    pub(crate) fn new(leaves: [Option<usize>; 14], input: u8) -> Self {
+        Self { leaves, input: Some(input), serial: Vec::new(), vector: None, retries: 0,
+            idle: false, phase: 1, issued_key: false, child: None,
+            lease: [false; 2], pages: [None; 2], provider_open: false, child_open: false }
+    }
+}
+
+impl<H: Host> Interpreter<'_, H> {
+    pub(super) fn machine_token(&mut self, ty: usize, word: u64) -> Result<Value, RunError> {
+        self.machine_aggregate(ty, vec![Value::Bits(word)])
+    }
+
+    fn machine_aggregate(&mut self, ty: usize, values: Vec<Value>) -> Result<Value, RunError> {
+        self.machine_variant(ty, None, values)
+    }
+
+    fn machine_variant(&mut self, ty: usize, variant: Option<usize>, values: Vec<Value>) -> Result<Value, RunError> {
+        let types = self.constructor_types(ty, variant)?;
+        if types.len() != values.len() { return Err(self.invalid("machine aggregate extent differs")); }
+        let mut fields = Vec::new();
+        for (ty, value) in types.iter().zip(values) {
+            self.validate_value(*ty, &value)?;
+            fields.push(self.allocate(*ty, Some(value), false)?);
+        }
+        Ok(Value::Aggregate { variant, fields })
+    }
+
+    fn machine_token_field(&self, value: &Value, word: u64) -> Result<Location, RunError> {
+        if let Value::Aggregate { variant: None, fields } = value {
+            if fields.len() == 1 && matches!(self.value(fields[0])?, Value::Bits(value) if *value == word) {
+                return Ok(fields[0]);
+            }
+        }
+        Err(self.trap(0, "machine authority token differs"))
+    }
+
+    fn model_word(&self, access: &Access, cell: Location) -> Result<u64, RunError> {
+        let word = self.word_access(access, cell)?;
+        self.access(&word, false, true)?;
+        let Value::Bits(word) = self.value(cell)? else { return Err(self.invalid("machine view word is not scalar")); };
+        Ok(*word)
+    }
+
+    fn word_access(&self, access: &Access, cell: Location) -> Result<Access, RunError> {
+        let ty = self.cell(cell)?.ty;
+        if !matches!(self.kind(ty)?, TypeKind::Int { bits: 64, signed: false }) {
+            return Err(self.invalid("machine view word type differs"));
+        }
+        Ok(Access { callable: Slot::none(), witness: Slot::none(), extent: Span::none(), cell, ty,
+            permissions: access.permissions.clone(), writable: access.writable })
+    }
+
+    pub(super) fn machine_call(&mut self, model: &mut MachineModel, function: usize,
+        arguments: &[(usize, Value)]) -> Result<Option<Value>, RunError> {
+        let mut role = 0usize;
+        while role < model.leaves.len() && model.leaves[role] != Some(function) { role += 1; }
+        if role == model.leaves.len() { return Ok(None); }
+        let result = self.program.functions[function].result;
+        let (_, value) = &arguments[0];
+        if role == 0 {
+            if model.phase != 1 { return Err(self.trap(0, "firmware already exited")); }
+            self.machine_token_field(value, 1)?;
+            let Value::Bits(mode) = arguments[1].1 else { return Err(self.invalid("firmware mode differs")); };
+            let Value::Reference(fields) = &arguments[2].1 else { return Err(self.invalid("firmware view differs")); };
+            let access = self.reference_access(fields)?;
+            self.access(&access, true, true)?;
+            let cells = self.sequence_cells(&access)?;
+            let status = if mode == 0 && cells.len() >= 8 && cells.len() <= 8192 {
+                // Two ordinary EFI_MEMORY_DESCRIPTOR records with 40-byte stride.
+                let map = [80u64, MAP_KEY, 40, 7, 0x100000, 0, 128, 8, 2, 0x180000, 0, 4, 8];
+                for index in 0..cells.len().min(map.len()) {
+                    let cell = cells[index];
+                    let word = self.word_access(&access, cell)?;
+                    self.take(&word)?;
+                    self.put(cell, Value::Bits(map[index]))?;
+                }
+                model.issued_key = true;
+                if cells.len() >= map.len() { 0 } else { BUFFER_SMALL }
+            } else if mode == 1 && cells.len() == 1 {
+                if model.issued_key && self.model_word(&access, cells[0])? == MAP_KEY {
+                    model.phase = 2;
+                    0
+                } else {
+                    model.issued_key = false;
+                    model.retries += 1;
+                    BAD_KEY
+                }
+            } else {
+                return Err(self.trap(0, "firmware mode or view extent refused"));
+            };
+            self.release_reference(fields)?;
+            return Ok(Some(self.machine_aggregate(result, vec![Value::Bits(status), value.clone()])?));
+        }
+        if role == 1 || role == 2 {
+            if model.phase as usize != role + 1 { return Err(self.trap(0, "machine authority phase differs")); }
+            let field = self.machine_token_field(value, role as u64)?;
+            self.cells[field.index].value = None;
+            self.release(field)?;
+            model.phase += 1;
+            if role == 1 { return Ok(Some(self.machine_token(result, 2)?)); }
+            let types = self.constructor_types(result, None)?;
+            let serial = self.machine_token(types[0], 3)?;
+            let timer = self.machine_token(types[1], 4)?;
+            return Ok(Some(self.machine_aggregate(result, vec![serial, timer])?));
+        }
+        if role >= 6 {
+            return Ok(Some(self.memory_call(model, role, result, arguments)?));
+        }
+        if model.phase != 4 { return Err(self.trap(0, "machine devices are not live")); }
+        let Value::Reference(reference) = value else { return Err(self.invalid("device reference differs")); };
+        let access = self.reference_access(reference)?;
+        self.access(&access, true, true)?;
+        self.machine_token_field(self.value(access.cell)?, if role == 5 { 4 } else { 3 })?;
+        self.release_reference(reference)?;
+        match role {
+            3 => {
+                if let Some(byte) = model.input.take() { return Ok(Some(Value::Bits(byte as u64))); }
+            }
+            4 => {
+                let Value::Bits(byte) = arguments[1].1 else { return Err(self.invalid("serial byte differs")); };
+                model.serial.push(byte as u8);
+                return Ok(Some(Value::Unit));
+            }
+            5 => {
+                let Value::Bits(masked) = arguments[1].1 else { return Err(self.invalid("timer mask differs")); };
+                if masked == 0 {
+                    model.vector = Some(TIMER_VECTOR);
+                    return Ok(Some(Value::Bits(TIMER_VECTOR as u64)));
+                }
+            }
+            _ => return Err(self.invalid("unknown machine role")),
+        }
+        model.idle = true;
+        Err(self.error(InterpreterError::Unsupported, "machine model waits for an event"))
+    }
+}
+
+fn word(value: &Value) -> u64 {
+    let Value::Bits(bits) = value else { unreachable!() }; // the admitted leaf signature binds this slot
+    *bits
+}
+
+fn page(address: u64) -> Option<usize> {
+    match address {
+        USER_CODE => Some(0),
+        USER_STACK => Some(1),
+        _ => None,
+    }
+}
+
+impl<H: Host> Interpreter<'_, H> {
+    fn consume_machine_token(&mut self, value: &Value, token: u64) -> Result<(), RunError> {
+        let field = self.machine_token_field(value, token)?;
+        self.cells[field.index].value = None;
+        self.release(field)
+    }
+
+    fn borrow_machine_token(&mut self, value: &Value, token: u64) -> Result<(), RunError> {
+        let Value::Reference(reference) = value else { return Err(self.invalid("machine reference differs")); };
+        let access = self.reference_access(reference)?;
+        self.access(&access, true, true)?;
+        self.machine_token_field(self.value(access.cell)?, token)?;
+        self.release_reference(reference)
+    }
+
+    fn frame_index(&self, value: &Value) -> Result<usize, RunError> {
+        for index in 0..2 {
+            if self.machine_token_field(value, (index + 1) as u64).is_ok() { return Ok(index); }
+        }
+        Err(self.trap(0, "frame token differs"))
+    }
+
+    fn option_frame(&mut self, ty: usize, index: Option<usize>) -> Result<Value, RunError> {
+        if let Some(index) = index {
+            let fields = self.constructor_types(ty, Some(1))?;
+            let frame = self.machine_token(fields[0], (index + 1) as u64)?;
+            self.machine_variant(ty, Some(1), vec![frame])
+        } else {
+            self.machine_variant(ty, Some(0), Vec::new())
+        }
+    }
+
+    fn memory_call(&mut self, model: &mut MachineModel, role: usize, result: usize,
+        arguments: &[(usize, Value)]) -> Result<Value, RunError> {
+        let value = &arguments[0].1;
+        if role == 6 {
+            if model.phase != 3 || model.child.is_none() { return Err(self.trap(0, "machine memory authority differs")); }
+            self.consume_machine_token(value, 2)?;
+            model.phase = 4;
+            model.child_open = true;
+            model.provider_open = true;
+            let fields = self.constructor_types(result, None)?;
+            let mut values = Vec::new();
+            for index in 0..fields.len() {
+                values.push(self.machine_token(fields[index], if index == 0 { 3 } else { (index + 4) as u64 })?);
+            }
+            return self.machine_aggregate(result, values);
+        }
+        if model.phase != 4 { return Err(self.trap(0, "machine memory is not live")); }
+        match role {
+            7 | 8 | 13 if !model.provider_open => return Err(self.trap(0, "frame provider is closed")),
+            9 | 10 | 11 | 12 if !model.child_open => return Err(self.trap(0, "child address space is closed")),
+            _ => {}
+        }
+        match role {
+            7 => {
+                self.borrow_machine_token(value, 5)?;
+                let available = model.lease[..].iter().position(|live| !*live);
+                if let Some(index) = available { model.lease[index] = true; }
+                self.option_frame(result, available)
+            }
+            8 => {
+                self.borrow_machine_token(value, 5)?;
+                let frame = &arguments[1].1;
+                let index = self.frame_index(frame)?;
+                if !model.lease[index] || model.pages[..].contains(&Some(index)) {
+                    return Err(self.trap(0, "frame is not an unmapped owner"));
+                }
+                self.consume_machine_token(frame, (index + 1) as u64)?;
+                model.lease[index] = false;
+                Ok(Value::Unit)
+            }
+            9 => {
+                self.borrow_machine_token(value, 6)?;
+                let frame = &arguments[3].1;
+                let index = self.frame_index(frame)?;
+                if !model.lease[index] || model.pages[..].contains(&Some(index)) {
+                    return Err(self.trap(0, "frame is not an unmapped owner"));
+                }
+                let slot = page(word(&arguments[1].1));
+                let permission = word(&arguments[2].1);
+                if let Some(slot) = slot {
+                    if model.pages[slot].is_none() && permission == (index as u64 + 1) {
+                        self.consume_machine_token(frame, (index + 1) as u64)?;
+                        model.pages[slot] = Some(index);
+                        return self.machine_variant(result, Some(0), vec![Value::Unit]);
+                    }
+                }
+                self.machine_variant(result, Some(1), vec![frame.clone()])
+            }
+            10 => {
+                self.borrow_machine_token(value, 6)?;
+                let retired = page(word(&arguments[1].1)).and_then(|slot| model.pages[slot].take());
+                self.option_frame(result, retired)
+            }
+            11 => {
+                self.borrow_machine_token(value, 7)?;
+                self.borrow_machine_token(&arguments[1].1, 6)?;
+                let event = if model.pages != [Some(0), Some(1)] {
+                    [4, 0, 0, 0]
+                } else if word(&arguments[2].1) == 0 {
+                    [3, 0, 0, 0]
+                } else {
+                    let child = model.child.as_ref().ok_or_else(|| self.invalid("missing model child"))?;
+                    let mut host: Vec<u8> = Vec::new();
+                    match super::run(&child.program, child.entry, &[0u64; 0], &mut host) {
+                        Ok(run) => {
+                            let Scalar::Int { value, .. } = run.value else { return Err(self.invalid("child result differs")); };
+                            [0, value, 0, 0]
+                        }
+                        Err(error) => {
+                            let ErrorKind::Trap(code) = error.kind else { return Err(error); };
+                            let file = error.file as u64;
+                            let line = error.line as u64;
+                            match error.message.as_str() {
+                                "velvalia-user supervisor read probe" => [1, 5, file, line],
+                                "velvalia-user executable write probe" => [1, 7, file, line],
+                                "velvalia-user writable execute probe" => [1, 21, file, line],
+                                "velvalia-user deadline probe" => [3, 0, 0, 0],
+                                _ => [2, code, file, line],
+                            }
+                        }
+                    }
+                };
+                let mut values = Vec::new();
+                for index in 0..event.len() { values.push(Value::Bits(event[index])); }
+                self.machine_aggregate(result, values)
+            }
+            12 => {
+                if model.pages != [None; 2] { return Err(self.trap(0, "child still maps a frame")); }
+                self.consume_machine_token(value, 6)?;
+                model.child_open = false;
+                Ok(Value::Unit)
+            }
+            13 => {
+                if model.child_open || model.lease != [false; 2] {
+                    return Err(self.trap(0, "frame provider still has live owners"));
+                }
+                self.consume_machine_token(value, 5)?;
+                model.provider_open = false;
+                Ok(Value::Unit)
+            }
+            _ => Err(self.invalid("unknown memory leaf")),
+        }
+    }
+}

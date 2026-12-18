@@ -1,0 +1,310 @@
+//! Independent admission and evaluation of total scalar and length specification clauses.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind { Bool, Int, Usize, Delta }
+
+struct SpecNumber { low: u64, high: i64 }
+impl SpecNumber {
+    fn boolean(value: bool) -> Self { Self { low: if value { 1 } else { 0 }, high: 0 } }
+    fn before(&self, other: &Self) -> bool {
+        self.high < other.high || (self.high == other.high && self.low < other.low)
+    }
+}
+
+impl<H: Host> Interpreter<'_, H> {
+    fn spec_kind(&self, ty: usize) -> Result<Kind, RunError> {
+        match self.kind(ty)? {
+            TypeKind::Bool => Ok(Kind::Bool),
+            TypeKind::Int { bits: 64, signed: true } => Ok(Kind::Int),
+            TypeKind::Int { bits: 64, signed: false } => Ok(Kind::Usize),
+            _ => Err(self.invalid("specification input must be bool, i64 or usize")),
+        }
+    }
+    fn spec_length_kind(&self, ty: usize) -> Result<bool, RunError> {
+        match self.kind(ty)? {
+            TypeKind::Ref { inner, mutable: false } => Ok(matches!(self.kind(*inner)?,
+                TypeKind::Slice { mutable: false, .. } | TypeKind::Str)),
+            _ => Ok(false),
+        }
+    }
+    // This is intentionally independent of source lowering and checked IR.
+    fn spec_owned_length_kind(&self, ty: usize, parameter: bool) -> Result<bool, RunError> {
+        let actual = match self.kind(ty)? {
+            TypeKind::Ref { inner, mutable: true } if parameter => *inner,
+            TypeKind::Ref { .. } => return Ok(false),
+            _ => ty,
+        };
+        match self.kind(actual)? {
+            TypeKind::Vec { .. } => Ok(true),
+            TypeKind::Struct { fields, copy: false, .. } => {
+                if self.program.types[actual].name != "$std::string::String"
+                    || fields.len() != 1usize || fields[0].name != "bytes" {
+                    return Ok(false);
+                }
+                let TypeKind::Vec { inner } = self.kind(fields[0].ty)? else { return Ok(false); };
+                Ok(matches!(self.kind(*inner)?, TypeKind::Int { bits: 8, signed: false }))
+            }
+            _ => Ok(false),
+        }
+    }
+    pub(super) fn spec_clause(
+        &self, function: &ir::Function, clause: &ir::SpecClause, post: bool,
+    ) -> Result<(), RunError> {
+        if clause.file >= self.program.sources.len().max(1usize)
+            || clause.line == 0 || clause.column == 0 {
+            return Err(self.invalid("specification source location is invalid"));
+        }
+        if clause.nodes.is_empty() { return Err(self.invalid("specification clause is empty")); }
+        let mut kinds: Vec<Kind> = Vec::new();
+        for node in &clause.nodes {
+            let kind = match node {
+                ir::SpecOp::Bool(_) => Kind::Bool,
+                ir::SpecOp::Int(_) => Kind::Int,
+                ir::SpecOp::Usize(_) => Kind::Usize,
+                ir::SpecOp::Param(index) => {
+                    if *index >= function.params || *index >= function.locals.len() {
+                        return Err(self.invalid("specification parameter is outside the signature"));
+                    }
+                    self.spec_kind(function.locals[*index].ty)?
+                }
+                ir::SpecOp::ParamLen(index) => {
+                    if *index >= function.params || *index >= function.locals.len() {
+                        return Err(self.invalid("specification length parameter is outside the signature"));
+                    }
+                    if !self.spec_length_kind(function.locals[*index].ty)? {
+                        return Err(self.invalid("specification length requires an immutable slice or str reference"));
+                    }
+                    Kind::Usize
+                }
+                ir::SpecOp::ParamOwnedLen(index) => {
+                    if *index >= function.params || *index >= function.locals.len() {
+                        return Err(self.invalid("specification owned length parameter is outside the signature"));
+                    }
+                    if !self.spec_owned_length_kind(function.locals[*index].ty, true)? {
+                        return Err(self.invalid("specification owned length requires an owned Vec/String or exclusive loan"));
+                    }
+                    Kind::Usize
+                }
+                ir::SpecOp::ResultOwnedLen => {
+                    if !post || !self.spec_owned_length_kind(function.result, false)? {
+                        return Err(self.invalid("specification owned result length is not an owned postcondition"));
+                    }
+                    Kind::Usize
+                }
+                ir::SpecOp::ResultLen => {
+                    if !post { return Err(self.invalid("precondition cannot read the result length")); }
+                    if !self.spec_length_kind(function.result)? {
+                        return Err(self.invalid("specification result length requires an immutable slice or str reference"));
+                    }
+                    Kind::Usize
+                }
+                ir::SpecOp::Result => {
+                    if !post { return Err(self.invalid("precondition cannot read the result")); }
+                    self.spec_kind(function.result)?
+                }
+                ir::SpecOp::Not(source) => {
+                    if kinds.get(*source) != Some(&Kind::Bool) {
+                        return Err(self.invalid("specification not requires a preceding bool"));
+                    }
+                    Kind::Bool
+                }
+                ir::SpecOp::Binary { op, left, right } => {
+                    let left = kinds.get(*left)
+                        .ok_or_else(|| self.invalid("specification operand must precede its use"))?;
+                    let right = kinds.get(*right)
+                        .ok_or_else(|| self.invalid("specification operand must precede its use"))?;
+                    let numeric = |kind: Kind| kind == Kind::Usize || kind == Kind::Delta;
+                    let (valid, result) = match op {
+                        ir::BinaryOp::Add | ir::BinaryOp::Sub =>
+                            (*left == Kind::Usize && *right == Kind::Usize, Kind::Delta),
+                        ir::BinaryOp::Eq | ir::BinaryOp::Ne =>
+                            (left == right || (numeric(*left) && numeric(*right)), Kind::Bool),
+                        ir::BinaryOp::Lt | ir::BinaryOp::Le | ir::BinaryOp::Gt | ir::BinaryOp::Ge =>
+                            ((*left == Kind::Int && *right == Kind::Int)
+                                || (numeric(*left) && numeric(*right)), Kind::Bool),
+                        ir::BinaryOp::And | ir::BinaryOp::Or =>
+                            (*left == Kind::Bool && *right == Kind::Bool, Kind::Bool),
+                        _ => return Err(self.invalid("operation is outside the specification fragment")),
+                    };
+                    if !valid { return Err(self.invalid("specification operand types differ")); }
+                    result
+                }
+            };
+            kinds.push(kind);
+        }
+        if kinds.last() != Some(&Kind::Bool) {
+            return Err(self.invalid("specification clause must produce bool"));
+        }
+        Ok(())
+    }
+    pub(super) fn validate_specifications(&mut self) -> Result<(), RunError> {
+        let previous = self.site;
+        let program = self.program;
+        for (index, function) in program.functions.iter().enumerate() {
+            if function.requires.is_empty() && function.ensures.is_empty() { continue; }
+            self.site = Site { function: index, file: function.file, line: 1 };
+            if function.params > function.locals.len() {
+                return Err(self.invalid("contracted function parameters are missing"));
+            }
+            // Sealed primitives substitute their bodies. They cannot discard a contract.
+            if self.runtime.is_some()
+                && crate::runtime_memory::Primitive::parse(&function.name).is_some() {
+                return Err(self.invalid("runtime primitive cannot carry specification contracts"));
+            }
+            for clause in &function.requires {
+                self.site = Site { function: index, file: clause.file, line: clause.line };
+                self.spec_clause(function, clause, false)?;
+            }
+            for clause in &function.ensures {
+                self.site = Site { function: index, file: clause.file, line: clause.line };
+                self.spec_clause(function, clause, true)?;
+            }
+        }
+        self.site = previous;
+        Ok(())
+    }
+    fn spec_owned_snapshot(&self, ty: usize, value: &Value, parameter: bool) -> Result<u64, RunError> {
+        let (actual, value) = match self.kind(ty)? {
+            TypeKind::Ref { inner, mutable: true } if parameter => {
+                let Value::Reference(reference) = value else {
+                    return Err(self.invalid("owned-length loan is not a reference"));
+                };
+                let access = self.reference_access(reference)?;
+                // A valid tag alone is not read authority: active overlapping
+                // loans must independently permit reading the owner.
+                self.access(&access, false, true)?;
+                (*inner, self.value(access.cell)?)
+            }
+            _ => (ty, value),
+        };
+        match (self.kind(actual)?, value) {
+            (TypeKind::Vec { .. }, Value::Sequence(items)) => Ok(items.len() as u64),
+            (TypeKind::Struct { .. }, Value::Aggregate { variant: None, fields }) => {
+                let Some(payload) = fields.first() else {
+                    return Err(self.invalid("owned String has no byte owner"));
+                };
+                let Value::Sequence(items) = self.value(*payload)? else {
+                    return Err(self.invalid("owned String bytes are not a vector"));
+                };
+                Ok(items.len() as u64)
+            }
+            _ => Err(self.invalid("owned-length observation has an invalid value")),
+        }
+    }
+    pub(super) fn spec_snapshot(&self, ty: usize, value: &Value, parameter: bool) -> Result<Option<u64>, RunError> {
+        match self.kind(ty)? {
+            TypeKind::Bool | TypeKind::Int { bits: 64, .. } => {
+                let Value::Bits(word) = value else {
+                    return Err(self.invalid("specification value is not a scalar"));
+                };
+                Ok(Some(*word))
+            }
+            _ if self.spec_length_kind(ty)? => {
+                let Value::Reference(reference) = value else {
+                    return Err(self.invalid("specification length value is not a reference"));
+                };
+                self.reference_access(reference)?;
+                let extent = reference.extent.get()
+                    .ok_or_else(|| self.invalid("specification length descriptor has no extent"))?;
+                Ok(Some(extent.count as u64))
+            }
+            _ if self.spec_owned_length_kind(ty, parameter)? =>
+                Ok(Some(self.spec_owned_snapshot(ty, value, parameter)?)),
+            _ => Ok(None),
+        }
+    }
+    pub(super) fn spec_arguments(
+        &self, function: usize, args: &[(usize, Value)],
+    ) -> Result<Vec<Option<u64>>, RunError> {
+        let declaration = &self.program.functions[function];
+        if declaration.requires.is_empty() && declaration.ensures.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values = Vec::new();
+        for (ty, value) in args { values.push(self.spec_snapshot(*ty, value, true)?); }
+        Ok(values)
+    }
+    // The independent evaluator keeps a signed high word and an unsigned low
+    // word. It never invokes ordinary trapping arithmetic on guest operands.
+    fn spec_value(
+        &self, function: usize, clause: &ir::SpecClause, args: &[Option<u64>], result: Option<u64>,
+    ) -> Result<bool, RunError> {
+        let declaration = &self.program.functions[function];
+        let mut values: Vec<SpecNumber> = Vec::new();
+        let mut kinds: Vec<Kind> = Vec::new();
+        for node in &clause.nodes {
+            let kind = match node {
+                ir::SpecOp::Usize(_) | ir::SpecOp::ParamLen(_) | ir::SpecOp::ResultLen
+                | ir::SpecOp::ParamOwnedLen(_) | ir::SpecOp::ResultOwnedLen => Kind::Usize,
+                ir::SpecOp::Int(_) => Kind::Int,
+                ir::SpecOp::Binary { op: ir::BinaryOp::Add | ir::BinaryOp::Sub, .. } => Kind::Delta,
+                ir::SpecOp::Param(index) => self.spec_kind(declaration.locals[*index].ty)?,
+                ir::SpecOp::Result => self.spec_kind(declaration.result)?,
+                _ => Kind::Bool,
+            };
+            let value = match node {
+                ir::SpecOp::Bool(value) => SpecNumber { low: if *value { 1 } else { 0 }, high: 0 },
+                ir::SpecOp::Int(value) => SpecNumber { low: *value as u64, high: if *value < 0 { -1 } else { 0 } },
+                ir::SpecOp::Usize(value) => SpecNumber { low: *value, high: 0 },
+                ir::SpecOp::Param(index) | ir::SpecOp::ParamLen(index) | ir::SpecOp::ParamOwnedLen(index) => {
+                    let word = args.get(*index).copied().flatten()
+                        .ok_or_else(|| self.invalid("specification parameter snapshot is missing"))?;
+                    SpecNumber { low: word, high: if kind == Kind::Int && (word as i64) < 0 { -1 } else { 0 } }
+                }
+                ir::SpecOp::Result | ir::SpecOp::ResultLen | ir::SpecOp::ResultOwnedLen => {
+                    let word = result.ok_or_else(|| self.invalid("specification return snapshot is missing"))?;
+                    SpecNumber { low: word, high: if kind == Kind::Int && (word as i64) < 0 { -1 } else { 0 } }
+                }
+                ir::SpecOp::Not(source) => {
+                    let value = values.get(*source)
+                        .ok_or_else(|| self.invalid("specification operand must precede its use"))?;
+                    SpecNumber { low: if value.low == 0 { 1 } else { 0 }, high: 0 }
+                }
+                ir::SpecOp::Binary { op, left, right } => {
+                    let left = values.get(*left)
+                        .ok_or_else(|| self.invalid("specification operand must precede its use"))?;
+                    let right = values.get(*right)
+                        .ok_or_else(|| self.invalid("specification operand must precede its use"))?;
+                    match op {
+                        ir::BinaryOp::Add => {
+                            let low = left.low.wrapping_add(right.low);
+                            SpecNumber { low, high: if low < left.low { 1 } else { 0 } }
+                        }
+                        ir::BinaryOp::Sub => {
+                            let low = left.low.wrapping_sub(right.low);
+                            SpecNumber { low, high: if left.low < right.low { -1 } else { 0 } }
+                        }
+                        ir::BinaryOp::Eq => SpecNumber::boolean(left.high == right.high && left.low == right.low),
+                        ir::BinaryOp::Ne => SpecNumber::boolean(left.high != right.high || left.low != right.low),
+                        ir::BinaryOp::Lt => SpecNumber::boolean(left.before(right)),
+                        ir::BinaryOp::Le => SpecNumber::boolean(!right.before(left)),
+                        ir::BinaryOp::Gt => SpecNumber::boolean(right.before(left)),
+                        ir::BinaryOp::Ge => SpecNumber::boolean(!left.before(right)),
+                        ir::BinaryOp::And => SpecNumber::boolean(left.low != 0 && right.low != 0),
+                        ir::BinaryOp::Or => SpecNumber::boolean(left.low != 0 || right.low != 0),
+                        _ => return Err(self.invalid("operation is outside the specification fragment")),
+                    }
+                }
+            };
+            values.push(value);
+            kinds.push(kind);
+        }
+        Ok(values.last().ok_or_else(|| self.invalid("specification clause is empty"))?.low != 0)
+    }
+    pub(super) fn specifications(
+        &mut self, function: usize, clauses: &[ir::SpecClause],
+        args: &[Option<u64>], result: Option<u64>, post: bool,
+    ) -> Result<(), RunError> {
+        let previous = self.site;
+        for clause in clauses {
+            self.site = Site { function, file: clause.file, line: clause.line };
+            if !self.spec_value(function, clause, args, result)? {
+                return Err(if post { self.trap(10, "postcondition failed") }
+                    else { self.trap(9, "precondition failed") });
+            }
+        }
+        self.site = previous;
+        Ok(())
+    }
+}

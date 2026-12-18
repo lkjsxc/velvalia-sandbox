@@ -1,0 +1,257 @@
+//! Sealed interface contracts. No source trait selection is trusted here.
+use super::*;
+
+fn sized(types: &[Type], first: usize) -> bool {
+    let mut pending: Vec<(usize, Vec<usize>)> = vec![(first, Vec::new())];
+    while let Some((ty, mut ancestors)) = pending.pop() {
+        if ancestors.contains(&ty) { return false; }
+        ancestors.push(ty);
+        let Some(ty) = types.get(ty) else { return false; };
+        match &ty.kind {
+            TypeKind::Dyn { .. } | TypeKind::Function { .. } | TypeKind::Str | TypeKind::Slice { .. } => return false,
+            TypeKind::Struct { fields, .. } => {
+                for field in fields { pending.push((field.ty, ancestors.clone())); }
+            }
+            TypeKind::Enum { variants, .. } => {
+                for variant in variants { for field in &variant.fields { pending.push((field.ty, ancestors.clone())); } }
+            }
+            TypeKind::Array { inner, .. } | TypeKind::Cell { inner } | TypeKind::RefCell { inner } =>
+                pending.push((*inner, ancestors)),
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn signature(slot: &DynSlot, receiver: usize) -> Function {
+    let mut locals = vec![Local { name: "self".to_string(), ty: receiver, mutable: false }];
+    for parameter in &slot.params {
+        locals.push(Local { name: String::new(), ty: *parameter, mutable: false });
+    }
+    Function { requires: slot.requires.clone(), ensures: slot.ensures.clone(), authority: None, file: 0, name: slot.name.clone(), params: locals.len(), result: slot.result,
+        return_source: slot.return_source.clone(), locals, body: Vec::new(), test: false }
+}
+
+pub(super) fn contract(types: &[Type], function: &Function, erase_self: bool) -> Option<Vec<ReturnLeaf>> {
+    let paths = reference_paths(types, function.result);
+    let mut leaves = match &function.return_source {
+        None => { if !paths.is_empty() { return None; } Vec::new() }
+        Some(ReturnSource::Leaves(leaves)) => leaves.clone(),
+        Some(ReturnSource::Static) => {
+            let mut leaves = Vec::new();
+            for (projections, _) in paths { leaves.push(ReturnLeaf { separated: false, projections, origin: LeafOrigin::Static }); }
+            leaves
+        }
+        Some(ReturnSource::Parameter { index, projections }) => {
+            let source = parameter_source(types, function, *index, projections)?;
+            let selected = place_type(types, function, &source)?;
+            let mut inputs = Vec::new();
+            for (path, _) in reference_paths(types, selected) {
+                let mut selector = projections.clone(); selector.extend_from_slice(&path);
+                inputs.push(InputLeaf { index: *index, projections: selector });
+            }
+            let mut leaves = Vec::new();
+            for (projections, _) in paths {
+                leaves.push(ReturnLeaf { separated: false, projections, origin: LeafOrigin::Inputs { inputs: inputs.clone(), exact: false } });
+            }
+            leaves
+        }
+    };
+    if erase_self {
+        for index in 0usize..leaves.len() {
+            let leaf = &mut leaves[index];
+            if let LeafOrigin::Inputs { inputs, exact } = &mut leaf.origin {
+                let mut normalized = Vec::new();
+                for input in inputs.iter() {
+                    let input = if input.index == 0usize {
+                        *exact = false;
+                        InputLeaf { index: 0, projections: Vec::new() }
+                    } else { input.clone() };
+                    if !normalized.contains(&input) { normalized.push(input); }
+                }
+                *inputs = normalized;
+            }
+        }
+    }
+    Some(leaves)
+}
+
+fn compatible(types: &[Type], formal: &Function, target: &Function) -> bool {
+    let Some(expected) = contract(types, formal, false) else { return false; };
+    let Some(actual) = contract(types, target, true) else { return false; };
+    if expected.len() != actual.len() { return false; }
+    for output in actual {
+        let Some(allowed) = expected.iter().find(|leaf| leaf.projections == output.projections) else { return false; };
+        if allowed.separated && !output.separated { return false; }
+        match (&output.origin, &allowed.origin) {
+            (LeafOrigin::Static, LeafOrigin::Static) => {}
+            // A shared static reference can be shortened to an input bound,
+            // but cannot establish exact input identity or exclusive access.
+            (LeafOrigin::Static, LeafOrigin::Inputs { exact: false, .. }) => {
+                let Some(ty) = projected_type(types, formal.result, &output.projections) else { return false; };
+                if !matches!(types[ty].kind, TypeKind::Ref { mutable: false, .. }) { return false; }
+            }
+            (LeafOrigin::Inputs { inputs, exact }, LeafOrigin::Inputs { inputs: allowed, exact: required }) => {
+                if (*required && !*exact) || inputs.iter().any(|input| !allowed.contains(input)) { return false; }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub(super) fn check_structure(program: &Program) -> Result<(), Diagnostic> {
+    let types = &program.types;
+    for (interface, ty) in types.iter().enumerate() {
+        let TypeKind::Dyn { slots, .. } = &ty.kind else { continue; };
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for slot in slots {
+            if slot.name.is_empty() || !names.insert(slot.name.clone()) {
+                return Err(error(1, "E_DYN", "dynamic interface slot names must be nonempty and unique"));
+            }
+            if !sized(types, slot.result) || slot.params.iter().any(|ty| !sized(types, *ty)) {
+                return Err(error(1, "E_DYN", "dynamic interface requires sized parameters and result"));
+            }
+            if slot.return_source.is_some() != is_view(types, slot.result) {
+                return Err(error(1, "E_DYN", "dynamic slot returned-loan contract presence differs from result"));
+            }
+            // The erased receiver cannot be read by the scalar/length fragment.
+            // Use the interface itself as a nonobservable input-zero sentinel.
+            for clause in &slot.requires {
+                if clause.file != 0 || clause.line != 1 || clause.column != 1 {
+                    return Err(error(1, "E_CONTRACT", "dynamic slot specification coordinates must be canonical"));
+                }
+            }
+            for clause in &slot.ensures {
+                if clause.file != 0 || clause.line != 1 || clause.column != 1 {
+                    return Err(error(1, "E_CONTRACT", "dynamic slot specification coordinates must be canonical"));
+                }
+            }
+            super::spec_contracts::check(program, &signature(slot, interface))?;
+            // A descriptor may exist before either reference type is used.
+            // The temporary formal type is private validation data, not a new
+            // admitted type or a fabricated function body.
+            let mut formals: Vec<Type> = program.types.clone();
+            let receiver = formals.len();
+            formals.push(Type { seal_members: None, name: String::new(), kind: TypeKind::Ref { inner: interface, mutable: slot.mutable } });
+            let formal = signature(slot, receiver);
+            let Some(leaves) = contract(&formals, &formal, false) else {
+                return Err(error(1, "E_DYN", "dynamic slot has no complete returned-loan contract"));
+            };
+            if leaves.iter().any(|leaf| leaf.separated) {
+                return Err(error(1, "E_SEPARATION", "disjoint return contracts require direct function calls"));
+            }
+            if !valid_leaf_contract(&formals, &formal, &leaves) {
+                return Err(error(1, "E_DYN", "invalid dynamic slot returned-loan contract"));
+            }
+            for leaf in leaves {
+                if let LeafOrigin::Inputs { inputs, exact } = leaf.origin {
+                    if inputs.iter().any(|input| input.index == 0usize && (exact || !input.projections.is_empty())) {
+                        return Err(error(1, "E_DYN", "dynamic receiver origins must be bounded and unprojected"));
+                    }
+                }
+            }
+        }
+    }
+    for witness in &program.dyn_witnesses {
+        let Some(interface) = types.get(witness.interface) else { return Err(error(1, "E_DYN", "dynamic witness interface is not declared")); };
+        let TypeKind::Dyn { slots, .. } = &interface.kind else { return Err(error(1, "E_DYN", "dynamic witness interface is not a descriptor")); };
+        if witness.payload >= types.len() || !sized(types, witness.payload) {
+            return Err(error(1, "E_DYN", "dynamic witness payload must be a declared sized type"));
+        }
+        let expected_drop = program.destructors.iter().find(|entry| entry.0 == witness.payload).map(|entry| entry.1);
+        if witness.drop != expected_drop { return Err(error(1, "E_DYN", "dynamic witness drop entry differs from payload destructor")); }
+        if witness.methods.len() != slots.len() { return Err(error(1, "E_DYN", "dynamic witness slot count differs")); }
+        for (index, slot) in slots.iter().enumerate() {
+            let called = witness.methods[index];
+            let Some(target) = program.functions.get(called) else { return Err(error(1, "E_DYN", "dynamic witness method is not declared")); };
+            if program.destructors.iter().any(|entry| entry.1 == called) { return Err(error(1, "E_DYN", "dynamic witness method cannot be a destructor")); }
+            if target.params != slot.params.len() + 1usize || target.result != slot.result {
+                return Err(error(1, "E_DYN", "dynamic witness method signature differs"));
+            }
+            if !matches!(types[target.locals[0].ty].kind, TypeKind::Ref { inner, mutable } if inner == witness.payload && mutable == slot.mutable) {
+                return Err(error(1, "E_DYN", "dynamic witness receiver differs from payload and mode"));
+            }
+            for (at, parameter) in slot.params.iter().enumerate() {
+                if target.locals[at + 1usize].ty != *parameter { return Err(error(1, "E_DYN", "dynamic witness parameter type differs")); }
+            }
+            // Receiver substitution is already checked. Contracts select only
+            // input leaves; the formal may use the same concrete receiver here.
+            let formal = signature(slot, target.locals[0].ty);
+            if !crate::ir::same_spec_clauses(&slot.requires, &target.requires)
+                || !crate::ir::same_spec_clauses(&slot.ensures, &target.ensures) {
+                return Err(error(1, "E_CONTRACT", "dynamic witness specifications differ from the declared slot"));
+            }
+            if !compatible(types, &formal, target) { return Err(error(1, "E_DYN", "dynamic witness returned-loan contract differs")); }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn binding(program: &Program, function: &Function, dst: usize, witness: usize, source: usize, line: usize) -> Result<(), Diagnostic> {
+    let witness = program.dyn_witnesses.get(witness).ok_or_else(|| error(line, "E_DYN", "dynamic binding witness is not declared"))?;
+    let destination = function.locals.get(dst).ok_or_else(|| error(line, "E_IR", "unknown local"))?.ty;
+    let source = function.locals.get(source).ok_or_else(|| error(line, "E_IR", "unknown local"))?.ty;
+    if let TypeKind::Box { inner } = program.types[destination].kind {
+        if !witness.owned { return Err(error(line, "E_DYN", "owning dynamic binding requires an owning witness")); }
+        if inner != witness.interface || !matches!(program.types[source].kind,
+            TypeKind::Box { inner: payload } if payload == witness.payload) {
+            return Err(error(line, "E_DYN", "dynamic box binding differs from witness payload or interface"));
+        }
+        // Only the exact concrete Box can transfer ownership, so the payload
+        // address and its allocator-owned layout come from ordinary BoxNew.
+        return Ok(());
+    }
+    if witness.owned { return Err(error(line, "E_DYN", "borrowed dynamic binding requires a borrowed witness")); }
+    let TypeKind::Ref { inner, mutable } = program.types[destination].kind else { return Err(error(line, "E_DYN", "dynamic binding destination must be a reference")); };
+    if inner != witness.interface || !matches!(program.types[source].kind, TypeKind::Ref { inner, mutable: source_mutable } if inner == witness.payload && source_mutable == mutable) {
+        return Err(error(line, "E_DYN", "dynamic binding reference differs from witness payload, interface, or mode"));
+    }
+    Ok(())
+}
+
+pub(super) fn declared_call_signature(program: &Program, function: &Function, callee: usize, slot: usize, line: usize) -> Result<Function, Diagnostic> {
+    let receiver = function.locals.get(callee).ok_or_else(|| error(line, "E_IR", "unknown local"))?.ty;
+    let TypeKind::Ref { inner, mutable } = program.types[receiver].kind else { return Err(error(line, "E_DYN", "dynamic call requires a borrowed descriptor")); };
+    let TypeKind::Dyn { slots, .. } = &program.types[inner].kind else { return Err(error(line, "E_DYN", "dynamic call receiver is not a descriptor")); };
+    let slot = slots.get(slot).ok_or_else(|| error(line, "E_DYN", "dynamic call slot is not declared"))?;
+    if mutable != slot.mutable { return Err(error(line, "E_DYN", "dynamic call receiver mode differs from slot")); }
+    Ok(signature(slot, receiver))
+}
+
+pub(super) fn call_signature(program: &Program, function: &Function, callee: usize, slot: usize, line: usize) -> Result<Function, Diagnostic> {
+    let mut formal = declared_call_signature(program, function, callee, slot, line)?;
+    let leaves = contract(&program.types, &formal, false).ok_or_else(|| error(line, "E_DYN", "dynamic slot has no complete returned-loan contract"))?;
+    if !leaves.is_empty() { formal.return_source = Some(ReturnSource::Leaves(leaves)); }
+    Ok(formal)
+}
+
+pub(super) fn check_effects(program: &Program, operations: &[Vec<String>]) -> Result<(), Diagnostic> {
+    let owned = program.owned_dyn_witnesses();
+    for witness in &program.dyn_witnesses {
+        let TypeKind::Dyn { slots, drop_authority } = &program.types[witness.interface].kind else { unreachable!() };
+        for (index, target) in witness.methods.iter().enumerate() {
+            if units::effects::call_exceeds(&program.functions[*target], &operations[*target], &slots[index].authority).is_some() {
+                return Err(error(1, "E_CAPABILITY", "dynamic witness target has capability effects beyond its slot authority"));
+            }
+        }
+        // Owning mode is explicit evidence checked at every binding. Validate
+        // even unused owning witnesses; borrowed views owe no payload cleanup.
+        if witness.owned {
+            let mut calls = BTreeSet::new();
+            let mut cleanup = BTreeSet::new();
+            units::effects::cleanup(program, &owned, witness.payload, &mut calls, &mut cleanup);
+            for operation in cleanup {
+                if !drop_authority.contains(&operation) {
+                    return Err(error(1, "E_CAPABILITY", "dynamic witness payload cleanup exceeds its drop authority"));
+                }
+            }
+            for target in calls {
+                if units::effects::call_exceeds(&program.functions[target], &operations[target], drop_authority).is_some() {
+                    return Err(error(1, "E_CAPABILITY", "dynamic witness destructor exceeds its drop authority"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
